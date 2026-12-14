@@ -14,6 +14,7 @@ export const CT_NS = "http://schemas.openxmlformats.org/package/2006/content-typ
 
 export const REL_TYPES = {
   officeDocument: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+  officeDocumentStrict: "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
   styles: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
   numbering: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
   settings: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
@@ -101,6 +102,34 @@ export function resolveOpcTarget(relsPath: string, target: string): string {
     }
   }
   return stack.join("/");
+}
+
+export function safeDecodeOpcPath(path: string): string {
+  if (path.indexOf("%") < 0) return path;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+export function findOpcEntryPath(
+  entries: Map<string, Uint8Array>,
+  targetPath: string,
+  lowerToActual?: Map<string, string>,
+): string | undefined {
+  if (entries.has(targetPath)) return targetPath;
+  const decoded = safeDecodeOpcPath(targetPath);
+  if (decoded !== targetPath && entries.has(decoded)) return decoded;
+  if (lowerToActual) {
+    const ci1 = lowerToActual.get(targetPath.toLowerCase());
+    if (ci1) return ci1;
+    if (decoded !== targetPath) {
+      const ci2 = lowerToActual.get(decoded.toLowerCase());
+      if (ci2) return ci2;
+    }
+  }
+  return undefined;
 }
 
 export function isLikelyExternalUri(target: string): boolean {
@@ -232,6 +261,7 @@ export interface OpcRepairOutput {
   removedRelIds: Map<string, Set<string>>; // relsPath -> Set<rId>
   renamedRelIds: Map<string, Map<string, string>>; // relsPath -> Map<old, new>
   mainDocumentPath: string;
+  dirtyParts: Set<string>; // XML/.rels parts actually mutated and needing re-serialization
 }
 
 export function isXmlPart(name: string): boolean {
@@ -272,6 +302,7 @@ export function repairOpcPackage(
   const rels = new Map<string, Relationship[]>();
   const removedRelIds = new Map<string, Set<string>>();
   const renamedRelIds = new Map<string, Map<string, string>>();
+  const dirtyParts = new Set<string>();
 
   // Case-insensitive lookup map of all ZIP entries
   const lowerToActual = new Map<string, string>();
@@ -284,9 +315,13 @@ export function repairOpcPackage(
     if (!isXmlPart(partName)) continue;
     originalXml.set(partName, decodeUtf8(bytes));
     const parsed = parseAndRepairXml(bytes, partName, diagnostics);
+    if (parsed.hadIssues) {
+      dirtyParts.add(partName);
+    }
     if (parsed.root) {
       xmlDocs.set(partName, parsed.root);
     } else {
+      dirtyParts.add(partName);
       pushDiag(
         "critical",
         "ECMA-376 Part 2 §9.1",
@@ -325,6 +360,7 @@ export function repairOpcPackage(
           [makeElement("w:body", {}, [makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:t", {}, [])])])])],
         );
         xmlDocs.set("word/document.xml", docRoot);
+        dirtyParts.add("word/document.xml");
         entries.set("word/document.xml", encodeUtf8(serializeXml(docRoot)));
         lowerToActual.set("word/document.xml", "word/document.xml");
       }
@@ -335,6 +371,7 @@ export function repairOpcPackage(
   const allRelsPaths = Array.from(entries.keys()).filter((k) => k.toLowerCase().endsWith(".rels"));
   if (!allRelsPaths.includes("_rels/.rels")) {
     allRelsPaths.unshift("_rels/.rels");
+    dirtyParts.add("_rels/.rels");
     pushDiag(
       "critical",
       "ECMA-376 Part 2 §9.3",
@@ -356,6 +393,7 @@ export function repairOpcPackage(
     const renamedMap = new Map<string, string>();
     removedRelIds.set(rPath, removedSet);
     renamedRelIds.set(rPath, renamedMap);
+    let relsMutated = !doc;
 
     if (doc) {
       const relEls = childElements(doc, "Relationship");
@@ -367,11 +405,13 @@ export function repairOpcPackage(
 
         if (!id) {
           id = nextRelId(list);
+          relsMutated = true;
           pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${id}'.`);
         }
         if (seenIds.has(id)) {
           const newId = nextRelId(list);
           renamedMap.set(id, newId);
+          relsMutated = true;
           pushDiag(
             "critical",
             "ECMA-376 Part 2 §9.3",
@@ -384,6 +424,7 @@ export function repairOpcPackage(
         seenIds.add(id);
 
         if (!type) {
+          relsMutated = true;
           pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.");
           removedSet.add(id);
           continue;
@@ -391,9 +432,12 @@ export function repairOpcPackage(
 
         const isHyperlinkRel = type === REL_TYPES.hyperlink || /\/hyperlink$/i.test(type);
         const looksExternal = isLikelyExternalUri(target);
+        const resolvedProbe = resolveOpcTarget(rPath, target);
+        const probeExists = entries.has(resolvedProbe) || entries.has(safeDecodeOpcPath(resolvedProbe));
 
-        if (targetMode === "External" || looksExternal || (isHyperlinkRel && !target.startsWith("#") && !entries.has(resolveOpcTarget(rPath, target)))) {
+        if (targetMode === "External" || looksExternal || (isHyperlinkRel && !target.startsWith("#") && !probeExists)) {
           if (targetMode !== "External") {
+            relsMutated = true;
             pushDiag(
               "critical",
               "ECMA-376 Part 2 §9.3.2.2",
@@ -406,12 +450,14 @@ export function repairOpcPackage(
             targetMode = "External";
           }
           if (!target) {
+            relsMutated = true;
             pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `External relationship '${id}' has empty Target.`, "Removed broken relationship.");
             removedSet.add(id);
             continue;
           }
           const sanitized = sanitizeExternalUri(target);
           if (sanitized.changed) {
+            relsMutated = true;
             pushDiag(
               "critical",
               "ECMA-376 Part 2 §9.3 / RFC 3986",
@@ -425,18 +471,21 @@ export function repairOpcPackage(
           }
           list.push({ id, type, target, targetMode: "External" });
         } else {
-          // Internal relationship
+          // Internal relationship (handle percent-encoded OPC targets like media/Figure%201.png!)
           if (target.includes("\\")) {
             const fixed = target.replace(/\\/g, "/");
+            relsMutated = true;
             pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`);
             target = fixed;
           }
           const resolved = resolveOpcTarget(rPath, target);
-          if (!entries.has(resolved)) {
-            const caseHit = lowerToActual.get(resolved.toLowerCase());
+          const decodedResolved = safeDecodeOpcPath(resolved);
+          if (!entries.has(resolved) && !entries.has(decodedResolved)) {
+            const caseHit = lowerToActual.get(resolved.toLowerCase()) ?? lowerToActual.get(decodedResolved.toLowerCase());
             if (caseHit) {
               const baseDir = owningDirFromRelsPath(rPath);
               const fixedRel = baseDir && caseHit.startsWith(baseDir + "/") ? caseHit.slice(baseDir.length + 1) : `/${caseHit}`;
+              relsMutated = true;
               pushDiag(
                 "warning",
                 "ECMA-376 Part 2 §9.1.1",
@@ -446,6 +495,7 @@ export function repairOpcPackage(
               );
               target = fixedRel;
             } else {
+              relsMutated = true;
               pushDiag(
                 "critical",
                 "ECMA-376 Part 2 §9.3",
@@ -461,16 +511,18 @@ export function repairOpcPackage(
         }
       }
     }
+    if (relsMutated) dirtyParts.add(rPath);
     rels.set(rPath, list);
   }
 
-  // 4. Verify root _rels/.rels has officeDocument, coreProps, appProps
+  // 4. Verify root _rels/.rels has officeDocument (Transitional OR Strict OOXML), coreProps, appProps
   const rootRels = rels.get("_rels/.rels")!;
-  let officeRel = rootRels.find((r) => r.type === REL_TYPES.officeDocument);
+  let officeRel = rootRels.find((r) => r.type === REL_TYPES.officeDocument || r.type === REL_TYPES.officeDocumentStrict || /\/relationships\/officeDocument$/i.test(r.type));
   if (!officeRel) {
     const id = nextRelId(rootRels);
     officeRel = { id, type: REL_TYPES.officeDocument, target: mainDocumentPath };
     rootRels.push(officeRel);
+    dirtyParts.add("_rels/.rels");
     pushDiag(
       "critical",
       "ECMA-376 Part 1 §11.3.10",
@@ -479,7 +531,7 @@ export function repairOpcPackage(
       `Added Relationship ${id} -> '${mainDocumentPath}'.`,
     );
   } else {
-    mainDocumentPath = resolveOpcTarget("_rels/.rels", officeRel.target);
+    mainDocumentPath = safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", officeRel.target));
   }
 
   const optionalRootParts: Array<{ path: string; type: string }> = [
@@ -487,9 +539,10 @@ export function repairOpcPackage(
     { path: "docProps/app.xml", type: REL_TYPES.appProps },
   ];
   for (const op of optionalRootParts) {
-    if (entries.has(op.path) && !rootRels.some((r) => resolveOpcTarget("_rels/.rels", r.target) === op.path)) {
+    if (entries.has(op.path) && !rootRels.some((r) => safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", r.target)).toLowerCase() === op.path.toLowerCase())) {
       const id = nextRelId(rootRels);
       rootRels.push({ id, type: op.type, target: op.path });
+      dirtyParts.add("_rels/.rels");
       pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
     }
   }
@@ -511,10 +564,11 @@ export function repairOpcPackage(
 
   for (const cand of orphanCandidates) {
     if (entries.has(cand.path)) {
-      const alreadyLinked = docRels.some((r) => !r.targetMode && resolveOpcTarget(docRelsPath, r.target).toLowerCase() === cand.path.toLowerCase());
+      const alreadyLinked = docRels.some((r) => !r.targetMode && safeDecodeOpcPath(resolveOpcTarget(docRelsPath, r.target)).toLowerCase() === cand.path.toLowerCase());
       if (!alreadyLinked) {
         const id = nextRelId(docRels);
         docRels.push({ id, type: cand.type, target: cand.relTarget });
+        dirtyParts.add(docRelsPath);
         pushDiag(
           "warning",
           "ECMA-376 Part 2 §9.3",
@@ -526,12 +580,13 @@ export function repairOpcPackage(
     }
   }
 
-  // 6. Audit & rebuild [Content_Types].xml
+  // 6. Audit & rebuild [Content_Types].xml (only mark dirty when mutated!)
   const ct: ContentTypes = {
     defaults: new Map<string, string>(),
     overrides: new Map<string, string>(),
   };
   const ctDoc = xmlDocs.get("[Content_Types].xml");
+  let ctMutated = !ctDoc;
   if (!ctDoc) {
     pushDiag(
       "critical",
@@ -550,9 +605,19 @@ export function repairOpcPackage(
       let pn = (el.attrs.get("PartName") ?? "").trim();
       const mime = (el.attrs.get("ContentType") ?? "").trim();
       if (pn && mime) {
-        if (!pn.startsWith("/")) pn = "/" + pn;
+        if (!pn.startsWith("/")) {
+          pn = "/" + pn;
+          ctMutated = true;
+        }
         const relPath = pn.slice(1);
-        if (!entries.has(relPath) && !lowerToActual.has(relPath.toLowerCase())) {
+        const decodedRelPath = safeDecodeOpcPath(relPath);
+        if (
+          !entries.has(relPath) &&
+          !entries.has(decodedRelPath) &&
+          !lowerToActual.has(relPath.toLowerCase()) &&
+          !lowerToActual.has(decodedRelPath.toLowerCase())
+        ) {
+          ctMutated = true;
           pushDiag(
             "warning",
             "ECMA-376 Part 2 §10.1.2.3",
@@ -581,6 +646,7 @@ export function repairOpcPackage(
     if (!ct.defaults.has(ext)) {
       const mime = DEFAULT_EXT_MIME[ext] ?? "application/octet-stream";
       ct.defaults.set(ext, mime);
+      ctMutated = true;
       pushDiag(
         "error",
         "ECMA-376 Part 2 §10.1.2.2",
@@ -592,13 +658,23 @@ export function repairOpcPackage(
   }
 
   // Ensure exact Overrides for all known OOXML XML parts present in archive
+  // (preserve valid WordprocessingML macro-enabled/template MIME types!)
+  const VALID_DOC_MAIN_MIMES = new Set([
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    "application/vnd.ms-word.document.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+  ]);
   for (const name of entries.keys()) {
     if (name === "[Content_Types].xml" || name.endsWith(".rels")) continue;
     for (const spec of PART_CONTENT_TYPES) {
       if (spec.pattern.test(name)) {
         const pn = "/" + name;
         const existing = ct.overrides.get(pn);
-        if (existing !== spec.contentType) {
+        const isAllowedDocVariant =
+          /^word\/document\.xml$/i.test(name) && existing !== undefined && VALID_DOC_MAIN_MIMES.has(existing);
+        if (existing !== spec.contentType && !isAllowedDocVariant) {
+          ctMutated = true;
           pushDiag(
             existing ? "warning" : "error",
             "ECMA-376 Part 2 §10.1.2.3",
@@ -614,6 +690,7 @@ export function repairOpcPackage(
       }
     }
   }
+  if (ctMutated) dirtyParts.add("[Content_Types].xml");
 
   return {
     xmlDocs,
@@ -623,5 +700,6 @@ export function repairOpcPackage(
     removedRelIds,
     renamedRelIds,
     mainDocumentPath,
+    dirtyParts,
   };
 }

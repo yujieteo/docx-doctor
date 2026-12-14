@@ -40,7 +40,10 @@ export async function diagnoseAndRepairDocx(
       if (m && pdfResult.bookmarkPages.has(m[1])) {
         const pgStr = String(pdfResult.bookmarkPages.get(m[1])!);
         for (const t of findAll(fs, "t")) {
-          t.children = [makeText(pgStr)];
+          if (getTextContent(t).trim() !== pgStr) {
+            t.children = [makeText(pgStr)];
+            opc.dirtyParts.add(opc.mainDocumentPath);
+          }
           break;
         }
       }
@@ -79,7 +82,11 @@ export async function diagnoseAndRepairDocx(
         } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
           const tEl = findAll(ch, "t")[0];
           if (tEl) {
-            tEl.children = [makeText(String(pdfResult.bookmarkPages.get(activePagerefTarget)!))];
+            const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget)!);
+            if (getTextContent(tEl).trim() !== pgStr) {
+              tEl.children = [makeText(pgStr)];
+              opc.dirtyParts.add(opc.mainDocumentPath);
+            }
             activePagerefTarget = null;
           }
         }
@@ -90,39 +97,54 @@ export async function diagnoseAndRepairDocx(
     }
   }
 
-  // Stage 6: Serialize all repaired XML parts, .rels, and [Content_Types].xml into canonical ZIP
+  // Stage 6: Serialize ONLY repaired/mutated XML parts; preserve untouched valid XML/.rels parts BYTE-FOR-BYTE!
   const repairedXml = new Map<string, string>();
   const finalEntries = new Map<string, Uint8Array>();
 
-  // Copy non-XML entries (media, bins, etc.)
+  // Copy non-XML entries (media, embedded workbooks, fonts, bins, etc.) verbatim
   for (const [name, data] of entries.entries()) {
     if (!name.toLowerCase().endsWith(".xml") && !name.toLowerCase().endsWith(".rels")) {
       finalEntries.set(name, data);
     }
   }
 
-  // Serialize repaired XML documents (except [Content_Types].xml & .rels which have canonical serializers)
+  // XML parts (except [Content_Types].xml & .rels): byte-for-byte preservation when untouched!
   for (const [name, root] of opc.xmlDocs.entries()) {
     if (name === "[Content_Types].xml" || name.toLowerCase().endsWith(".rels")) continue;
-    const xmlStr = serializeXml(root, true);
-    repairedXml.set(name, xmlStr);
-    finalEntries.set(name, encodeUtf8(xmlStr));
+    const origBytes = entries.get(name);
+    if (!opc.dirtyParts.has(name) && origBytes) {
+      finalEntries.set(name, origBytes);
+      repairedXml.set(name, opc.originalXml.get(name) ?? "");
+    } else {
+      const xmlStr = serializeXml(root, true);
+      repairedXml.set(name, xmlStr);
+      finalEntries.set(name, encodeUtf8(xmlStr));
+    }
   }
 
-  // Serialize repaired .rels
+  // .rels parts: byte-for-byte preservation when untouched!
   for (const [rPath, list] of opc.rels.entries()) {
-    // Only emit non-empty .rels (or always _rels/.rels and document.xml.rels)
-    if (list.length > 0 || rPath === "_rels/.rels") {
+    const origBytes = entries.get(rPath);
+    if (!opc.dirtyParts.has(rPath) && origBytes) {
+      finalEntries.set(rPath, origBytes);
+      repairedXml.set(rPath, opc.originalXml.get(rPath) ?? "");
+    } else if (list.length > 0 || rPath === "_rels/.rels") {
       const xmlStr = serializeRels(list);
       repairedXml.set(rPath, xmlStr);
       finalEntries.set(rPath, encodeUtf8(xmlStr));
     }
   }
 
-  // Serialize canonical [Content_Types].xml
-  const ctXml = serializeContentTypes(opc.contentTypes);
-  repairedXml.set("[Content_Types].xml", ctXml);
-  finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+  // [Content_Types].xml: byte-for-byte preservation when untouched!
+  const origCtBytes = entries.get("[Content_Types].xml");
+  if (!opc.dirtyParts.has("[Content_Types].xml") && origCtBytes) {
+    finalEntries.set("[Content_Types].xml", origCtBytes);
+    repairedXml.set("[Content_Types].xml", opc.originalXml.get("[Content_Types].xml") ?? "");
+  } else {
+    const ctXml = serializeContentTypes(opc.contentTypes);
+    repairedXml.set("[Content_Types].xml", ctXml);
+    finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+  }
 
   const fixedDocxBytes = await buildCanonicalZip(finalEntries);
 

@@ -476,4 +476,276 @@ describe("docx-doctor forensic repair & export suite", () => {
     const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "enums-fixed.docx");
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
+
+  test("preserves real Microsoft Word 365 formatting byte-for-byte in .docx and renders theme colors, table styles, style numbering, multi-paragraph TOC, percent-encoded media, embedded .xlsx, w14 extensions, and callouts with full fidelity", async () => {
+    const validPng = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAf0lEQVR42mOU9bvBQA3AxEAlQDWDWOCsRxvVydAv53+TZi5Cs4EgQPPB4Atskg3CFSdMZJiC1SwmSqKcTIMgDsEVrUxEhgXB5MpETFjAGXhSGRP+UEB2CP60ykQwRPEHDVGBTXx2IRxrELOIMZGJvFRDOPeTVypRM9MyDt/CHwCCPit1tiBniQAAAABJRU5ErkJggg=="),
+      (c) => c.charCodeAt(0),
+    );
+    // Build a real embedded .xlsx ZIP inside the .docx (uncompressed / stored inside outer ZIP to test carving safety!)
+    const embeddedXlsx = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')],
+        ["_rels/.rels", encodeUtf8('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')],
+        ["xl/workbook.xml", encodeUtf8('<?xml version="1.0" encoding="UTF-8"?><workbook/>')],
+      ]),
+    );
+
+    const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Corporate">
+  <a:themeElements>
+    <a:clrScheme name="Corporate">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1B365D"/></a:dk2>
+      <a:lt2><a:srgbClr val="F2F4F8"/></a:lt2>
+      <a:accent1><a:srgbClr val="1F4E79"/></a:accent1>
+      <a:accent2><a:srgbClr val="C55A11"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Corporate">
+      <a:majorFont><a:latin typeface="Georgia"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>`;
+
+    const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <!-- Preserve this comment byte-for-byte! -->
+  <w:docDefaults>
+    <w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>
+    <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:spacing w:before="240" w:after="80"/>
+      <w:outlineLvl w:val="0"/>
+    </w:pPr>
+    <w:rPr>
+      <w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/>
+      <w:b/>
+      <w:color w:val="auto" w:themeColor="accent1" w:themeShade="BF"/>
+      <w:sz w:val="32"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="table" w:styleId="GridTable4-Accent1">
+    <w:name w:val="Grid Table 4 - Accent 1"/>
+    <w:tblPr>
+      <w:tblBorders>
+        <w:top w:val="single" w:sz="4" w:color="auto" w:themeColor="accent1"/>
+        <w:bottom w:val="single" w:sz="4" w:color="auto" w:themeColor="accent1"/>
+        <w:insideH w:val="single" w:sz="4" w:color="D9E2EC"/>
+      </w:tblBorders>
+    </w:tblPr>
+    <w:tblStylePr w:type="firstRow">
+      <w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>
+      <w:tcPr><w:shd w:val="clear" w:fill="auto" w:themeFill="accent1"/></w:tcPr>
+    </w:tblStylePr>
+    <w:tblStylePr w:type="band1Horz">
+      <w:tcPr><w:shd w:val="clear" w:fill="auto" w:themeFill="accent1" w:themeFillTint="33"/></w:tcPr>
+    </w:tblStylePr>
+  </w:style>
+</w:styles>`;
+
+    // Real Word numbering.xml with <w:numIdMacAtCleanup> AT THE END!
+    const numberingXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:multiLevelType w:val="multilevel"/>
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+      <w:lvlJc w:val="left"/>
+      <w:pPr><w:ind w:left="432" w:hanging="432"/></w:pPr>
+      <w:rPr><w:b/><w:color w:val="auto" w:themeColor="accent2"/></w:rPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+  <w:numIdMacAtCleanup w:val="1"/>
+</w:numbering>`;
+
+    const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+  <Override PartName="/word/media/Figure%201.png" ContentType="image/png"/>
+</Types>`;
+
+    const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+    const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/Figure%201.png"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="embeddings/chart_data.xlsx"/>
+</Relationships>`;
+
+    const headerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Word 365 Fidelity Header</w:t></w:r></w:p></w:hdr>`;
+    const footerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Word 365 Fidelity Footer</w:t></w:r></w:p></w:ftr>`;
+
+    const makeDocXml = (injectBug: boolean) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+  xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+  xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:hyperlink w:anchor="_Toc101">
+        <w:r><w:t>Executive Architecture</w:t></w:r><w:r><w:tab/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc101 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:hyperlink>
+    </w:p>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr>
+      <w:hyperlink w:anchor="_Toc102">
+        <w:r><w:t>Performance Matrix</w:t></w:r><w:r><w:tab/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc102 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:hyperlink>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:bookmarkStart w:id="1" w:name="_Toc101"/><w:r><w:t>Executive Architecture</w:t></w:r><w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/><w14:ligatures w:val="standard"/><w:rPrChange w:id="9" w:author="Editor" w:date="2025-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>${injectBug ? "Plain body R&D text" : "Plain body text"}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pBdr><w:left w:val="single" w:sz="24" w:color="auto" w:themeColor="accent2"/></w:pBdr>
+        <w:shd w:val="clear" w:fill="auto" w:themeFill="accent1" w:themeFillTint="33"/>
+      </w:pPr>
+      <w:r><w:t>Left-bordered theme callout quote</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:extent cx="457200" cy="457200"/><wp:docPr id="1" name="Fig1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:drawing><wp:inline><wp:extent cx="3657600" cy="685800"/><wp:docPr id="2" name="CalloutBox"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:solidFill><a:srgbClr val="F0F7FF"/></a:solidFill></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:b/><w:color w:val="1F4E79"/></w:rPr><w:t>Rich Callout Box Title</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:bookmarkStart w:id="2" w:name="_Toc102"/><w:r><w:t>Performance Matrix</w:t></w:r><w:bookmarkEnd w:id="2"/>
+    </w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblStyle w:val="GridTable4-Accent1"/>
+        <w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="4680"/><w:gridCol w:w="4680"/></w:tblGrid>
+      <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Result</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Lossless Styles</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100%</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Theme Colors</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Resolved</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:headerReference w:type="default" r:id="rId5"/>
+      <w:footerReference w:type="default" r:id="rId6"/>
+      <w:headerReference w:type="first" r:id="rId5"/>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+    // Sub-test A: Clean Word 365 document -> ZERO false positives & BYTE-FOR-BYTE XML preservation!
+    const cleanEntries = new Map<string, Uint8Array>([
+      ["[Content_Types].xml", encodeUtf8(contentTypesXml)],
+      ["_rels/.rels", encodeUtf8(rootRelsXml)],
+      ["word/_rels/document.xml.rels", encodeUtf8(docRelsXml)],
+      ["word/document.xml", encodeUtf8(makeDocXml(false))],
+      ["word/styles.xml", encodeUtf8(stylesXml)],
+      ["word/numbering.xml", encodeUtf8(numberingXml)],
+      ["word/theme/theme1.xml", encodeUtf8(themeXml)],
+      ["word/header1.xml", encodeUtf8(headerXml)],
+      ["word/footer1.xml", encodeUtf8(footerXml)],
+      ["word/media/Figure 1.png", validPng],
+      ["word/embeddings/chart_data.xlsx", embeddedXlsx],
+    ]);
+    const cleanZip = await buildCanonicalZip(cleanEntries);
+    const cleanRes = await diagnoseAndRepairDocx(cleanZip, "word365-clean.docx");
+
+    const cleanNonInfo = cleanRes.diagnostics.filter((d) => d.severity !== "info");
+    expect(cleanNonInfo.length).toBe(0);
+
+    // Byte-for-byte lossless preservation of every untouched XML, .rels, and embedded .xlsx part!
+    expect(cleanRes.packageEntries.get("word/styles.xml")).toEqual(encodeUtf8(stylesXml));
+    expect(cleanRes.packageEntries.get("word/numbering.xml")).toEqual(encodeUtf8(numberingXml));
+    expect(cleanRes.packageEntries.get("word/theme/theme1.xml")).toEqual(encodeUtf8(themeXml));
+    expect(cleanRes.packageEntries.get("word/document.xml")).toEqual(encodeUtf8(makeDocXml(false)));
+    expect(cleanRes.packageEntries.get("word/embeddings/chart_data.xlsx")).toEqual(embeddedXlsx);
+    expect(cleanRes.packageEntries.get("[Content_Types].xml")).toEqual(encodeUtf8(contentTypesXml));
+
+    // HTML fidelity assertions:
+    // 1. Theme majorFont (Georgia) + themeColor accent1 shaded BF (#173A5B) + style-inherited numbering ("1.", "2.")
+    expect(cleanRes.renderedHtml).toContain("font-family:Georgia");
+    expect(cleanRes.renderedHtml).toContain("color:#173A5B");
+    expect(cleanRes.renderedHtml).toContain(">1.<");
+    expect(cleanRes.renderedHtml).toContain(">2.<");
+    // 2. Table style firstRow (#1F4E79 fill + #FFFFFF bold text) + band1Horz tint (#D2DCE4)
+    expect(cleanRes.renderedHtml).toContain("background-color:#1F4E79");
+    expect(cleanRes.renderedHtml).toContain("color:#FFFFFF");
+    expect(cleanRes.renderedHtml).toContain("background-color:#D2DCE4");
+    // 3. Paragraph-mark <w:pPr><w:rPr><w:b/><w:color FF0000/></w:rPr> MUST NOT leak onto body text!
+    expect(cleanRes.renderedHtml).not.toContain("color:#FF0000");
+    // 4. Percent-encoded image rendered + rich <w:txbxContent> callout rendered + left border accent2 (#C55A11)
+    expect(cleanRes.renderedHtml).toContain("data:image/png;base64,");
+    expect(cleanRes.renderedHtml).toContain("Rich");
+    expect(cleanRes.renderedHtml).toContain("#C55A11");
+
+    // Sub-test B: Same Word 365 document WITH a real XML bug in word/document.xml
+    const dirtyEntries = new Map(cleanEntries);
+    dirtyEntries.set("word/document.xml", encodeUtf8(makeDocXml(true)));
+    const dirtyZip = await buildCanonicalZip(dirtyEntries);
+    const dirtyRes = await diagnoseAndRepairDocx(dirtyZip, "word365-repaired.docx");
+
+    expect(dirtyRes.diagnostics.some((d) => d.layer === "xml" && d.message.includes("unescaped ampersand"))).toBe(true);
+    // Untouched formatting parts STILL preserved byte-for-byte!
+    expect(dirtyRes.packageEntries.get("word/styles.xml")).toEqual(encodeUtf8(stylesXml));
+    expect(dirtyRes.packageEntries.get("word/numbering.xml")).toEqual(encodeUtf8(numberingXml));
+    expect(dirtyRes.packageEntries.get("word/theme/theme1.xml")).toEqual(encodeUtf8(themeXml));
+    expect(dirtyRes.packageEntries.get("word/embeddings/chart_data.xlsx")).toEqual(embeddedXlsx);
+    // Repaired document.xml keeps w14:ligatures BEFORE w:rPrChange and balanced multi-para TOC fldChar!
+    const fixedDocXml = dirtyRes.repairedXml.get("word/document.xml")!;
+    expect(fixedDocXml.indexOf("w14:ligatures")).toBeGreaterThan(0);
+    expect(fixedDocXml.indexOf("w14:ligatures")).toBeLessThan(fixedDocXml.indexOf("w:rPrChange"));
+    const begins = (fixedDocXml.match(/fldCharType="begin"/g) ?? []).length;
+    const ends = (fixedDocXml.match(/fldCharType="end"/g) ?? []).length;
+    expect(begins).toBe(ends);
+    // Idempotence!
+    const round2Word = await diagnoseAndRepairDocx(dirtyRes.fixedDocxBytes, "word365-repaired-2.docx");
+    expect(round2Word.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
+  });
 });

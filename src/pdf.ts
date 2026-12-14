@@ -820,6 +820,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       listMarker?: string,
       paraStyle?: ParagraphBlock["style"],
       allowPageBreakRecord = true,
+      listMarkerStyle?: ResolvedRunStyle,
     ) => {
       const lineLeftBase = areaLeft + (line.isFirstLine && !listMarker ? firstLineIndent : 0);
       const effectiveAreaW = areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
@@ -840,11 +841,12 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       const baselineFromTop = topY + Math.max(line.maxFontPt * 0.92, line.heightPt - line.maxFontPt * 0.25);
       const pdfBaselineY = page.heightPt - baselineFromTop;
 
-      // Draw list marker on first line
+      // Draw list marker on first line (honor numbering <w:lvl><w:rPr> style when present!)
       if (line.isFirstLine && listMarker && paraStyle) {
-        const mFont = pickFont(paraStyle.runDefaults);
-        const mSize = paraStyle.runDefaults.fontSizePt;
-        const [r, g, b] = hexToRgb01(paraStyle.runDefaults.color);
+        const mStyle = listMarkerStyle ?? paraStyle.runDefaults;
+        const mFont = pickFont(mStyle);
+        const mSize = mStyle.fontSizePt;
+        const [r, g, b] = hexToRgb01(mStyle.color);
         const markerX = areaLeft + Math.min(-14, paraStyle.firstLinePt || -16);
         page.ops.push(`BT /${mFont} ${fmt(mSize)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(markerX)} ${fmt(pdfBaselineY)} Td ${pdfLiteralString(listMarker)} Tj ET`);
       }
@@ -1040,9 +1042,14 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         localY += st.spaceBeforePt;
       }
 
+      const hasLeftBdr = !!(st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0);
+      const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
+      const leftPadExtra = hasLeftBdr ? 8 : 0;
+      const rightPadExtra = hasRightBdr ? 6 : 0;
+
       const atoms = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
-      const areaLeft = boxLeft + st.indentLeftPt;
-      const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt);
+      const areaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
+      const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
       const firstLineMaxW = p.listMarker ? areaWidth : Math.max(36, areaWidth - st.firstLinePt);
       const lines = wrapAtoms(atoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight);
 
@@ -1059,16 +1066,22 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
 
       // Optional paragraph shading background (if single-page contiguous)
       const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
-      if (st.shading && (!allowPageBreak || localY + totalParaH <= pageBottomLimit)) {
+      const bdrLeftX = boxLeft + st.indentLeftPt;
+      const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
+      const singlePageContiguous = !allowPageBreak || localY + totalParaH <= pageBottomLimit;
+      if (st.shading && singlePageContiguous) {
         const [sr, sg, sb] = hexToRgb01(st.shading);
         const bgPdfY = curPage.heightPt - (localY + totalParaH + 2);
-        curPage.ops.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(areaLeft - 3)} ${fmt(bgPdfY)} ${fmt(areaWidth + 6)} ${fmt(totalParaH + 4)} re f Q`);
+        curPage.ops.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(bdrLeftX - 3)} ${fmt(bgPdfY)} ${fmt(bdrRightX - bdrLeftX + 6)} ${fmt(totalParaH + 4)} re f Q`);
       }
 
       if (st.borders.top) {
         const py = curPage.heightPt - localY + 1;
-        drawBorderLine(curPage.ops, areaLeft, py, areaLeft + areaWidth, py, st.borders.top);
+        drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.top);
       }
+
+      const paraStartPage = curPage;
+      const paraStartY = localY;
 
       for (const line of lines) {
         if (line.atoms.length === 1 && line.atoms[0].kind === "break" && (line.atoms[0].breakType === "page" || line.atoms[0].breakType === "column")) {
@@ -1085,13 +1098,27 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
 
         tryRecordParaAnchor(localY);
-        emitWrappedLine(curPage, line, areaLeft, areaWidth, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak);
+        emitWrappedLine(curPage, line, areaLeft, areaWidth, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle);
+        // Draw per-line left/right borders when paragraph spans multiple pages
+        if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
+          const lyTop = curPage.heightPt - localY;
+          const lyBot = lyTop - line.heightPt;
+          if (hasLeftBdr) drawBorderLine(curPage.ops, bdrLeftX, lyTop, bdrLeftX, lyBot, st.borders.left);
+          if (hasRightBdr) drawBorderLine(curPage.ops, bdrRightX, lyTop, bdrRightX, lyBot, st.borders.right);
+        }
         localY += line.heightPt;
+      }
+
+      if (singlePageContiguous && curPage === paraStartPage && (hasLeftBdr || hasRightBdr)) {
+        const pyTop = curPage.heightPt - paraStartY + 1;
+        const pyBot = curPage.heightPt - localY - 1;
+        if (hasLeftBdr) drawBorderLine(curPage.ops, bdrLeftX, pyTop, bdrLeftX, pyBot, st.borders.left);
+        if (hasRightBdr) drawBorderLine(curPage.ops, bdrRightX, pyTop, bdrRightX, pyBot, st.borders.right);
       }
 
       if (st.borders.bottom) {
         const py = curPage.heightPt - localY - 1;
-        drawBorderLine(curPage.ops, areaLeft, py, areaLeft + areaWidth, py, st.borders.bottom);
+        drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.bottom);
       }
 
       localY += st.spaceAfterPt;
@@ -1166,7 +1193,8 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
       const maxSinglePageH = Math.max(80, pageBottomLimit - sec.marginTopPt);
       const tb = tbl.borders;
-      const defaultBorder: BorderSpec = { style: "single", widthPt: 0.5, color: "#CBD5E1" };
+      const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
+      const defaultBorder: BorderSpec | undefined = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#CBD5E1" };
 
       // Precompute row heights accurately (including nested tables!)
       const rowHeights: number[] = tbl.rows.map((row) => {
@@ -1226,8 +1254,14 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
 
             drawCellBordersBatched(curPage.ops, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
 
-            let cellY = rowTopY + cell.padTopPt;
             const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            let cellY = rowTopY + cell.padTopPt;
+            if (cell.vAlign === "center" || cell.vAlign === "bottom") {
+              const contentH = measureCellHeight(cell.blocks, innerW);
+              const extraV = Math.max(0, spanH - cell.padTopPt - cell.padBottomPt - contentH);
+              if (cell.vAlign === "center") cellY += extraV * 0.5;
+              else cellY += extraV;
+            }
             for (const blk of cell.blocks) {
               if (blk.kind === "paragraph") {
                 cellY = layoutParagraphInBox(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);

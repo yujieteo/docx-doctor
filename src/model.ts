@@ -1,6 +1,6 @@
 import type { BookmarkInfo, OutlineItem, Relationship } from "./types";
 import type { MediaFormat, MediaInspection } from "./media";
-import { relsPathForPart, resolveOpcTarget, type OpcRepairOutput } from "./opc";
+import { REL_TYPES, relsPathForPart, resolveOpcTarget, safeDecodeOpcPath, type OpcRepairOutput } from "./opc";
 import { inspectImageDimensions, parseFieldInstruction } from "./wml-repair";
 import {
   childElements,
@@ -53,6 +53,8 @@ export interface TabStopSpec {
 export interface ResolvedParaStyle {
   styleId?: string;
   headingLevel?: number;
+  numId?: string;
+  numIlvl?: number;
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;
@@ -274,6 +276,164 @@ function parseBoolToggle(el: XmlElement | undefined): boolean | undefined {
   return low !== "0" && low !== "false" && low !== "off" && low !== "none";
 }
 
+interface ThemeContext {
+  colors: Map<string, string>; // slot name (lowercase) -> #RRGGBB
+  majorFont: string;
+  minorFont: string;
+}
+
+const DEFAULT_THEME_COLORS: Record<string, string> = {
+  dk1: "#000000",
+  lt1: "#FFFFFF",
+  dk2: "#44546A",
+  lt2: "#E7E6E6",
+  accent1: "#4472C4",
+  accent2: "#ED7D31",
+  accent3: "#A5A5A5",
+  accent4: "#FFC000",
+  accent5: "#5B9BD5",
+  accent6: "#70AD47",
+  hlink: "#0563C1",
+  folhlink: "#954F72",
+};
+
+const THEME_COLOR_ALIASES: Record<string, string> = {
+  dark1: "dk1",
+  text1: "dk1",
+  light1: "lt1",
+  background1: "lt1",
+  dark2: "dk2",
+  text2: "dk2",
+  light2: "lt2",
+  background2: "lt2",
+  hyperlink: "hlink",
+  followedhyperlink: "folhlink",
+};
+
+function parseThemeXml(themeDoc: XmlElement | undefined): ThemeContext {
+  const colors = new Map<string, string>(Object.entries(DEFAULT_THEME_COLORS));
+  let majorFont = "Calibri Light";
+  let minorFont = "Calibri";
+
+  if (themeDoc) {
+    const clrScheme = findAll(themeDoc, "clrScheme")[0];
+    if (clrScheme) {
+      for (const slot of clrScheme.children) {
+        if (slot.kind !== "element") continue;
+        const slotKey = slot.ln.toLowerCase();
+        const srgb = firstChild(slot, "srgbClr");
+        const sys = firstChild(slot, "sysClr");
+        let hex: string | null = null;
+        if (srgb) {
+          hex = parseColorVal(getAttr(srgb, "val"));
+        } else if (sys) {
+          hex = parseColorVal(getAttr(sys, "lastClr"));
+          if (!hex) {
+            const sv = (getAttr(sys, "val") ?? "").toLowerCase();
+            if (sv === "windowtext") hex = "#000000";
+            else if (sv === "window") hex = "#FFFFFF";
+          }
+        }
+        if (hex) colors.set(slotKey, hex);
+      }
+    }
+    const fontScheme = findAll(themeDoc, "fontScheme")[0];
+    if (fontScheme) {
+      const maj = firstChild(fontScheme, "majorFont");
+      const min = firstChild(fontScheme, "minorFont");
+      const majLat = maj ? firstChild(maj, "latin") : undefined;
+      const minLat = min ? firstChild(min, "latin") : undefined;
+      const mf = majLat ? getAttr(majLat, "typeface") : undefined;
+      const mnf = minLat ? getAttr(minLat, "typeface") : undefined;
+      if (mf && mf.trim()) majorFont = mf.trim();
+      if (mnf && mnf.trim()) minorFont = mnf.trim();
+    }
+  }
+  return { colors, majorFont, minorFont };
+}
+
+function applyThemeTintShade(hex: string, tintHex?: string, shadeHex?: string): string {
+  const r0 = parseInt(hex.slice(1, 3), 16);
+  const g0 = parseInt(hex.slice(3, 5), 16);
+  const b0 = parseInt(hex.slice(5, 7), 16);
+  if (Number.isNaN(r0) || Number.isNaN(g0) || Number.isNaN(b0)) return hex;
+  let r = r0;
+  let g = g0;
+  let b = b0;
+  if (tintHex && /^[0-9a-fA-F]{1,2}$/.test(tintHex.trim())) {
+    const t = parseInt(tintHex.trim(), 16) / 255;
+    r = Math.round(r * t + 255 * (1 - t));
+    g = Math.round(g * t + 255 * (1 - t));
+    b = Math.round(b * t + 255 * (1 - t));
+  }
+  if (shadeHex && /^[0-9a-fA-F]{1,2}$/.test(shadeHex.trim())) {
+    const s = parseInt(shadeHex.trim(), 16) / 255;
+    r = Math.round(r * s);
+    g = Math.round(g * s);
+    b = Math.round(b * s);
+  }
+  const toHex = (v: number) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0").toUpperCase();
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function resolveThemeColor(
+  theme: ThemeContext,
+  themeColorName: string | undefined,
+  tintHex?: string,
+  shadeHex?: string,
+): string | null {
+  if (!themeColorName) return null;
+  const raw = themeColorName.trim().toLowerCase();
+  if (!raw || raw === "none") return null;
+  const key = THEME_COLOR_ALIASES[raw] ?? raw;
+  const base = theme.colors.get(key);
+  if (!base) return null;
+  return applyThemeTintShade(base, tintHex, shadeHex);
+}
+
+function resolveColorFromEl(el: XmlElement | undefined, theme: ThemeContext): string | null {
+  if (!el) return null;
+  const explicit = parseColorVal(getAttr(el, "w:val"));
+  if (explicit) return explicit;
+  return resolveThemeColor(
+    theme,
+    getAttr(el, "w:themeColor"),
+    getAttr(el, "w:themeTint"),
+    getAttr(el, "w:themeShade"),
+  );
+}
+
+function blendHexColors(fgHex: string, bgHex: string, fgWeight: number): string {
+  const fr = parseInt(fgHex.slice(1, 3), 16);
+  const fg = parseInt(fgHex.slice(3, 5), 16);
+  const fb = parseInt(fgHex.slice(5, 7), 16);
+  const br = parseInt(bgHex.slice(1, 3), 16);
+  const bg = parseInt(bgHex.slice(3, 5), 16);
+  const bb = parseInt(bgHex.slice(5, 7), 16);
+  const w = Math.max(0, Math.min(1, fgWeight));
+  const toHex = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0").toUpperCase();
+  return `#${toHex(fr * w + br * (1 - w))}${toHex(fg * w + bg * (1 - w))}${toHex(fb * w + bb * (1 - w))}`;
+}
+
+function resolveShdColor(shd: XmlElement | undefined, theme: ThemeContext): string | null {
+  if (!shd) return null;
+  const val = (getAttr(shd, "w:val") ?? "clear").toLowerCase();
+  if (val === "nil") return null;
+  const fill =
+    parseColorVal(getAttr(shd, "w:fill")) ??
+    resolveThemeColor(theme, getAttr(shd, "w:themeFill"), getAttr(shd, "w:themeFillTint"), getAttr(shd, "w:themeFillShade"));
+  const patColor =
+    parseColorVal(getAttr(shd, "w:color")) ??
+    resolveThemeColor(theme, getAttr(shd, "w:themeColor"), getAttr(shd, "w:themeTint"), getAttr(shd, "w:themeShade"));
+  if (val === "solid") return patColor ?? fill;
+  const pctMatch = /^pct(\d{1,2})$/.exec(val);
+  if (pctMatch && (patColor || fill)) {
+    const pct = parseInt(pctMatch[1], 10) / 100;
+    return blendHexColors(patColor ?? "#000000", fill ?? "#FFFFFF", pct);
+  }
+  return fill;
+}
+
 function parseColorVal(val: string | undefined): string | null {
   if (!val) return null;
   const t = val.trim();
@@ -283,7 +443,7 @@ function parseColorVal(val: string | undefined): string | null {
   return null;
 }
 
-function parseBorderEl(el: XmlElement | undefined): BorderSpec | undefined {
+function parseBorderEl(el: XmlElement | undefined, theme?: ThemeContext): BorderSpec | undefined {
   if (!el) return undefined;
   const val = (getAttr(el, "w:val") ?? "none").toLowerCase();
   if (val === "none" || val === "nil") {
@@ -291,7 +451,10 @@ function parseBorderEl(el: XmlElement | undefined): BorderSpec | undefined {
   }
   const szEighths = parseFloat(getAttr(el, "w:sz") ?? "4");
   const widthPt = Number.isFinite(szEighths) ? Math.max(0.5, szEighths / 8) : 0.5;
-  const color = parseColorVal(getAttr(el, "w:color")) ?? "#9CA3AF";
+  const color =
+    parseColorVal(getAttr(el, "w:color")) ??
+    (theme ? resolveThemeColor(theme, getAttr(el, "w:themeColor"), getAttr(el, "w:themeTint"), getAttr(el, "w:themeShade")) : null) ??
+    "#9CA3AF";
   let style = "single";
   if (val === "double") style = "double";
   else if (val.includes("dash")) style = "dashed";
@@ -299,15 +462,15 @@ function parseBorderEl(el: XmlElement | undefined): BorderSpec | undefined {
   return { style, widthPt, color };
 }
 
-function parseBordersContainer(el: XmlElement | undefined): BoxBorders {
+function parseBordersContainer(el: XmlElement | undefined, theme?: ThemeContext): BoxBorders {
   if (!el) return {};
   const out: BoxBorders = {};
-  const t = parseBorderEl(firstChild(el, "top"));
-  const b = parseBorderEl(firstChild(el, "bottom"));
-  const l = parseBorderEl(firstChild(el, "left") ?? firstChild(el, "start"));
-  const r = parseBorderEl(firstChild(el, "right") ?? firstChild(el, "end"));
-  const ih = parseBorderEl(firstChild(el, "insideH"));
-  const iv = parseBorderEl(firstChild(el, "insideV"));
+  const t = parseBorderEl(firstChild(el, "top"), theme);
+  const b = parseBorderEl(firstChild(el, "bottom"), theme);
+  const l = parseBorderEl(firstChild(el, "left") ?? firstChild(el, "start"), theme);
+  const r = parseBorderEl(firstChild(el, "right") ?? firstChild(el, "end"), theme);
+  const ih = parseBorderEl(firstChild(el, "insideH"), theme);
+  const iv = parseBorderEl(firstChild(el, "insideV"), theme);
   if (t) out.top = t;
   if (b) out.bottom = b;
   if (l) out.left = l;
@@ -317,13 +480,18 @@ function parseBordersContainer(el: XmlElement | undefined): BoxBorders {
   return out;
 }
 
-function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined): ResolvedRunStyle {
+function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined, theme: ThemeContext): ResolvedRunStyle {
   if (!rPr || rPr.children.length === 0) return base;
   const out: ResolvedRunStyle = { ...base };
 
   const rFonts = firstChild(rPr, "rFonts");
   if (rFonts) {
-    const f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+    let f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+    if (!f) {
+      const tf = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
+      if (tf.startsWith("major")) f = theme.majorFont;
+      else if (tf.startsWith("minor")) f = theme.minorFont;
+    }
     if (f) out.fontFamily = f;
   }
   const sz = firstChild(rPr, "sz");
@@ -359,7 +527,7 @@ function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined): Res
   }
   const col = firstChild(rPr, "color");
   if (col) {
-    const c = parseColorVal(getAttr(col, "w:val"));
+    const c = resolveColorFromEl(col, theme);
     if (c) out.color = c;
   }
   const hl = firstChild(rPr, "highlight");
@@ -369,20 +537,34 @@ function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined): Res
   }
   const shd = firstChild(rPr, "shd");
   if (shd) {
-    const fill = parseColorVal(getAttr(shd, "w:fill"));
+    const fill = resolveShdColor(shd, theme);
     if (fill) out.shading = fill;
   }
   return out;
 }
 
-function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined): ResolvedParaStyle {
+function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined, theme: ThemeContext): ResolvedParaStyle {
   if (!pPr || pPr.children.length === 0) return base;
+  // Note: Per ECMA-376 §17.3.1.29, <w:p><w:pPr><w:rPr> ONLY styles the paragraph-mark glyph (¶),
+  // NEVER the runs inside the paragraph! Style-level run properties are applied separately via <w:style><w:rPr>.
   const out: ResolvedParaStyle = {
     ...base,
     borders: { ...base.borders },
     tabStops: [...base.tabStops],
-    runDefaults: applyRunProps(base.runDefaults, firstChild(pPr, "rPr")),
+    runDefaults: { ...base.runDefaults },
   };
+
+  const numPr = firstChild(pPr, "numPr");
+  if (numPr) {
+    const nidEl = firstChild(numPr, "numId");
+    const ilvlEl = firstChild(numPr, "ilvl");
+    const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
+    if (nid !== undefined) out.numId = nid;
+    if (ilvlEl) {
+      const iv = parseInt(getAttr(ilvlEl, "w:val") ?? "0", 10);
+      if (!Number.isNaN(iv)) out.numIlvl = Math.max(0, Math.min(8, iv));
+    }
+  }
 
   const jc = firstChild(pPr, "jc");
   if (jc) {
@@ -421,13 +603,13 @@ function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined): R
 
   const shd = firstChild(pPr, "shd");
   if (shd) {
-    const fill = parseColorVal(getAttr(shd, "w:fill"));
+    const fill = resolveShdColor(shd, theme);
     if (fill) out.shading = fill;
   }
 
   const pBdr = firstChild(pPr, "pBdr");
   if (pBdr) {
-    out.borders = { ...out.borders, ...parseBordersContainer(pBdr) };
+    out.borders = { ...out.borders, ...parseBordersContainer(pBdr, theme) };
   }
 
   const tabsEl = firstChild(pPr, "tabs");
@@ -510,6 +692,7 @@ interface NumLevelDef {
   lvlText: string;
   indentLeftPt: number;
   hangingPt: number;
+  rPr?: XmlElement;
 }
 
 function mimeFromPath(path: string): string {
@@ -599,10 +782,18 @@ export function buildDocModel(
     if (mEl) metadata.modified = getTextContent(mEl).trim();
   }
 
-  // 2. Parse styles.xml into style cascade resolver
+  // 1b. Parse word/theme/theme1.xml (theme color palette + major/minor theme fonts)
+  const docRelsForTheme = opc.rels.get(relsPathForPart(opc.mainDocumentPath)) ?? [];
+  const themeRel = docRelsForTheme.find((r) => !r.targetMode && (r.type === REL_TYPES.theme || /\/theme$/i.test(r.type)));
+  const themePath = themeRel
+    ? safeDecodeOpcPath(resolveOpcTarget(relsPathForPart(opc.mainDocumentPath), themeRel.target))
+    : "word/theme/theme1.xml";
+  const theme = parseThemeXml(opc.xmlDocs.get(themePath) ?? opc.xmlDocs.get("word/theme/theme1.xml"));
+
+  // 2. Parse styles.xml into style cascade resolver (paragraphs, runs, AND full conditional table styles!)
   const stylesDoc = opc.xmlDocs.get("word/styles.xml");
-  let docDefaultRun = { ...DEFAULT_RUN_STYLE };
-  let docDefaultPara = { ...DEFAULT_PARA_STYLE, runDefaults: { ...DEFAULT_RUN_STYLE } };
+  let docDefaultRun = { ...DEFAULT_RUN_STYLE, fontFamily: theme.minorFont };
+  let docDefaultPara = { ...DEFAULT_PARA_STYLE, runDefaults: { ...docDefaultRun } };
   const rawStyles = new Map<string, XmlElement>();
   let defaultParaStyleId: string | undefined;
 
@@ -610,10 +801,10 @@ export function buildDocModel(
     const defs = firstChild(stylesDoc, "docDefaults");
     if (defs) {
       const rDef = firstChild(defs, "rPrDefault");
-      if (rDef) docDefaultRun = applyRunProps(docDefaultRun, firstChild(rDef, "rPr"));
+      if (rDef) docDefaultRun = applyRunProps(docDefaultRun, firstChild(rDef, "rPr"), theme);
       docDefaultPara.runDefaults = { ...docDefaultRun };
       const pDef = firstChild(defs, "pPrDefault");
-      if (pDef) docDefaultPara = applyParaProps(docDefaultPara, firstChild(pDef, "pPr"));
+      if (pDef) docDefaultPara = applyParaProps(docDefaultPara, firstChild(pDef, "pPr"), theme);
     }
     for (const st of childElements(stylesDoc, "style")) {
       const sid = getAttr(st, "w:styleId");
@@ -626,7 +817,6 @@ export function buildDocModel(
   }
 
   const paraStyleCache = new Map<string, ResolvedParaStyle>();
-  const runStyleCache = new Map<string, ResolvedRunStyle>();
 
   const resolveParaStyle = (styleId?: string): ResolvedParaStyle => {
     const id = styleId ?? defaultParaStyleId;
@@ -672,16 +862,59 @@ export function buildDocModel(
       const sName = nameEl ? (getAttr(nameEl, "w:val") ?? "") : "";
       const nhm = /^heading\s*([1-9])$/i.exec(sName);
       if (nhm) resolved.headingLevel = parseInt(nhm[1], 10);
-      resolved = applyParaProps(resolved, firstChild(st, "pPr"));
-      resolved.runDefaults = applyRunProps(resolved.runDefaults, firstChild(st, "rPr"));
+      resolved = applyParaProps(resolved, firstChild(st, "pPr"), theme);
+      resolved.runDefaults = applyRunProps(resolved.runDefaults, firstChild(st, "rPr"), theme);
     }
 
     paraStyleCache.set(id, resolved);
     return resolved;
   };
 
-  const resolveTableStyleBorders = (tblStyleId?: string): BoxBorders => {
-    if (!tblStyleId) return {};
+  interface CellPadSpec {
+    top?: number;
+    bottom?: number;
+    left?: number;
+    right?: number;
+  }
+
+  interface TableStyleCond {
+    borders: BoxBorders;
+    bgColor?: string | null;
+    cellPad?: CellPadSpec;
+    vAlign?: "top" | "center" | "bottom";
+    pPrs: XmlElement[];
+    rPrs: XmlElement[];
+  }
+
+  interface ResolvedTableStyle {
+    borders: BoxBorders;
+    cellPad: CellPadSpec;
+    bgColor?: string | null;
+    pPrs: XmlElement[];
+    rPrs: XmlElement[];
+    conds: Map<string, TableStyleCond>;
+  }
+
+  const parseCellMarEl = (marEl: XmlElement | undefined): CellPadSpec | undefined => {
+    if (!marEl) return undefined;
+    const out: CellPadSpec = {};
+    const t = firstChild(marEl, "top");
+    const b = firstChild(marEl, "bottom");
+    const l = firstChild(marEl, "left") ?? firstChild(marEl, "start");
+    const r = firstChild(marEl, "right") ?? firstChild(marEl, "end");
+    if (t) out.top = twipsToPt(getAttr(t, "w:w"), 4);
+    if (b) out.bottom = twipsToPt(getAttr(b, "w:w"), 4);
+    if (l) out.left = twipsToPt(getAttr(l, "w:w"), 6);
+    if (r) out.right = twipsToPt(getAttr(r, "w:w"), 6);
+    return out;
+  };
+
+  const tableStyleCache = new Map<string, ResolvedTableStyle>();
+  const resolveTableStyle = (tblStyleId?: string): ResolvedTableStyle | null => {
+    if (!tblStyleId) return null;
+    const cached = tableStyleCache.get(tblStyleId);
+    if (cached) return cached;
+
     const chain: XmlElement[] = [];
     const seen = new Set<string>();
     let curId: string | undefined = tblStyleId;
@@ -693,22 +926,77 @@ export function buildDocModel(
       const bo = firstChild(st, "basedOn");
       curId = bo ? getAttr(bo, "w:val") : undefined;
     }
-    let borders: BoxBorders = {};
+    if (chain.length === 0) return null;
+
+    const resolved: ResolvedTableStyle = {
+      borders: {},
+      cellPad: {},
+      pPrs: [],
+      rPrs: [],
+      conds: new Map(),
+    };
+
     for (const st of chain) {
       const tp = firstChild(st, "tblPr");
-      const tb = tp ? firstChild(tp, "tblBorders") : undefined;
-      if (tb) borders = { ...borders, ...parseBordersContainer(tb) };
+      if (tp) {
+        const tb = firstChild(tp, "tblBorders");
+        if (tb) resolved.borders = { ...resolved.borders, ...parseBordersContainer(tb, theme) };
+        const cm = parseCellMarEl(firstChild(tp, "tblCellMar"));
+        if (cm) resolved.cellPad = { ...resolved.cellPad, ...cm };
+        const tShd = resolveShdColor(firstChild(tp, "shd"), theme);
+        if (tShd) resolved.bgColor = tShd;
+      }
+      const tcp = firstChild(st, "tcPr");
+      if (tcp) {
+        const cb = firstChild(tcp, "tcBorders");
+        if (cb) resolved.borders = { ...resolved.borders, ...parseBordersContainer(cb, theme) };
+        const cShd = resolveShdColor(firstChild(tcp, "shd"), theme);
+        if (cShd) resolved.bgColor = cShd;
+        const cm = parseCellMarEl(firstChild(tcp, "tcMar"));
+        if (cm) resolved.cellPad = { ...resolved.cellPad, ...cm };
+      }
+      const stPpr = firstChild(st, "pPr");
+      if (stPpr) resolved.pPrs.push(stPpr);
+      const stRpr = firstChild(st, "rPr");
+      if (stRpr) resolved.rPrs.push(stRpr);
+
+      for (const tsp of childElements(st, "tblStylePr")) {
+        const cType = (getAttr(tsp, "w:type") ?? "").trim();
+        if (!cType) continue;
+        let cond = resolved.conds.get(cType);
+        if (!cond) {
+          cond = { borders: {}, pPrs: [], rPrs: [] };
+          resolved.conds.set(cType, cond);
+        }
+        const cTcp = firstChild(tsp, "tcPr");
+        if (cTcp) {
+          const cb = firstChild(cTcp, "tcBorders");
+          if (cb) cond.borders = { ...cond.borders, ...parseBordersContainer(cb, theme) };
+          const shd = resolveShdColor(firstChild(cTcp, "shd"), theme);
+          if (shd) cond.bgColor = shd;
+          const cm = parseCellMarEl(firstChild(cTcp, "tcMar"));
+          if (cm) cond.cellPad = { ...(cond.cellPad ?? {}), ...cm };
+          const va = firstChild(cTcp, "vAlign");
+          if (va) {
+            const v = (getAttr(va, "w:val") ?? "").toLowerCase();
+            if (v === "center" || v === "bottom" || v === "top") cond.vAlign = v;
+          }
+        }
+        const cPpr = firstChild(tsp, "pPr");
+        if (cPpr) cond.pPrs.push(cPpr);
+        const cRpr = firstChild(tsp, "rPr");
+        if (cRpr) cond.rPrs.push(cRpr);
+      }
     }
-    return borders;
+
+    tableStyleCache.set(tblStyleId, resolved);
+    return resolved;
   };
 
   const resolveCharStyle = (base: ResolvedRunStyle, styleId?: string): ResolvedRunStyle => {
     if (!styleId) return { ...base };
     if (styleId.toLowerCase() === "hyperlink" && !rawStyles.has(styleId)) {
-      return { ...base, color: "#1D4ED8", underline: "single" };
-    }
-    if (runStyleCache.has(styleId)) {
-      return { ...base, ...runStyleCache.get(styleId)! };
+      return { ...base, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: "single" };
     }
     const chain: XmlElement[] = [];
     const seen = new Set<string>();
@@ -723,7 +1011,7 @@ export function buildDocModel(
     }
     let out = { ...base };
     for (const st of chain) {
-      out = applyRunProps(out, firstChild(st, "rPr"));
+      out = applyRunProps(out, firstChild(st, "rPr"), theme);
     }
     return out;
   };
@@ -747,6 +1035,7 @@ export function buildDocModel(
         const numFmt = (numFmtEl ? getAttr(numFmtEl, "w:val") : undefined) ?? "decimal";
         const lvlText = (lvlTextEl ? getAttr(lvlTextEl, "w:val") : undefined) ?? "%1.";
         const pPr = firstChild(lvl, "pPr");
+        const rPr = firstChild(lvl, "rPr");
         const ind = pPr ? firstChild(pPr, "ind") : undefined;
         const indentLeftPt = ind ? twipsToPt(getAttr(ind, "w:left") ?? getAttr(ind, "w:start"), (ilvl + 1) * 24) : (ilvl + 1) * 24;
         const hangingPt = ind ? twipsToPt(getAttr(ind, "w:hanging"), 18) : 18;
@@ -756,6 +1045,7 @@ export function buildDocModel(
           lvlText,
           indentLeftPt,
           hangingPt,
+          rPr,
         });
       }
       abstractLevels.set(aid, lvlMap);
@@ -768,11 +1058,14 @@ export function buildDocModel(
     }
   }
 
-  const nextListMarker = (numId: string, ilvl: number): { marker: string; indentLeftPt: number; hangingPt: number } | null => {
+  const nextListMarker = (
+    numId: string,
+    ilvl: number,
+  ): { marker: string; indentLeftPt: number; hangingPt: number; rPr?: XmlElement } | null => {
     if (numId === "0") return null;
     const aid = numToAbstract.get(numId);
     const lvlMap = aid ? abstractLevels.get(aid) : undefined;
-    const def = lvlMap?.get(ilvl) ?? {
+    const def: NumLevelDef = lvlMap?.get(ilvl) ?? {
       start: 1,
       numFmt: "bullet",
       lvlText: "•",
@@ -791,7 +1084,7 @@ export function buildDocModel(
 
     if (def.numFmt === "bullet") {
       const sym = def.lvlText && !/[\uF000-\uF0FF]/.test(def.lvlText) ? def.lvlText : ilvl % 3 === 0 ? "•" : ilvl % 3 === 1 ? "◦" : "▪";
-      return { marker: sym, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt };
+      return { marker: sym, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt, rPr: def.rPr };
     }
     const text = def.lvlText.replace(/%([1-9])/g, (_m, d: string) => {
       const lvlIdx = parseInt(d, 10) - 1;
@@ -799,7 +1092,7 @@ export function buildDocModel(
       const val = Math.max(1, counters![lvlIdx] || lvlDef?.start || 1);
       return formatNumValue(val, lvlDef?.numFmt ?? def.numFmt);
     });
-    return { marker: text, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt };
+    return { marker: text, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt, rPr: def.rPr };
   };
 
   // Bookmark map & counters
@@ -830,7 +1123,27 @@ export function buildDocModel(
   };
 
   // 4. Story parser (shared across main document, headers, footers, footnotes, endnotes)
-  const parseParagraph = (p: XmlElement, partPath: string, collectOutline: boolean): ParagraphBlock => {
+  interface ActiveField {
+    phase: "instr" | "result";
+    instr: string;
+    link?: DocLink;
+    fieldKind?: string;
+    fieldTarget?: string;
+  }
+
+  interface CellStyleContext {
+    pPrs: XmlElement[];
+    rPrs: XmlElement[];
+  }
+
+  const parseParagraph = (
+    p: XmlElement,
+    partPath: string,
+    collectOutline: boolean,
+    storyFieldStack: ActiveField[],
+    cellStyleCtx?: CellStyleContext,
+    extraBlocksOut?: DocBlock[],
+  ): ParagraphBlock => {
     paragraphCount++;
     const { relsPath: partRelsPath, byId: relById } = getRelInfoForPart(partPath);
 
@@ -838,41 +1151,40 @@ export function buildDocModel(
     const pStyleEl = pPr ? firstChild(pPr, "pStyle") : undefined;
     const pStyleId = pStyleEl ? getAttr(pStyleEl, "w:val") : undefined;
     let style = resolveParaStyle(pStyleId);
-    if (pPr) style = applyParaProps(style, pPr);
+    // Apply table-style conditional formatting BEFORE direct paragraph/run overrides!
+    if (cellStyleCtx) {
+      for (const cp of cellStyleCtx.pPrs) style = applyParaProps(style, cp, theme);
+      for (const cr of cellStyleCtx.rPrs) {
+        style = { ...style, runDefaults: applyRunProps(style.runDefaults, cr, theme) };
+      }
+    }
+    if (pPr) style = applyParaProps(style, pPr, theme);
 
-    // List numbering
+    // List numbering: check direct <w:pPr><w:numPr> first, then style-inherited numId/numIlvl!
     let listMarker: string | undefined;
-    const numPr = pPr ? firstChild(pPr, "numPr") : undefined;
-    if (numPr) {
-      const nidEl = firstChild(numPr, "numId");
-      const ilvlEl = firstChild(numPr, "ilvl");
-      const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
-      const ilvl = parseInt((ilvlEl ? getAttr(ilvlEl, "w:val") : undefined) ?? "0", 10);
-      if (nid && nid !== "0") {
-        const lm = nextListMarker(nid, Number.isNaN(ilvl) ? 0 : Math.max(0, Math.min(8, ilvl)));
-        if (lm) {
-          listMarker = lm.marker;
-          if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
-            style = {
-              ...style,
-              indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
-              firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt,
-            };
-          }
+    let listMarkerStyle: ResolvedRunStyle | undefined;
+    const effectiveNumId = style.numId;
+    const effectiveIlvl = style.numIlvl ?? 0;
+    if (effectiveNumId && effectiveNumId !== "0") {
+      const lm = nextListMarker(effectiveNumId, effectiveIlvl);
+      if (lm) {
+        listMarker = lm.marker;
+        if (lm.rPr) {
+          listMarkerStyle = applyRunProps(style.runDefaults, lm.rPr, theme);
+        }
+        if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
+          style = {
+            ...style,
+            indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
+            firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt,
+          };
         }
       }
     }
 
     const inlines: DocInline[] = [];
     const activeComments = new Set<string>();
-    interface ActiveField {
-      phase: "instr" | "result";
-      instr: string;
-      link?: DocLink;
-      fieldKind?: string;
-      fieldTarget?: string;
-    }
-    const fieldStack: ActiveField[] = [];
+    const fieldStack = storyFieldStack;
     const currentField = (): ActiveField | undefined => fieldStack[fieldStack.length - 1];
     const activeFieldLink = (): DocLink | undefined => {
       for (let k = fieldStack.length - 1; k >= 0; k--) {
@@ -890,7 +1202,9 @@ export function buildDocModel(
     ) => {
       const rel = relById.get(rid);
       if (!rel || rel.targetMode) return;
-      const targetPath = resolveOpcTarget(partRelsPath, rel.target);
+      const rawTargetPath = resolveOpcTarget(partRelsPath, rel.target);
+      const decodedTargetPath = safeDecodeOpcPath(rawTargetPath);
+      const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedTargetPath) ? decodedTargetPath : rawTargetPath;
       const bytes = entries.get(targetPath);
       if (!bytes) return;
       const insp = mediaInfo.get(targetPath);
@@ -922,11 +1236,11 @@ export function buildDocModel(
       const rStyleEl = rPr ? firstChild(rPr, "rStyle") : undefined;
       const rStyleId = rStyleEl ? getAttr(rStyleEl, "w:val") : undefined;
       let runStyle = rStyleId ? resolveCharStyle(style.runDefaults, rStyleId) : style.runDefaults;
-      if (rPr) runStyle = applyRunProps(runStyle, rPr);
+      if (rPr) runStyle = applyRunProps(runStyle, rPr, theme);
 
       const effectiveLink = inheritedLink ?? activeFieldLink();
       if (effectiveLink && runStyle.color === style.runDefaults.color) {
-        runStyle = { ...runStyle, color: "#1D4ED8", underline: runStyle.underline ?? "single" };
+        runStyle = { ...runStyle, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: runStyle.underline ?? "single" };
       }
 
       for (const ch of r.children) {
@@ -1048,14 +1362,65 @@ export function buildDocModel(
           } else {
             const txbx = findAll(ch, "txbxContent")[0];
             if (txbx) {
-              const boxText = getTextContent(txbx).trim();
-              if (boxText) {
-                inlines.push({
-                  kind: "text",
-                  text: boxText,
-                  style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
-                  link: runLink,
+              // Parse rich styled blocks inside <w:txbxContent> (preserving bold, colors, links, borders!)
+              const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+              if (boxBlocks.length > 0 && extraBlocksOut) {
+                const spPr = findAll(ch, "spPr")[0];
+                const solidFill = spPr ? firstChild(spPr, "solidFill") : undefined;
+                const fillSrgb = solidFill ? firstChild(solidFill, "srgbClr") : undefined;
+                const fillScheme = solidFill ? firstChild(solidFill, "schemeClr") : undefined;
+                const boxBg =
+                  (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ??
+                  (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ??
+                  "#F8FAFC";
+                const lnEl = spPr ? firstChild(spPr, "ln") : undefined;
+                const lnFill = lnEl ? firstChild(lnEl, "solidFill") : undefined;
+                const lnSrgb = lnFill ? firstChild(lnFill, "srgbClr") : undefined;
+                const lnScheme = lnFill ? firstChild(lnFill, "schemeClr") : undefined;
+                const borderCol =
+                  (lnSrgb ? parseColorVal(getAttr(lnSrgb, "val")) : null) ??
+                  (lnScheme ? resolveThemeColor(theme, getAttr(lnScheme, "val")) : null) ??
+                  "#CBD5E1";
+                const boxBorder: BorderSpec = { style: "single", widthPt: 0.75, color: borderCol };
+                extraBlocksOut.push({
+                  kind: "table",
+                  colWidthsPt: [468],
+                  totalWidthPt: 468,
+                  align: "left",
+                  borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                  rows: [
+                    {
+                      isHeader: false,
+                      cantSplit: false,
+                      cells: [
+                        {
+                          colSpan: 1,
+                          rowSpan: 1,
+                          skipped: false,
+                          widthPt: 468,
+                          bgColor: boxBg,
+                          borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                          vAlign: "top",
+                          padTopPt: 6,
+                          padBottomPt: 6,
+                          padLeftPt: 10,
+                          padRightPt: 10,
+                          blocks: boxBlocks,
+                        },
+                      ],
+                    },
+                  ],
                 });
+              } else {
+                const boxText = getTextContent(txbx).trim();
+                if (boxText) {
+                  inlines.push({
+                    kind: "text",
+                    text: boxText,
+                    style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
+                    link: runLink,
+                  });
+                }
               }
             }
           }
@@ -1157,34 +1522,64 @@ export function buildDocModel(
       kind: "paragraph",
       style,
       listMarker,
+      listMarkerStyle,
       inlines,
       anchorId,
     };
   };
 
-  const parseTable = (tbl: XmlElement, partPath: string, collectOutline: boolean): TableBlock => {
+  const parseTableLook = (tblPr: XmlElement | undefined) => {
+    const look = tblPr ? firstChild(tblPr, "tblLook") : undefined;
+    if (!look) {
+      return { firstRow: true, lastRow: false, firstColumn: true, lastColumn: false, noHBand: false, noVBand: true };
+    }
+    const rawHex = parseInt(getAttr(look, "w:val") ?? "0", 16) || 0;
+    const readFlag = (attr: string, bit: number, defVal: boolean): boolean => {
+      const a = getAttr(look, attr);
+      if (a !== undefined) return a === "1" || a.toLowerCase() === "true";
+      if (rawHex > 0) return (rawHex & bit) !== 0;
+      return defVal;
+    };
+    return {
+      firstRow: readFlag("w:firstRow", 0x0020, true),
+      lastRow: readFlag("w:lastRow", 0x0040, false),
+      firstColumn: readFlag("w:firstColumn", 0x0080, false),
+      lastColumn: readFlag("w:lastColumn", 0x0100, false),
+      noHBand: readFlag("w:noHBand", 0x0200, false),
+      noVBand: readFlag("w:noVBand", 0x0400, true),
+    };
+  };
+
+  const parseTable = (
+    tbl: XmlElement,
+    partPath: string,
+    collectOutline: boolean,
+    storyFieldStack: ActiveField[],
+  ): TableBlock => {
     tableCount++;
     const tblPr = firstChild(tbl, "tblPr");
     const tblStyleEl = tblPr ? firstChild(tblPr, "tblStyle") : undefined;
-    const styleBorders = resolveTableStyleBorders(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
-    const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined);
-    const tblBorders: BoxBorders = { ...styleBorders, ...directBorders };
+    const tblStyle = resolveTableStyle(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
+    const look = parseTableLook(tblPr);
+    const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
+    const tblBorders: BoxBorders = { ...(tblStyle?.borders ?? {}), ...directBorders };
     const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
     const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
     const align: "left" | "center" | "right" = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
 
-    // Default table borders if none specified (so borders render cleanly when styled)
-    const defaultCellPad = { top: 4, bottom: 4, left: 6, right: 6 };
-    const tblCellMar = tblPr ? firstChild(tblPr, "tblCellMar") : undefined;
+    // Default table cell padding (inherit from table style, then override from direct tblCellMar)
+    const defaultCellPad = {
+      top: tblStyle?.cellPad.top ?? 4,
+      bottom: tblStyle?.cellPad.bottom ?? 4,
+      left: tblStyle?.cellPad.left ?? 6,
+      right: tblStyle?.cellPad.right ?? 6,
+    };
+    const tblCellMar = parseCellMarEl(tblPr ? firstChild(tblPr, "tblCellMar") : undefined);
     if (tblCellMar) {
-      const t = firstChild(tblCellMar, "top");
-      const b = firstChild(tblCellMar, "bottom");
-      const l = firstChild(tblCellMar, "left") ?? firstChild(tblCellMar, "start");
-      const r = firstChild(tblCellMar, "right") ?? firstChild(tblCellMar, "end");
-      if (t) defaultCellPad.top = twipsToPt(getAttr(t, "w:w"), 4);
-      if (b) defaultCellPad.bottom = twipsToPt(getAttr(b, "w:w"), 4);
-      if (l) defaultCellPad.left = twipsToPt(getAttr(l, "w:w"), 6);
-      if (r) defaultCellPad.right = twipsToPt(getAttr(r, "w:w"), 6);
+      if (tblCellMar.top !== undefined) defaultCellPad.top = tblCellMar.top;
+      if (tblCellMar.bottom !== undefined) defaultCellPad.bottom = tblCellMar.bottom;
+      if (tblCellMar.left !== undefined) defaultCellPad.left = tblCellMar.left;
+      if (tblCellMar.right !== undefined) defaultCellPad.right = tblCellMar.right;
     }
 
     const grid = firstChild(tbl, "tblGrid");
@@ -1196,12 +1591,14 @@ export function buildDocModel(
     }
 
     const trEls = childElements(tbl, "tr");
+    const totalRows = trEls.length;
     const rows: TableRowModel[] = [];
 
     // Build grid tracker to resolve vMerge rowSpans accurately!
     const vMergeOrigin = new Map<number, TableCellModel>(); // colIdx -> originating cell
 
-    for (const tr of trEls) {
+    for (let rIdx = 0; rIdx < trEls.length; rIdx++) {
+      const tr = trEls[rIdx];
       const trPr = firstChild(tr, "trPr");
       const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
       const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
@@ -1241,7 +1638,10 @@ export function buildDocModel(
         colIdx += gridBefore;
       }
 
-      for (const tc of childElements(tr, "tc")) {
+      const tcEls = childElements(tr, "tc");
+      const totalColsEst = Math.max(colWidthsPt.length, tcEls.length + gridBefore + gridAfter);
+
+      for (const tc of tcEls) {
         const tcPr = firstChild(tc, "tcPr");
         const gs = tcPr ? firstChild(tcPr, "gridSpan") : undefined;
         const colSpan = Math.max(1, parseInt(gs ? (getAttr(gs, "w:val") ?? "1") : "1", 10) || 1);
@@ -1267,19 +1667,85 @@ export function buildDocModel(
           }
         }
 
-        const shd = tcPr ? firstChild(tcPr, "shd") : undefined;
-        const bgColor = shd ? parseColorVal(getAttr(shd, "w:fill")) : null;
-        const tcBorders = parseBordersContainer(tcPr ? firstChild(tcPr, "tcBorders") : undefined);
+        // Resolve conditional table style cascade (ECMA-376 §17.7.6.1):
+        // base -> vertBand -> horzBand -> firstCol/lastCol -> firstRow/lastRow -> corner cells -> direct tcPr
+        let condBg: string | null = tblStyle?.bgColor ?? null;
+        let condBorders: BoxBorders = {};
+        let condVAlign: "top" | "center" | "bottom" = "top";
+        const condPad = { ...defaultCellPad };
+        const cellPprs: XmlElement[] = tblStyle ? [...tblStyle.pPrs] : [];
+        const cellRprs: XmlElement[] = tblStyle ? [...tblStyle.rPrs] : [];
+
+        if (tblStyle && tblStyle.conds.size > 0) {
+          const isFirstRow = look.firstRow && rIdx === 0;
+          const isLastRow = look.lastRow && rIdx === totalRows - 1 && totalRows > 1;
+          const isFirstCol = look.firstColumn && colIdx === 0;
+          const isLastCol = look.lastColumn && colIdx + colSpan >= totalColsEst && totalColsEst > 1;
+
+          const activeConds: string[] = [];
+          if (!look.noVBand && !isFirstCol && !isLastCol) {
+            const vBandIdx = look.firstColumn ? colIdx - 1 : colIdx;
+            activeConds.push(vBandIdx % 2 === 0 ? "band1Vert" : "band2Vert");
+          }
+          if (!look.noHBand && !isFirstRow && !isLastRow) {
+            const hBandIdx = look.firstRow ? rIdx - 1 : rIdx;
+            activeConds.push(hBandIdx % 2 === 0 ? "band1Horz" : "band2Horz");
+          }
+          if (isFirstCol) activeConds.push("firstCol");
+          if (isLastCol) activeConds.push("lastCol");
+          if (isFirstRow) activeConds.push("firstRow");
+          if (isLastRow) activeConds.push("lastRow");
+          if (isFirstRow && isFirstCol) activeConds.push("nwCell");
+          if (isFirstRow && isLastCol) activeConds.push("neCell");
+          if (isLastRow && isFirstCol) activeConds.push("swCell");
+          if (isLastRow && isLastCol) activeConds.push("seCell");
+
+          for (const key of activeConds) {
+            const cond = tblStyle.conds.get(key);
+            if (!cond) continue;
+            if (cond.bgColor) condBg = cond.bgColor;
+            condBorders = { ...condBorders, ...cond.borders };
+            if (cond.vAlign) condVAlign = cond.vAlign;
+            if (cond.cellPad) {
+              if (cond.cellPad.top !== undefined) condPad.top = cond.cellPad.top;
+              if (cond.cellPad.bottom !== undefined) condPad.bottom = cond.cellPad.bottom;
+              if (cond.cellPad.left !== undefined) condPad.left = cond.cellPad.left;
+              if (cond.cellPad.right !== undefined) condPad.right = cond.cellPad.right;
+            }
+            for (const cp of cond.pPrs) cellPprs.push(cp);
+            for (const cr of cond.rPrs) cellRprs.push(cr);
+          }
+        }
+
+        const directShd = tcPr ? resolveShdColor(firstChild(tcPr, "shd"), theme) : null;
+        const bgColor = directShd ?? condBg;
+        const directTcBorders = parseBordersContainer(tcPr ? firstChild(tcPr, "tcBorders") : undefined, theme);
+        const tcBorders: BoxBorders = { ...condBorders, ...directTcBorders };
+        const directTcMar = parseCellMarEl(tcPr ? firstChild(tcPr, "tcMar") : undefined);
+        if (directTcMar) {
+          if (directTcMar.top !== undefined) condPad.top = directTcMar.top;
+          if (directTcMar.bottom !== undefined) condPad.bottom = directTcMar.bottom;
+          if (directTcMar.left !== undefined) condPad.left = directTcMar.left;
+          if (directTcMar.right !== undefined) condPad.right = directTcMar.right;
+        }
         const vAlignEl = tcPr ? firstChild(tcPr, "vAlign") : undefined;
-        const vAlignRaw = vAlignEl ? (getAttr(vAlignEl, "w:val") ?? "top").toLowerCase() : "top";
+        const vAlignRaw = vAlignEl ? (getAttr(vAlignEl, "w:val") ?? condVAlign).toLowerCase() : condVAlign;
         const vAlign: "top" | "center" | "bottom" = vAlignRaw === "center" ? "center" : vAlignRaw === "bottom" ? "bottom" : "top";
+
+        const cellStyleCtx: CellStyleContext | undefined =
+          cellPprs.length > 0 || cellRprs.length > 0 ? { pPrs: cellPprs, rPrs: cellRprs } : undefined;
 
         const blocks: DocBlock[] = [];
         for (const ch of tc.children) {
           if (ch.kind !== "element") continue;
           const ln = localName(ch.name);
-          if (ln === "p") blocks.push(parseParagraph(ch, partPath, collectOutline));
-          else if (ln === "tbl") blocks.push(parseTable(ch, partPath, collectOutline));
+          if (ln === "p") {
+            const extra: DocBlock[] = [];
+            blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
+            for (const eb of extra) blocks.push(eb);
+          } else if (ln === "tbl") {
+            blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+          }
         }
 
         const cell: TableCellModel = {
@@ -1290,10 +1756,10 @@ export function buildDocModel(
           bgColor,
           borders: tcBorders,
           vAlign,
-          padTopPt: defaultCellPad.top,
-          padBottomPt: defaultCellPad.bottom,
-          padLeftPt: defaultCellPad.left,
-          padRightPt: defaultCellPad.right,
+          padTopPt: condPad.top,
+          padBottomPt: condPad.bottom,
+          padLeftPt: condPad.left,
+          padRightPt: condPad.right,
           blocks,
         };
 
@@ -1325,16 +1791,25 @@ export function buildDocModel(
     return { kind: "table", colWidthsPt, totalWidthPt, align, borders: tblBorders, rows };
   };
 
-  const parseBlocksFromContainer = (container: XmlElement, partPath: string, collectOutline: boolean): DocBlock[] => {
+  const parseBlocksFromContainer = (
+    container: XmlElement,
+    partPath: string,
+    collectOutline: boolean,
+    storyFieldStack: ActiveField[] = [],
+  ): DocBlock[] => {
     const blocks: DocBlock[] = [];
     for (const ch of container.children) {
       if (ch.kind !== "element") continue;
       const ln = localName(ch.name);
-      if (ln === "p") blocks.push(parseParagraph(ch, partPath, collectOutline));
-      else if (ln === "tbl") blocks.push(parseTable(ch, partPath, collectOutline));
-      else if (ln === "sdt") {
+      if (ln === "p") {
+        const extra: DocBlock[] = [];
+        blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, undefined, extra));
+        for (const eb of extra) blocks.push(eb);
+      } else if (ln === "tbl") {
+        blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+      } else if (ln === "sdt") {
         const sc = firstChild(ch, "sdtContent");
-        if (sc) blocks.push(...parseBlocksFromContainer(sc, partPath, collectOutline));
+        if (sc) blocks.push(...parseBlocksFromContainer(sc, partPath, collectOutline, storyFieldStack));
       }
     }
     return blocks;
@@ -1424,6 +1899,7 @@ export function buildDocModel(
   if (mainBody) {
     let curBlocks: DocBlock[] = [];
     let finalSectPr: XmlElement | undefined;
+    const mainStoryFields: ActiveField[] = [];
 
     for (const ch of mainBody.children) {
       if (ch.kind !== "element") continue;
@@ -1431,7 +1907,8 @@ export function buildDocModel(
       if (ln === "sectPr") {
         finalSectPr = ch;
       } else if (ln === "p") {
-        const pb = parseParagraph(ch, opc.mainDocumentPath, true);
+        const extra: DocBlock[] = [];
+        const pb = parseParagraph(ch, opc.mainDocumentPath, true, mainStoryFields, undefined, extra);
         const pPr = firstChild(ch, "pPr");
         const pSect = pPr ? firstChild(pPr, "sectPr") : undefined;
         if (pSect) {
@@ -1439,16 +1916,18 @@ export function buildDocModel(
           const bt = (btEl ? getAttr(btEl, "w:val") : undefined) ?? "nextPage";
           pb.sectionBreakAfter = bt;
           curBlocks.push(pb);
+          for (const eb of extra) curBlocks.push(eb);
           sections.push(buildSectionFromSectPr(pSect, curBlocks));
           curBlocks = [];
         } else {
           curBlocks.push(pb);
+          for (const eb of extra) curBlocks.push(eb);
         }
       } else if (ln === "tbl") {
-        curBlocks.push(parseTable(ch, opc.mainDocumentPath, true));
+        curBlocks.push(parseTable(ch, opc.mainDocumentPath, true, mainStoryFields));
       } else if (ln === "sdt") {
         const sc = firstChild(ch, "sdtContent");
-        if (sc) curBlocks.push(...parseBlocksFromContainer(sc, opc.mainDocumentPath, true));
+        if (sc) curBlocks.push(...parseBlocksFromContainer(sc, opc.mainDocumentPath, true, mainStoryFields));
       }
     }
 

@@ -633,6 +633,8 @@ export async function parseAndSalvageZip(
   // 1. Attempt Central Directory parsing via EOCD
   const eocdOff = findEocdOffset(rawBytes, view);
   let cdValid = false;
+  let cdComplete = false;
+  const cdRanges: Array<[number, number]> = [];
 
   if (eocdOff >= 0) {
     const commentLen = readU16(view, eocdOff + 20);
@@ -744,12 +746,21 @@ export async function parseAndSalvageZip(
           source: "central-directory",
         });
         seenOffsets.add(actualLfhOff);
+        // Record the byte span of this valid CD entry so fallback carving never carves
+        // embedded ZIP/XLSX payloads (e.g., word/embeddings/*.xlsx) inside it!
+        if (actualLfhOff + 30 <= rawBytes.length && readU32(view, actualLfhOff) === SIG_LFH) {
+          const lNameLen = readU16(view, actualLfhOff + 26);
+          const lExtraLen = readU16(view, actualLfhOff + 28);
+          const spanEnd = Math.min(rawBytes.length, actualLfhOff + 30 + lNameLen + lExtraLen + compSize);
+          cdRanges.push([actualLfhOff, spanEnd]);
+        }
         parsed++;
         pos += 46 + nameLen + extraLen + entryCommentLen;
       }
 
       if (parsed > 0) {
         cdValid = true;
+        cdComplete = parsed >= cdCount;
         if (parsed < cdCount) {
           pushDiag(
             "error",
@@ -779,27 +790,46 @@ export async function parseAndSalvageZip(
     );
   }
 
-  // 2. Always carve Local File Headers to catch orphaned entries or recover from missing/corrupted CD
-  const carved = carveLocalFileHeaders(rawBytes, view);
-  if (!cdValid) {
-    for (const c of carved) {
-      const { issues } = sanitizeZipPath(c.originalName);
-      if (issues.length > 0) {
-        pushDiag("warning", "OPC §9.1 / PKZIP", c.originalName, issues.join("; "), `Normalized carved entry path to '${c.name}'.`);
+  // 2. Carve Local File Headers ONLY when Central Directory is missing/corrupted/incomplete,
+  //    or when unindexed bytes exist outside already-validated CD entry payload spans
+  //    (so embedded .xlsx/.zip parts in word/embeddings/ are NEVER mistaken for outer DOCX entries!).
+  let cdCoveredBytes = 0;
+  for (let r = 0; r < cdRanges.length; r++) {
+    cdCoveredBytes += cdRanges[r][1] - cdRanges[r][0];
+  }
+  const hasUnindexedGap =
+    !cdValid ||
+    !cdComplete ||
+    (eocdOff >= 0 && cdRanges.length > 0 && rawBytes.length - baseOffset - cdCoveredBytes > 65536);
+
+  if (hasUnindexedGap) {
+    const carved = carveLocalFileHeaders(rawBytes, view);
+    const isInsideCdPayload = (off: number): boolean => {
+      for (let r = 0; r < cdRanges.length; r++) {
+        if (off > cdRanges[r][0] && off < cdRanges[r][1]) return true;
       }
-      candidates.push(c);
-    }
-  } else {
-    for (const c of carved) {
-      if (!seenOffsets.has(c.lfhOffset)) {
-        pushDiag(
-          "warning",
-          "PKZIP §4.3.7",
-          c.name,
-          `Found orphaned Local File Header at offset ${c.lfhOffset} missing from Central Directory.`,
-          "Salvaged orphaned entry and re-indexed it in rebuilt Central Directory.",
-        );
+      return false;
+    };
+    if (!cdValid) {
+      for (const c of carved) {
+        const { issues } = sanitizeZipPath(c.originalName);
+        if (issues.length > 0) {
+          pushDiag("warning", "OPC §9.1 / PKZIP", c.originalName, issues.join("; "), `Normalized carved entry path to '${c.name}'.`);
+        }
         candidates.push(c);
+      }
+    } else {
+      for (const c of carved) {
+        if (!seenOffsets.has(c.lfhOffset) && !isInsideCdPayload(c.lfhOffset)) {
+          pushDiag(
+            "warning",
+            "PKZIP §4.3.7",
+            c.name,
+            `Found orphaned Local File Header at offset ${c.lfhOffset} missing from Central Directory.`,
+            "Salvaged orphaned entry and re-indexed it in rebuilt Central Directory.",
+          );
+          candidates.push(c);
+        }
       }
     }
   }
@@ -991,6 +1021,7 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
 
   interface PreparedEntry {
     nameBytes: Uint8Array;
+    flags: number;
     method: number;
     crc: number;
     comp: Uint8Array;
@@ -1005,6 +1036,15 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
   for (const name of names) {
     const raw = entries.get(name)!;
     const nameBytes = encodeUtf8(name);
+    // Set General Purpose Bit 11 (UTF-8) ONLY when entry name contains non-ASCII bytes (matches Word & Info-ZIP)
+    let hasNonAscii = false;
+    for (let i = 0; i < nameBytes.length; i++) {
+      if (nameBytes[i] >= 0x80) {
+        hasNonAscii = true;
+        break;
+      }
+    }
+    const flags = hasNonAscii ? 0x0800 : 0x0000;
     const crc = crc32(raw);
 
     let method = 0;
@@ -1019,6 +1059,7 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
 
     prepared.push({
       nameBytes,
+      flags,
       method,
       crc,
       comp,
@@ -1039,7 +1080,7 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
   for (const e of prepared) {
     view.setUint32(pos, SIG_LFH, true);
     view.setUint16(pos + 4, 20, true); // version needed 2.0
-    view.setUint16(pos + 6, 0x0800, true); // UTF-8 flag
+    view.setUint16(pos + 6, e.flags, true);
     view.setUint16(pos + 8, e.method, true);
     view.setUint16(pos + 10, dosTime, true);
     view.setUint16(pos + 12, dosDate, true);
@@ -1059,7 +1100,7 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
     view.setUint32(pos, SIG_CDH, true);
     view.setUint16(pos + 4, 20, true); // version made by
     view.setUint16(pos + 6, 20, true); // version needed
-    view.setUint16(pos + 8, 0x0800, true); // UTF-8 flag
+    view.setUint16(pos + 8, e.flags, true);
     view.setUint16(pos + 10, e.method, true);
     view.setUint16(pos + 12, dosTime, true);
     view.setUint16(pos + 14, dosDate, true);

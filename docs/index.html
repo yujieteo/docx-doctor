@@ -2366,6 +2366,8 @@ button.accent {
     const seenOffsets = new Set;
     const eocdOff = findEocdOffset(rawBytes, view);
     let cdValid = false;
+    let cdComplete = false;
+    const cdRanges = [];
     if (eocdOff >= 0) {
       const commentLen = readU16(view, eocdOff + 20);
       const trailingBytes = rawBytes.length - (eocdOff + 22 + commentLen);
@@ -2456,11 +2458,18 @@ button.accent {
             source: "central-directory"
           });
           seenOffsets.add(actualLfhOff);
+          if (actualLfhOff + 30 <= rawBytes.length && readU32(view, actualLfhOff) === SIG_LFH) {
+            const lNameLen = readU16(view, actualLfhOff + 26);
+            const lExtraLen = readU16(view, actualLfhOff + 28);
+            const spanEnd = Math.min(rawBytes.length, actualLfhOff + 30 + lNameLen + lExtraLen + compSize);
+            cdRanges.push([actualLfhOff, spanEnd]);
+          }
           parsed++;
           pos += 46 + nameLen + extraLen + entryCommentLen;
         }
         if (parsed > 0) {
           cdValid = true;
+          cdComplete = parsed >= cdCount;
           if (parsed < cdCount) {
             pushDiag("error", "PKZIP §4.3.16", "<archive>", `EOCD declared ${cdCount} entries, but only ${parsed} valid Central Directory headers were readable.`, "Cross-scanning Local File Headers to recover any missing entries.");
           }
@@ -2471,20 +2480,34 @@ button.accent {
     } else {
       pushDiag("critical", "PKZIP §4.3.16", "<archive>", "End of Central Directory (EOCD) record is missing or truncated.", "Activated raw Local File Header carving to salvage all recoverable ZIP entries and rebuild EOCD/CD.");
     }
-    const carved = carveLocalFileHeaders(rawBytes, view);
-    if (!cdValid) {
-      for (const c of carved) {
-        const { issues } = sanitizeZipPath(c.originalName);
-        if (issues.length > 0) {
-          pushDiag("warning", "OPC §9.1 / PKZIP", c.originalName, issues.join("; "), `Normalized carved entry path to '${c.name}'.`);
+    let cdCoveredBytes = 0;
+    for (let r = 0;r < cdRanges.length; r++) {
+      cdCoveredBytes += cdRanges[r][1] - cdRanges[r][0];
+    }
+    const hasUnindexedGap = !cdValid || !cdComplete || eocdOff >= 0 && cdRanges.length > 0 && rawBytes.length - baseOffset - cdCoveredBytes > 65536;
+    if (hasUnindexedGap) {
+      const carved = carveLocalFileHeaders(rawBytes, view);
+      const isInsideCdPayload = (off) => {
+        for (let r = 0;r < cdRanges.length; r++) {
+          if (off > cdRanges[r][0] && off < cdRanges[r][1])
+            return true;
         }
-        candidates.push(c);
-      }
-    } else {
-      for (const c of carved) {
-        if (!seenOffsets.has(c.lfhOffset)) {
-          pushDiag("warning", "PKZIP §4.3.7", c.name, `Found orphaned Local File Header at offset ${c.lfhOffset} missing from Central Directory.`, "Salvaged orphaned entry and re-indexed it in rebuilt Central Directory.");
+        return false;
+      };
+      if (!cdValid) {
+        for (const c of carved) {
+          const { issues } = sanitizeZipPath(c.originalName);
+          if (issues.length > 0) {
+            pushDiag("warning", "OPC §9.1 / PKZIP", c.originalName, issues.join("; "), `Normalized carved entry path to '${c.name}'.`);
+          }
           candidates.push(c);
+        }
+      } else {
+        for (const c of carved) {
+          if (!seenOffsets.has(c.lfhOffset) && !isInsideCdPayload(c.lfhOffset)) {
+            pushDiag("warning", "PKZIP §4.3.7", c.name, `Found orphaned Local File Header at offset ${c.lfhOffset} missing from Central Directory.`, "Salvaged orphaned entry and re-indexed it in rebuilt Central Directory.");
+            candidates.push(c);
+          }
         }
       }
     }
@@ -2601,6 +2624,14 @@ button.accent {
     for (const name of names) {
       const raw = entries.get(name);
       const nameBytes = encodeUtf8(name);
+      let hasNonAscii = false;
+      for (let i = 0;i < nameBytes.length; i++) {
+        if (nameBytes[i] >= 128) {
+          hasNonAscii = true;
+          break;
+        }
+      }
+      const flags = hasNonAscii ? 2048 : 0;
       const crc = crc32(raw);
       let method = 0;
       let comp = raw;
@@ -2613,6 +2644,7 @@ button.accent {
       }
       prepared.push({
         nameBytes,
+        flags,
         method,
         crc,
         comp,
@@ -2629,7 +2661,7 @@ button.accent {
     for (const e of prepared) {
       view.setUint32(pos, SIG_LFH, true);
       view.setUint16(pos + 4, 20, true);
-      view.setUint16(pos + 6, 2048, true);
+      view.setUint16(pos + 6, e.flags, true);
       view.setUint16(pos + 8, e.method, true);
       view.setUint16(pos + 10, dosTime, true);
       view.setUint16(pos + 12, dosDate, true);
@@ -2647,7 +2679,7 @@ button.accent {
       view.setUint32(pos, SIG_CDH, true);
       view.setUint16(pos + 4, 20, true);
       view.setUint16(pos + 6, 20, true);
-      view.setUint16(pos + 8, 2048, true);
+      view.setUint16(pos + 8, e.flags, true);
       view.setUint16(pos + 10, e.method, true);
       view.setUint16(pos + 12, dosTime, true);
       view.setUint16(pos + 14, dosDate, true);
@@ -2680,6 +2712,7 @@ button.accent {
   var CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
   var REL_TYPES = {
     officeDocument: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+    officeDocumentStrict: "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
     styles: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
     numbering: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
     settings: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
@@ -2768,6 +2801,15 @@ button.accent {
       }
     }
     return stack.join("/");
+  }
+  function safeDecodeOpcPath(path) {
+    if (path.indexOf("%") < 0)
+      return path;
+    try {
+      return decodeURIComponent(path);
+    } catch {
+      return path;
+    }
   }
   function isLikelyExternalUri(target) {
     const t = target.trim();
@@ -2896,6 +2938,7 @@ button.accent {
     const rels = new Map;
     const removedRelIds = new Map;
     const renamedRelIds = new Map;
+    const dirtyParts = new Set;
     const lowerToActual = new Map;
     for (const key of entries.keys()) {
       lowerToActual.set(key.toLowerCase(), key);
@@ -2905,9 +2948,13 @@ button.accent {
         continue;
       originalXml.set(partName, decodeUtf8(bytes));
       const parsed = parseAndRepairXml(bytes, partName, diagnostics);
+      if (parsed.hadIssues) {
+        dirtyParts.add(partName);
+      }
       if (parsed.root) {
         xmlDocs.set(partName, parsed.root);
       } else {
+        dirtyParts.add(partName);
         pushDiag("critical", "ECMA-376 Part 2 §9.1", partName, `XML part '${partName}' contained no recoverable root element.`, "Part will be regenerated if core or removed if non-essential.");
       }
     }
@@ -2927,6 +2974,7 @@ button.accent {
             "xmlns:r": KNOWN_NAMESPACES.r
           }, [makeElement("w:body", {}, [makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:t", {}, [])])])])]);
           xmlDocs.set("word/document.xml", docRoot);
+          dirtyParts.add("word/document.xml");
           entries.set("word/document.xml", encodeUtf8(serializeXml(docRoot)));
           lowerToActual.set("word/document.xml", "word/document.xml");
         }
@@ -2935,6 +2983,7 @@ button.accent {
     const allRelsPaths = Array.from(entries.keys()).filter((k) => k.toLowerCase().endsWith(".rels"));
     if (!allRelsPaths.includes("_rels/.rels")) {
       allRelsPaths.unshift("_rels/.rels");
+      dirtyParts.add("_rels/.rels");
       pushDiag("critical", "ECMA-376 Part 2 §9.3", "_rels/.rels", "Package root relationships part '_rels/.rels' is missing.", "Synthesized '_rels/.rels' pointing to main document part.");
     }
     const docRelsPath = relsPathForPart(mainDocumentPath);
@@ -2949,6 +2998,7 @@ button.accent {
       const renamedMap = new Map;
       removedRelIds.set(rPath, removedSet);
       renamedRelIds.set(rPath, renamedMap);
+      let relsMutated = !doc;
       if (doc) {
         const relEls = childElements(doc, "Relationship");
         for (const el of relEls) {
@@ -2958,34 +3008,42 @@ button.accent {
           let targetMode = el.attrs.get("TargetMode")?.trim();
           if (!id) {
             id = nextRelId(list);
+            relsMutated = true;
             pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${id}'.`);
           }
           if (seenIds.has(id)) {
             const newId = nextRelId(list);
             renamedMap.set(id, newId);
+            relsMutated = true;
             pushDiag("critical", "ECMA-376 Part 2 §9.3", rPath, `Duplicate Relationship Id '${id}' detected.`, `Reassigned duplicate to '${newId}'.`);
             id = newId;
           }
           seenIds.add(id);
           if (!type) {
+            relsMutated = true;
             pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.");
             removedSet.add(id);
             continue;
           }
           const isHyperlinkRel = type === REL_TYPES.hyperlink || /\/hyperlink$/i.test(type);
           const looksExternal = isLikelyExternalUri(target);
-          if (targetMode === "External" || looksExternal || isHyperlinkRel && !target.startsWith("#") && !entries.has(resolveOpcTarget(rPath, target))) {
+          const resolvedProbe = resolveOpcTarget(rPath, target);
+          const probeExists = entries.has(resolvedProbe) || entries.has(safeDecodeOpcPath(resolvedProbe));
+          if (targetMode === "External" || looksExternal || isHyperlinkRel && !target.startsWith("#") && !probeExists) {
             if (targetMode !== "External") {
+              relsMutated = true;
               pushDiag("critical", "ECMA-376 Part 2 §9.3.2.2", rPath, `External relationship '${id}' (Target='${target}') is missing TargetMode="External" (causes Word "unreadable content" error).`, `Added TargetMode="External" to relationship '${id}'.`, `<Relationship Id="${id}" Target="${target}"/>`, `<Relationship Id="${id}" Target="${target}" TargetMode="External"/>`);
               targetMode = "External";
             }
             if (!target) {
+              relsMutated = true;
               pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `External relationship '${id}' has empty Target.`, "Removed broken relationship.");
               removedSet.add(id);
               continue;
             }
             const sanitized = sanitizeExternalUri(target);
             if (sanitized.changed) {
+              relsMutated = true;
               pushDiag("critical", "ECMA-376 Part 2 §9.3 / RFC 3986", rPath, `External relationship '${id}' contains invalid unescaped URI characters ('${target}').`, `Percent-encoded Target to '${sanitized.uri}'.`, target, sanitized.uri);
               target = sanitized.uri;
             }
@@ -2993,18 +3051,22 @@ button.accent {
           } else {
             if (target.includes("\\")) {
               const fixed = target.replace(/\\/g, "/");
+              relsMutated = true;
               pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`);
               target = fixed;
             }
             const resolved = resolveOpcTarget(rPath, target);
-            if (!entries.has(resolved)) {
-              const caseHit = lowerToActual.get(resolved.toLowerCase());
+            const decodedResolved = safeDecodeOpcPath(resolved);
+            if (!entries.has(resolved) && !entries.has(decodedResolved)) {
+              const caseHit = lowerToActual.get(resolved.toLowerCase()) ?? lowerToActual.get(decodedResolved.toLowerCase());
               if (caseHit) {
                 const baseDir = owningDirFromRelsPath(rPath);
                 const fixedRel = baseDir && caseHit.startsWith(baseDir + "/") ? caseHit.slice(baseDir.length + 1) : `/${caseHit}`;
+                relsMutated = true;
                 pushDiag("warning", "ECMA-376 Part 2 §9.1.1", rPath, `Relationship '${id}' target '${target}' had case mismatch against package part '${caseHit}'.`, `Updated Target to '${fixedRel}'.`);
                 target = fixedRel;
               } else {
+                relsMutated = true;
                 pushDiag("critical", "ECMA-376 Part 2 §9.3", rPath, `Dangling internal relationship '${id}' points to missing part '${resolved}' (Target='${target}').`, `Removed dangling relationship '${id}' and scheduled reference cleanup.`);
                 removedSet.add(id);
                 continue;
@@ -3014,26 +3076,30 @@ button.accent {
           }
         }
       }
+      if (relsMutated)
+        dirtyParts.add(rPath);
       rels.set(rPath, list);
     }
     const rootRels = rels.get("_rels/.rels");
-    let officeRel = rootRels.find((r) => r.type === REL_TYPES.officeDocument);
+    let officeRel = rootRels.find((r) => r.type === REL_TYPES.officeDocument || r.type === REL_TYPES.officeDocumentStrict || /\/relationships\/officeDocument$/i.test(r.type));
     if (!officeRel) {
       const id = nextRelId(rootRels);
       officeRel = { id, type: REL_TYPES.officeDocument, target: mainDocumentPath };
       rootRels.push(officeRel);
+      dirtyParts.add("_rels/.rels");
       pushDiag("critical", "ECMA-376 Part 1 §11.3.10", "_rels/.rels", "Root relationships missing 'officeDocument' relationship to main document part.", `Added Relationship ${id} -> '${mainDocumentPath}'.`);
     } else {
-      mainDocumentPath = resolveOpcTarget("_rels/.rels", officeRel.target);
+      mainDocumentPath = safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", officeRel.target));
     }
     const optionalRootParts = [
       { path: "docProps/core.xml", type: REL_TYPES.coreProps },
       { path: "docProps/app.xml", type: REL_TYPES.appProps }
     ];
     for (const op of optionalRootParts) {
-      if (entries.has(op.path) && !rootRels.some((r) => resolveOpcTarget("_rels/.rels", r.target) === op.path)) {
+      if (entries.has(op.path) && !rootRels.some((r) => safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", r.target)).toLowerCase() === op.path.toLowerCase())) {
         const id = nextRelId(rootRels);
         rootRels.push({ id, type: op.type, target: op.path });
+        dirtyParts.add("_rels/.rels");
         pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
       }
     }
@@ -3052,10 +3118,11 @@ button.accent {
     ];
     for (const cand of orphanCandidates) {
       if (entries.has(cand.path)) {
-        const alreadyLinked = docRels.some((r) => !r.targetMode && resolveOpcTarget(docRelsPath, r.target).toLowerCase() === cand.path.toLowerCase());
+        const alreadyLinked = docRels.some((r) => !r.targetMode && safeDecodeOpcPath(resolveOpcTarget(docRelsPath, r.target)).toLowerCase() === cand.path.toLowerCase());
         if (!alreadyLinked) {
           const id = nextRelId(docRels);
           docRels.push({ id, type: cand.type, target: cand.relTarget });
+          dirtyParts.add(docRelsPath);
           pushDiag("warning", "ECMA-376 Part 2 §9.3", docRelsPath, `Part '${cand.path}' exists in archive but was unlinked from '${docRelsPath}'.`, `Added relationship ${id} -> '${cand.relTarget}'.`);
         }
       }
@@ -3065,6 +3132,7 @@ button.accent {
       overrides: new Map
     };
     const ctDoc = xmlDocs.get("[Content_Types].xml");
+    let ctMutated = !ctDoc;
     if (!ctDoc) {
       pushDiag("critical", "ECMA-376 Part 2 §10.1.2", "[Content_Types].xml", "Required '[Content_Types].xml' part is missing or unrecoverable.", "Synthesized complete '[Content_Types].xml' from package contents.");
     } else {
@@ -3078,10 +3146,14 @@ button.accent {
         let pn = (el.attrs.get("PartName") ?? "").trim();
         const mime = (el.attrs.get("ContentType") ?? "").trim();
         if (pn && mime) {
-          if (!pn.startsWith("/"))
+          if (!pn.startsWith("/")) {
             pn = "/" + pn;
+            ctMutated = true;
+          }
           const relPath = pn.slice(1);
-          if (!entries.has(relPath) && !lowerToActual.has(relPath.toLowerCase())) {
+          const decodedRelPath = safeDecodeOpcPath(relPath);
+          if (!entries.has(relPath) && !entries.has(decodedRelPath) && !lowerToActual.has(relPath.toLowerCase()) && !lowerToActual.has(decodedRelPath.toLowerCase())) {
+            ctMutated = true;
             pushDiag("warning", "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", `Stale <Override PartName="${pn}"> references a part not present in the archive.`, `Removed stale Override for '${pn}'.`);
             continue;
           }
@@ -3104,9 +3176,16 @@ button.accent {
       if (!ct.defaults.has(ext)) {
         const mime = DEFAULT_EXT_MIME[ext] ?? "application/octet-stream";
         ct.defaults.set(ext, mime);
+        ctMutated = true;
         pushDiag("error", "ECMA-376 Part 2 §10.1.2.2", "[Content_Types].xml", `Missing <Default Extension="${ext}"> content type mapping.`, `Added Default mapping '${ext}' -> '${mime}'.`);
       }
     }
+    const VALID_DOC_MAIN_MIMES = new Set([
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+      "application/vnd.ms-word.document.macroEnabled.main+xml",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+      "application/vnd.ms-word.template.macroEnabledTemplate.main+xml"
+    ]);
     for (const name of entries.keys()) {
       if (name === "[Content_Types].xml" || name.endsWith(".rels"))
         continue;
@@ -3114,7 +3193,9 @@ button.accent {
         if (spec.pattern.test(name)) {
           const pn = "/" + name;
           const existing = ct.overrides.get(pn);
-          if (existing !== spec.contentType) {
+          const isAllowedDocVariant = /^word\/document\.xml$/i.test(name) && existing !== undefined && VALID_DOC_MAIN_MIMES.has(existing);
+          if (existing !== spec.contentType && !isAllowedDocVariant) {
+            ctMutated = true;
             pushDiag(existing ? "warning" : "error", "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", existing ? `Override ContentType for '${pn}' was '${existing}', expected '${spec.contentType}'.` : `Missing required <Override> ContentType entry for '${pn}'.`, `Set Override '${pn}' -> '${spec.contentType}'.`);
             ct.overrides.set(pn, spec.contentType);
           }
@@ -3122,6 +3203,8 @@ button.accent {
         }
       }
     }
+    if (ctMutated)
+      dirtyParts.add("[Content_Types].xml");
     return {
       xmlDocs,
       originalXml,
@@ -3129,7 +3212,8 @@ button.accent {
       contentTypes: ct,
       removedRelIds,
       renamedRelIds,
-      mainDocumentPath
+      mainDocumentPath,
+      dirtyParts
     };
   }
 
@@ -3584,10 +3668,19 @@ button.accent {
     "printerSettings",
     "sectPrChange"
   ];
+  var CHANGE_ELEMENTS = new Set(["pPrChange", "rPrChange", "tblPrChange", "tcPrChange", "sectPrChange"]);
   function buildRankMap(order) {
     const m = new Map;
-    for (let i = 0;i < order.length; i++)
-      m.set(order[i], i);
+    for (let i = 0;i < order.length; i++) {
+      const name = order[i];
+      if (CHANGE_ELEMENTS.has(name)) {
+        m.set(name, 9999);
+      } else if (name === "footerReference" && m.has("headerReference")) {
+        m.set(name, m.get("headerReference"));
+      } else {
+        m.set(name, i);
+      }
+    }
     return m;
   }
   var RANK_PPR = buildRankMap(ORDER_PPR);
@@ -3647,7 +3740,13 @@ button.accent {
     let wmlCounter = diagnostics.filter((d) => d.layer === "wml").length;
     let xrefCounter = diagnostics.filter((d) => d.layer === "crossref").length;
     let mediaCounter = diagnostics.filter((d) => d.layer === "media").length;
+    const markDirty = (part) => {
+      opc.dirtyParts.add(part);
+    };
     const pushDiag = (severity, layer, rule, part, message, fixApplied, beforeSnippet, afterSnippet, repaired = true) => {
+      if (repaired && (part.toLowerCase().endsWith(".xml") || part.toLowerCase().endsWith(".rels"))) {
+        opc.dirtyParts.add(part);
+      }
       const prefix = layer === "wml" ? "WML" : layer === "crossref" ? "XREF" : "MED";
       const num = layer === "wml" ? ++wmlCounter : layer === "crossref" ? ++xrefCounter : ++mediaCounter;
       diagnostics.push({
@@ -3737,16 +3836,18 @@ button.accent {
       if (chs.length === 0)
         return;
       let count = 0;
-      let firstIdx = -1;
+      let seenOtherElemBefore = false;
       for (let i = 0;i < chs.length; i++) {
         const ch = chs[i];
-        if (ch.kind === "element" && ch.ln === prName) {
-          if (firstIdx < 0)
-            firstIdx = i;
+        if (ch.kind !== "element")
+          continue;
+        if (ch.ln === prName) {
           count++;
+        } else if (count === 0) {
+          seenOtherElemBefore = true;
         }
       }
-      if (count === 0 || count === 1 && firstIdx === 0)
+      if (count === 0 || count === 1 && !seenOtherElemBefore)
         return;
       const prs = [];
       const rest = [];
@@ -3765,7 +3866,7 @@ button.accent {
         }
         parent.children = [merged, ...rest];
         pushDiag("error", "wml", `ECMA-376 Part 1 (${parent.name}/${prName})`, part, `Found ${prs.length} duplicate <w:${prName}> elements inside <${parent.name}>.`, `Merged duplicate <w:${prName}> elements into a single first-child container.`);
-      } else if (firstIdx > 0) {
+      } else if (seenOtherElemBefore) {
         parent.children = [prs[0], ...rest];
         pushDiag("error", "wml", `ECMA-376 Part 1 (${parent.name}/${prName})`, part, `<w:${prName}> was not the first child of <${parent.name}> (violates XSD sequence).`, `Moved <w:${prName}> to first child position of <${parent.name}>.`);
       }
@@ -3788,6 +3889,7 @@ button.accent {
           const pn = "/" + partName;
           if (opc.contentTypes.overrides.get(pn) !== insp.mime) {
             opc.contentTypes.overrides.set(pn, insp.mime);
+            opc.dirtyParts.add("[Content_Types].xml");
             pushDiag("warning", "media", "ECMA-376 Part 2 §10.1.2 / Media MIME", partName, `File extension of '${partName}' disagrees with actual binary signature (${insp.format.toUpperCase()} / ${insp.mime}).`, `Added explicit [Content_Types].xml <Override PartName="${pn}" ContentType="${insp.mime}"/> and used sniffed MIME for rendering & PDF.`);
           }
         }
@@ -3883,32 +3985,49 @@ button.accent {
     const validNumIds = new Set;
     const numDoc = opc.xmlDocs.get("word/numbering.xml");
     if (numDoc) {
+      const numPicBullets = [];
       const abstractNums = [];
       const nums = [];
-      const others = [];
+      const trailingOthers = [];
       let seenNumBeforeAbstract = false;
+      let seenTrailingBeforeCore = false;
+      let numMutated = false;
       for (const ch of numDoc.children) {
         if (ch.kind === "element") {
-          const ln = localName(ch.name);
-          if (ln === "abstractNum") {
+          const ln = ch.ln;
+          if (ln === "numPicBullet") {
+            if (abstractNums.length > 0 || nums.length > 0)
+              numMutated = true;
+            numPicBullets.push(ch);
+          } else if (ln === "abstractNum") {
             if (nums.length > 0)
               seenNumBeforeAbstract = true;
+            if (trailingOthers.length > 0)
+              seenTrailingBeforeCore = true;
             abstractNums.push(ch);
           } else if (ln === "num") {
+            if (trailingOthers.length > 0)
+              seenTrailingBeforeCore = true;
             nums.push(ch);
           } else {
-            others.push(ch);
+            trailingOthers.push(ch);
           }
         }
       }
       if (seenNumBeforeAbstract) {
+        numMutated = true;
         pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "<w:abstractNum> element appeared after <w:num> (Word requires all abstractNum definitions before num definitions).", "Reordered numbering.xml so all <w:abstractNum> elements precede all <w:num> elements.");
+      }
+      if (seenTrailingBeforeCore) {
+        numMutated = true;
+        pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "Trailing numbering element (e.g. <w:numIdMacAtCleanup>) appeared before <w:abstractNum>/<w:num>.", "Moved trailing numbering element(s) to the end of <w:numbering> per CT_Numbering XSD.");
       }
       const validAbstractIds = new Set;
       const dedupAbstract = [];
       for (const an of abstractNums) {
         const aid = getAttr(an, "w:abstractNumId");
         if (!aid || validAbstractIds.has(aid)) {
+          numMutated = true;
           pushDiag("error", "wml", "ECMA-376 §17.9.1", "word/numbering.xml", `Duplicate or missing abstractNumId '${aid ?? ""}'.`, "Dropped duplicate/invalid abstractNum entry.");
           continue;
         }
@@ -3916,15 +4035,16 @@ button.accent {
         for (const lvl of childElements(an, "lvl")) {
           const ilvl = parseInt(getAttr(lvl, "w:ilvl") ?? "0", 10);
           if (Number.isNaN(ilvl) || ilvl < 0 || ilvl > 8) {
+            numMutated = true;
             lvl.attrs.set("w:ilvl", String(Math.max(0, Math.min(8, Number.isNaN(ilvl) ? 0 : ilvl))));
             pushDiag("error", "wml", "ECMA-376 §17.9.6", "word/numbering.xml", `Invalid numbering level ilvl='${getAttr(lvl, "w:ilvl")}' in abstractNum ${aid}.`, "Clamped ilvl to valid range 0..8.");
           }
           const pPr = firstChild(lvl, "pPr");
-          if (pPr)
-            enforceOrder(pPr, RANK_PPR, "word/numbering.xml", "ECMA-376 CT_PPr");
+          if (pPr && enforceOrder(pPr, RANK_PPR, "word/numbering.xml", "ECMA-376 CT_PPr"))
+            numMutated = true;
           const rPr = firstChild(lvl, "rPr");
-          if (rPr)
-            enforceOrder(rPr, RANK_RPR, "word/numbering.xml", "ECMA-376 CT_RPr");
+          if (rPr && enforceOrder(rPr, RANK_RPR, "word/numbering.xml", "ECMA-376 CT_RPr"))
+            numMutated = true;
         }
         dedupAbstract.push(an);
       }
@@ -3932,12 +4052,14 @@ button.accent {
       for (const nm of nums) {
         const nid = getAttr(nm, "w:numId");
         if (!nid || validNumIds.has(nid)) {
+          numMutated = true;
           pushDiag("error", "wml", "ECMA-376 §17.9.15", "word/numbering.xml", `Duplicate or missing numId '${nid ?? ""}'.`, "Dropped duplicate/invalid <w:num>.");
           continue;
         }
         let refEl = firstChild(nm, "abstractNumId");
         const targetAid = refEl ? getAttr(refEl, "w:val") : undefined;
         if (!targetAid || !validAbstractIds.has(targetAid)) {
+          numMutated = true;
           const synthAid = targetAid && /^\d+$/.test(targetAid) ? targetAid : String(dedupAbstract.length + 100);
           const synth = makeElement("w:abstractNum", { "w:abstractNumId": synthAid }, [
             makeElement("w:multiLevelType", { "w:val": "hybridMultilevel" }),
@@ -3962,7 +4084,10 @@ button.accent {
         validNumIds.add(nid);
         dedupNums.push(nm);
       }
-      numDoc.children = [...others, ...dedupAbstract, ...dedupNums];
+      if (numMutated) {
+        numDoc.children = [...numPicBullets, ...dedupAbstract, ...dedupNums, ...trailingOthers];
+        markDirty("word/numbering.xml");
+      }
     }
     const coreMeta = { title: "", author: "", subject: "" };
     const coreDoc = opc.xmlDocs.get("docProps/core.xml");
@@ -4492,7 +4617,9 @@ button.accent {
                 if (!rel) {
                   brokenReason = `missing relationship '${embed}'`;
                 } else if (!rel.targetMode) {
-                  const targetPath = resolveOpcTarget(relsPathForPart(part), rel.target);
+                  const rawTargetPath = resolveOpcTarget(relsPathForPart(part), rel.target);
+                  const decodedPath = safeDecodeOpcPath(rawTargetPath);
+                  const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedPath) ? decodedPath : rawTargetPath;
                   const bytes = entries.get(targetPath);
                   if (!bytes) {
                     brokenReason = `missing package file '${targetPath}'`;
@@ -4506,6 +4633,7 @@ button.accent {
               }
             }
             if (brokenReason) {
+              markDirty(part);
               pushDiag("critical", "media", "ECMA-376 §20.1.8.13 (a:blip)", part, `<w:drawing> references broken figure (${brokenReason}).`, "Replaced broken <w:drawing> with descriptive placeholder text to prevent Word/PDF crash.");
               nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
               continue;
@@ -4575,12 +4703,13 @@ button.accent {
                 pushDiag("error", "media", "ECMA-376 §20.1.8.55 (a:srcRect)", part, `Invalid image crop rectangle <a:srcRect l="${l}" r="${r}" t="${t}" b="${b}"/> collapses figure to zero area.`, "Reset invalid crop rectangle to uncropped bounds.");
               }
             }
+            const isPictureDrawing = blips.length > 0;
             for (const ext of findAll(ch, "extent")) {
               let cx = parseInt(getAttr(ext, "cx") ?? "0", 10);
               let cy = parseInt(getAttr(ext, "cy") ?? "0", 10);
               const insp = resolvedTargetPath ? mediaInfo.get(resolvedTargetPath) : undefined;
               const dims = insp && insp.width > 0 && insp.height > 0 ? { width: insp.width, height: insp.height } : resolvedMediaBytes ? inspectImageDimensions(resolvedMediaBytes) : null;
-              if (Number.isNaN(cx) || cx <= 0 || Number.isNaN(cy) || cy <= 0) {
+              if (isPictureDrawing && (Number.isNaN(cx) || cx <= 0 || Number.isNaN(cy) || cy <= 0)) {
                 cx = dims ? dims.width * 9525 : 2857500;
                 cy = dims ? dims.height * 9525 : 1905000;
                 if (cx > maxContentCxEmu) {
@@ -4590,6 +4719,7 @@ button.accent {
                 }
                 ext.attrs.set("cx", String(cx));
                 ext.attrs.set("cy", String(cy));
+                markDirty(part);
                 pushDiag("error", "media", "ECMA-376 §20.4.2.7 (wp:extent)", part, `Drawing <wp:extent> had invalid zero/negative dimensions.`, dims ? `Repaired extent from binary image header (${dims.width}×${dims.height}px -> cx=${cx}, cy=${cy} EMU).` : `Repaired extent to safe default (${cx}×${cy} EMU).`);
               } else if (cx > maxContentCxEmu * 1.05 || cy > maxContentCyEmu * 1.05) {
                 const origCx = cx;
@@ -4599,16 +4729,20 @@ button.accent {
                 cy = Math.max(91440, Math.round(cy * scale));
                 ext.attrs.set("cx", String(cx));
                 ext.attrs.set("cy", String(cy));
+                markDirty(part);
                 pushDiag("warning", "media", "ECMA-376 §20.4.2.7 (wp:extent)", part, `Oversized figure <wp:extent cx="${origCx}" cy="${origCy}"/> exceeded printable page area (${maxContentCxEmu}×${maxContentCyEmu} EMU).`, `Scaled figure proportionally to fit page bounds (cx=${cx}, cy=${cy} EMU).`);
               }
-              for (const xfrm of findAll(ch, "xfrm")) {
-                const aExt = firstChild(xfrm, "ext");
-                if (aExt) {
-                  const acx = parseInt(getAttr(aExt, "cx") ?? "0", 10);
-                  const acy = parseInt(getAttr(aExt, "cy") ?? "0", 10);
-                  if (acx <= 0 || acy <= 0 || acx > maxContentCxEmu * 1.05 || acy > maxContentCyEmu * 1.05) {
-                    aExt.attrs.set("cx", String(cx));
-                    aExt.attrs.set("cy", String(cy));
+              if (isPictureDrawing) {
+                for (const xfrm of findAll(ch, "xfrm")) {
+                  const aExt = firstChild(xfrm, "ext");
+                  if (aExt) {
+                    const acx = parseInt(getAttr(aExt, "cx") ?? "0", 10);
+                    const acy = parseInt(getAttr(aExt, "cy") ?? "0", 10);
+                    if (acx <= 0 || acy <= 0 || acx > maxContentCxEmu * 1.05 || acy > maxContentCyEmu * 1.05) {
+                      aExt.attrs.set("cx", String(cx));
+                      aExt.attrs.set("cy", String(cy));
+                      markDirty(part);
+                    }
                   }
                 }
               }
@@ -4851,6 +4985,7 @@ button.accent {
               const txt = getTextContent(ch);
               if (txt.length > 0 && (txt.charCodeAt(0) <= 32 || txt.charCodeAt(txt.length - 1) <= 32 || txt.includes("  "))) {
                 ch.attrs.set("xml:space", "preserve");
+                markDirty(part);
               }
             }
           }
@@ -4967,7 +5102,7 @@ button.accent {
       }
       if (hasSeqOrFields) {
         for (let i = 0;i < fieldParagraphs.length; i++) {
-          evaluateSeqFieldsInParagraph(fieldParagraphs[i], seqCounters, part, pushDiag);
+          evaluateSeqFieldsInParagraph(fieldParagraphs[i], seqCounters, part, pushDiag, markDirty);
         }
       }
       const allPsNow = allParagraphs;
@@ -5080,6 +5215,7 @@ button.accent {
       const insertPos = p.children.length > 0 && p.children[0].kind === "element" && localName(p.children[0].name) === "pPr" ? 1 : 0;
       p.children.splice(insertPos, 0, startEl);
       p.children.push(endEl);
+      markDirty(part);
       if (isHeading)
         headingAnchors.set(p, newName);
       const created = {
@@ -5209,6 +5345,7 @@ button.accent {
               if (rel) {
                 if (rel.type !== REL_TYPES.hyperlink && !/\/hyperlink$/i.test(rel.type)) {
                   rel.type = REL_TYPES.hyperlink;
+                  markDirty(relsPathForPart(part));
                   pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Relationship '${rid}' referenced by <w:hyperlink> had wrong Type '${rel.type}'.`, "Corrected relationship Type to OOXML hyperlink URI.");
                 }
                 if (!displayText && findAll(ch, "drawing").length === 0) {
@@ -5246,6 +5383,7 @@ button.accent {
                 const newRel = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
                 partRels.push(newRel);
                 relById.set(newId, newRel);
+                markDirty(relsPathForPart(part));
                 ch.attrs.set("r:id", newId);
                 pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> pointed to a missing relationship, but its display text is URL '${displayText}'.`, `Synthesized External relationship ${newId} -> '${sanitized.uri}' and rebound hyperlink.`);
                 hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired", note: "Recovered URL from display text" });
@@ -5265,6 +5403,7 @@ button.accent {
                 if (!displayText && findAll(ch, "drawing").length === 0) {
                   displayText = res.info.text || res.info.name;
                   ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
+                  markDirty(part);
                 }
                 if (res.repairedName && res.repairedName !== anchor) {
                   ch.attrs.set("w:anchor", res.repairedName);
@@ -5293,6 +5432,7 @@ button.accent {
               const newRel = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
               partRels.push(newRel);
               relById.set(newId, newRel);
+              markDirty(relsPathForPart(part));
               ch.attrs.set("r:id", newId);
               pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had neither r:id nor w:anchor, recovered URL '${sanitized.uri}' from text.`, `Created External rel ${newId}.`);
               hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired" });
@@ -5316,13 +5456,14 @@ button.accent {
       if (storyHasHyperlinks.get(part)) {
         repairHyperlinksWalk(targetContainer);
       }
+      const storyFieldStack = [];
       const fieldPs = storyFieldParagraphs.get(part) ?? [];
       for (let fi = 0;fi < fieldPs.length; fi++) {
         const p = fieldPs[fi];
         const pOrder = globalParagraphOrder.get(p) ?? 0;
         const repairFieldsInContainer = (container) => {
-          const fieldStack = [];
           const cleanedChildren = [];
+          let containerMutated = false;
           for (let i = 0;i < container.children.length; i++) {
             const ch = container.children[i];
             if (ch.kind === "element" && localName(ch.name) === "hyperlink") {
@@ -5335,32 +5476,48 @@ button.accent {
               if (fc) {
                 const ftype = getAttr(fc, "w:fldCharType");
                 if (ftype === "begin") {
-                  if (fieldStack.length > 0)
-                    fieldStack[fieldStack.length - 1].hasNestedField = true;
-                  fieldStack.push({ beginIdx: cleanedChildren.length, separateIdx: -1, instrRuns: [], resultRuns: [], hasNestedField: false });
+                  if (storyFieldStack.length > 0 && storyFieldStack[storyFieldStack.length - 1].openContainer === container) {
+                    storyFieldStack[storyFieldStack.length - 1].hasNestedField = true;
+                  }
+                  storyFieldStack.push({
+                    beginIdx: cleanedChildren.length,
+                    separateIdx: -1,
+                    instrRuns: [],
+                    resultRuns: [],
+                    hasNestedField: false,
+                    multiPara: false,
+                    openContainer: container,
+                    openParaOrder: pOrder
+                  });
                   cleanedChildren.push(ch);
                   continue;
                 } else if (ftype === "separate") {
-                  if (fieldStack.length === 0) {
+                  if (storyFieldStack.length === 0) {
+                    containerMutated = true;
                     pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="separate"/> without opening begin.', "Removed orphaned separate field marker.");
                     continue;
                   }
-                  fieldStack[fieldStack.length - 1].separateIdx = cleanedChildren.length;
+                  storyFieldStack[storyFieldStack.length - 1].separateIdx = cleanedChildren.length;
                   cleanedChildren.push(ch);
                   continue;
                 } else if (ftype === "end") {
-                  if (fieldStack.length === 0) {
+                  if (storyFieldStack.length === 0) {
+                    containerMutated = true;
                     pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="end"/> without opening begin.', "Removed orphaned end field marker.");
                     continue;
                   }
-                  const completed = fieldStack.pop();
+                  const completed = storyFieldStack.pop();
                   cleanedChildren.push(ch);
-                  evaluateAndRepairField(completed, cleanedChildren, part, pOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag);
+                  if (!completed.multiPara && completed.openContainer === container) {
+                    if (evaluateAndRepairField(completed, cleanedChildren, part, pOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag, markDirty)) {
+                      containerMutated = true;
+                    }
+                  }
                   continue;
                 }
               }
-              if (fieldStack.length > 0) {
-                const top = fieldStack[fieldStack.length - 1];
+              if (storyFieldStack.length > 0) {
+                const top = storyFieldStack[storyFieldStack.length - 1];
                 if (top.separateIdx < 0)
                   top.instrRuns.push(ch);
                 else
@@ -5369,17 +5526,9 @@ button.accent {
             }
             cleanedChildren.push(ch);
           }
-          while (fieldStack.length > 0) {
-            const unclosed = fieldStack.pop();
-            if (unclosed.separateIdx < 0) {
-              unclosed.separateIdx = cleanedChildren.length;
-              cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
-            }
-            cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
-            pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, 'Unclosed complex field (<w:fldChar w:fldCharType="begin"/> missing closing end).', "Inserted missing field separate/end markers and evaluated field value.");
-            evaluateAndRepairField(unclosed, cleanedChildren, part, pOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag);
+          if (containerMutated || cleanedChildren.length !== container.children.length) {
+            container.children = cleanedChildren;
           }
-          container.children = cleanedChildren;
           for (const fs of childElements(container, "fldSimple")) {
             const instr = (getAttr(fs, "w:instr") ?? "").trim();
             const parsed = parseFieldInstruction(instr);
@@ -5428,6 +5577,20 @@ button.accent {
           }
         };
         repairFieldsInContainer(p);
+        for (let s = 0;s < storyFieldStack.length; s++) {
+          storyFieldStack[s].multiPara = true;
+        }
+      }
+      while (storyFieldStack.length > 0) {
+        const unclosed = storyFieldStack.pop();
+        const targetCont = unclosed.openContainer;
+        if (unclosed.separateIdx < 0) {
+          unclosed.separateIdx = targetCont.children.length;
+          targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+        }
+        targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
+        pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, 'Unclosed complex field (<w:fldChar w:fldCharType="begin"/> missing closing end).', "Inserted missing field separate/end markers and evaluated field value.");
+        evaluateAndRepairField(unclosed, targetCont.children, part, unclosed.openParaOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag, markDirty);
       }
     }
     return { bookmarks, hyperlinks, crossRefs, headingAnchors, mediaInfo };
@@ -5497,7 +5660,7 @@ button.accent {
     }
     return base;
   }
-  function evaluateSeqFieldsInParagraph(p, seqCounters, part, pushDiag) {
+  function evaluateSeqFieldsInParagraph(p, seqCounters, part, pushDiag, markDirty) {
     for (const fs of childElements(p, "fldSimple")) {
       const instr = (getAttr(fs, "w:instr") ?? "").trim();
       const parsed = parseFieldInstruction(instr);
@@ -5508,6 +5671,7 @@ button.accent {
         const curText = getParagraphVisibleText(fs).trim();
         if (!curText || /Error!/i.test(curText) || curText !== String(nextVal)) {
           replaceSimpleFieldText(fs, String(nextVal));
+          markDirty(part);
           if (curText && curText !== String(nextVal)) {
             pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
           }
@@ -5540,8 +5704,10 @@ button.accent {
             const curText = resultRuns.map((r) => getParagraphVisibleText(r)).join("").trim();
             if (resultRuns.length > 0 && (!curText || /Error!/i.test(curText) || curText !== String(nextVal))) {
               const tEl = findAll(resultRuns[0], "t")[0];
-              if (tEl)
+              if (tEl) {
                 tEl.children = [makeText(String(nextVal))];
+                markDirty(part);
+              }
               if (curText && curText !== String(nextVal)) {
                 pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
               }
@@ -5632,7 +5798,8 @@ button.accent {
       }
     }
   }
-  function evaluateAndRepairField(field, parentChildren, part, callerParaOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag) {
+  function evaluateAndRepairField(field, parentChildren, part, callerParaOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag, markDirty) {
+    let childrenReplaced = false;
     let instrRaw = "";
     for (const r of field.instrRuns) {
       for (const it of findAll(r, "instrText")) {
@@ -5641,7 +5808,7 @@ button.accent {
     }
     const parsed = parseFieldInstruction(instrRaw);
     if (!parsed)
-      return;
+      return false;
     let origDisplay = "";
     for (const r of field.resultRuns) {
       for (const t of findAll(r, "t"))
@@ -5660,6 +5827,7 @@ button.accent {
       ]);
       if (sepIdx >= 0 && endIdx > sepIdx) {
         parentChildren.splice(sepIdx + 1, endIdx - sepIdx - 1, replacementRun);
+        childrenReplaced = true;
       }
     };
     if (parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") {
@@ -5765,11 +5933,15 @@ button.accent {
       }
     } else if (parsed.kind === "TITLE" && coreMeta.title && (!origDisplay || /Error!/i.test(origDisplay))) {
       replaceResultRuns(coreMeta.title);
+      markDirty(part);
     } else if (parsed.kind === "AUTHOR" && coreMeta.author && (!origDisplay || /Error!/i.test(origDisplay))) {
       replaceResultRuns(coreMeta.author);
+      markDirty(part);
     } else if (parsed.kind === "SUBJECT" && coreMeta.subject && (!origDisplay || /Error!/i.test(origDisplay))) {
       replaceResultRuns(coreMeta.subject);
+      markDirty(part);
     }
+    return childrenReplaced;
   }
 
   // src/model.ts
@@ -5836,6 +6008,150 @@ button.accent {
     const low = v.toLowerCase();
     return low !== "0" && low !== "false" && low !== "off" && low !== "none";
   }
+  var DEFAULT_THEME_COLORS = {
+    dk1: "#000000",
+    lt1: "#FFFFFF",
+    dk2: "#44546A",
+    lt2: "#E7E6E6",
+    accent1: "#4472C4",
+    accent2: "#ED7D31",
+    accent3: "#A5A5A5",
+    accent4: "#FFC000",
+    accent5: "#5B9BD5",
+    accent6: "#70AD47",
+    hlink: "#0563C1",
+    folhlink: "#954F72"
+  };
+  var THEME_COLOR_ALIASES = {
+    dark1: "dk1",
+    text1: "dk1",
+    light1: "lt1",
+    background1: "lt1",
+    dark2: "dk2",
+    text2: "dk2",
+    light2: "lt2",
+    background2: "lt2",
+    hyperlink: "hlink",
+    followedhyperlink: "folhlink"
+  };
+  function parseThemeXml(themeDoc) {
+    const colors = new Map(Object.entries(DEFAULT_THEME_COLORS));
+    let majorFont = "Calibri Light";
+    let minorFont = "Calibri";
+    if (themeDoc) {
+      const clrScheme = findAll(themeDoc, "clrScheme")[0];
+      if (clrScheme) {
+        for (const slot of clrScheme.children) {
+          if (slot.kind !== "element")
+            continue;
+          const slotKey = slot.ln.toLowerCase();
+          const srgb = firstChild(slot, "srgbClr");
+          const sys = firstChild(slot, "sysClr");
+          let hex = null;
+          if (srgb) {
+            hex = parseColorVal(getAttr(srgb, "val"));
+          } else if (sys) {
+            hex = parseColorVal(getAttr(sys, "lastClr"));
+            if (!hex) {
+              const sv = (getAttr(sys, "val") ?? "").toLowerCase();
+              if (sv === "windowtext")
+                hex = "#000000";
+              else if (sv === "window")
+                hex = "#FFFFFF";
+            }
+          }
+          if (hex)
+            colors.set(slotKey, hex);
+        }
+      }
+      const fontScheme = findAll(themeDoc, "fontScheme")[0];
+      if (fontScheme) {
+        const maj = firstChild(fontScheme, "majorFont");
+        const min = firstChild(fontScheme, "minorFont");
+        const majLat = maj ? firstChild(maj, "latin") : undefined;
+        const minLat = min ? firstChild(min, "latin") : undefined;
+        const mf = majLat ? getAttr(majLat, "typeface") : undefined;
+        const mnf = minLat ? getAttr(minLat, "typeface") : undefined;
+        if (mf && mf.trim())
+          majorFont = mf.trim();
+        if (mnf && mnf.trim())
+          minorFont = mnf.trim();
+      }
+    }
+    return { colors, majorFont, minorFont };
+  }
+  function applyThemeTintShade(hex, tintHex, shadeHex) {
+    const r0 = parseInt(hex.slice(1, 3), 16);
+    const g0 = parseInt(hex.slice(3, 5), 16);
+    const b0 = parseInt(hex.slice(5, 7), 16);
+    if (Number.isNaN(r0) || Number.isNaN(g0) || Number.isNaN(b0))
+      return hex;
+    let r = r0;
+    let g = g0;
+    let b = b0;
+    if (tintHex && /^[0-9a-fA-F]{1,2}$/.test(tintHex.trim())) {
+      const t = parseInt(tintHex.trim(), 16) / 255;
+      r = Math.round(r * t + 255 * (1 - t));
+      g = Math.round(g * t + 255 * (1 - t));
+      b = Math.round(b * t + 255 * (1 - t));
+    }
+    if (shadeHex && /^[0-9a-fA-F]{1,2}$/.test(shadeHex.trim())) {
+      const s = parseInt(shadeHex.trim(), 16) / 255;
+      r = Math.round(r * s);
+      g = Math.round(g * s);
+      b = Math.round(b * s);
+    }
+    const toHex = (v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0").toUpperCase();
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  }
+  function resolveThemeColor(theme, themeColorName, tintHex, shadeHex) {
+    if (!themeColorName)
+      return null;
+    const raw = themeColorName.trim().toLowerCase();
+    if (!raw || raw === "none")
+      return null;
+    const key = THEME_COLOR_ALIASES[raw] ?? raw;
+    const base = theme.colors.get(key);
+    if (!base)
+      return null;
+    return applyThemeTintShade(base, tintHex, shadeHex);
+  }
+  function resolveColorFromEl(el, theme) {
+    if (!el)
+      return null;
+    const explicit = parseColorVal(getAttr(el, "w:val"));
+    if (explicit)
+      return explicit;
+    return resolveThemeColor(theme, getAttr(el, "w:themeColor"), getAttr(el, "w:themeTint"), getAttr(el, "w:themeShade"));
+  }
+  function blendHexColors(fgHex, bgHex, fgWeight) {
+    const fr = parseInt(fgHex.slice(1, 3), 16);
+    const fg = parseInt(fgHex.slice(3, 5), 16);
+    const fb = parseInt(fgHex.slice(5, 7), 16);
+    const br = parseInt(bgHex.slice(1, 3), 16);
+    const bg = parseInt(bgHex.slice(3, 5), 16);
+    const bb = parseInt(bgHex.slice(5, 7), 16);
+    const w = Math.max(0, Math.min(1, fgWeight));
+    const toHex = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0").toUpperCase();
+    return `#${toHex(fr * w + br * (1 - w))}${toHex(fg * w + bg * (1 - w))}${toHex(fb * w + bb * (1 - w))}`;
+  }
+  function resolveShdColor(shd, theme) {
+    if (!shd)
+      return null;
+    const val = (getAttr(shd, "w:val") ?? "clear").toLowerCase();
+    if (val === "nil")
+      return null;
+    const fill = parseColorVal(getAttr(shd, "w:fill")) ?? resolveThemeColor(theme, getAttr(shd, "w:themeFill"), getAttr(shd, "w:themeFillTint"), getAttr(shd, "w:themeFillShade"));
+    const patColor = parseColorVal(getAttr(shd, "w:color")) ?? resolveThemeColor(theme, getAttr(shd, "w:themeColor"), getAttr(shd, "w:themeTint"), getAttr(shd, "w:themeShade"));
+    if (val === "solid")
+      return patColor ?? fill;
+    const pctMatch = /^pct(\d{1,2})$/.exec(val);
+    if (pctMatch && (patColor || fill)) {
+      const pct = parseInt(pctMatch[1], 10) / 100;
+      return blendHexColors(patColor ?? "#000000", fill ?? "#FFFFFF", pct);
+    }
+    return fill;
+  }
   function parseColorVal(val) {
     if (!val)
       return null;
@@ -5848,7 +6164,7 @@ button.accent {
       return t.toUpperCase();
     return null;
   }
-  function parseBorderEl(el) {
+  function parseBorderEl(el, theme) {
     if (!el)
       return;
     const val = (getAttr(el, "w:val") ?? "none").toLowerCase();
@@ -5857,7 +6173,7 @@ button.accent {
     }
     const szEighths = parseFloat(getAttr(el, "w:sz") ?? "4");
     const widthPt = Number.isFinite(szEighths) ? Math.max(0.5, szEighths / 8) : 0.5;
-    const color = parseColorVal(getAttr(el, "w:color")) ?? "#9CA3AF";
+    const color = parseColorVal(getAttr(el, "w:color")) ?? (theme ? resolveThemeColor(theme, getAttr(el, "w:themeColor"), getAttr(el, "w:themeTint"), getAttr(el, "w:themeShade")) : null) ?? "#9CA3AF";
     let style = "single";
     if (val === "double")
       style = "double";
@@ -5867,16 +6183,16 @@ button.accent {
       style = "dotted";
     return { style, widthPt, color };
   }
-  function parseBordersContainer(el) {
+  function parseBordersContainer(el, theme) {
     if (!el)
       return {};
     const out = {};
-    const t = parseBorderEl(firstChild(el, "top"));
-    const b = parseBorderEl(firstChild(el, "bottom"));
-    const l = parseBorderEl(firstChild(el, "left") ?? firstChild(el, "start"));
-    const r = parseBorderEl(firstChild(el, "right") ?? firstChild(el, "end"));
-    const ih = parseBorderEl(firstChild(el, "insideH"));
-    const iv = parseBorderEl(firstChild(el, "insideV"));
+    const t = parseBorderEl(firstChild(el, "top"), theme);
+    const b = parseBorderEl(firstChild(el, "bottom"), theme);
+    const l = parseBorderEl(firstChild(el, "left") ?? firstChild(el, "start"), theme);
+    const r = parseBorderEl(firstChild(el, "right") ?? firstChild(el, "end"), theme);
+    const ih = parseBorderEl(firstChild(el, "insideH"), theme);
+    const iv = parseBorderEl(firstChild(el, "insideV"), theme);
     if (t)
       out.top = t;
     if (b)
@@ -5891,13 +6207,20 @@ button.accent {
       out.insideV = iv;
     return out;
   }
-  function applyRunProps(base, rPr) {
+  function applyRunProps(base, rPr, theme) {
     if (!rPr || rPr.children.length === 0)
       return base;
     const out = { ...base };
     const rFonts = firstChild(rPr, "rFonts");
     if (rFonts) {
-      const f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+      let f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+      if (!f) {
+        const tf = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
+        if (tf.startsWith("major"))
+          f = theme.majorFont;
+        else if (tf.startsWith("minor"))
+          f = theme.minorFont;
+      }
       if (f)
         out.fontFamily = f;
     }
@@ -5941,7 +6264,7 @@ button.accent {
     }
     const col = firstChild(rPr, "color");
     if (col) {
-      const c = parseColorVal(getAttr(col, "w:val"));
+      const c = resolveColorFromEl(col, theme);
       if (c)
         out.color = c;
     }
@@ -5952,21 +6275,34 @@ button.accent {
     }
     const shd = firstChild(rPr, "shd");
     if (shd) {
-      const fill = parseColorVal(getAttr(shd, "w:fill"));
+      const fill = resolveShdColor(shd, theme);
       if (fill)
         out.shading = fill;
     }
     return out;
   }
-  function applyParaProps(base, pPr) {
+  function applyParaProps(base, pPr, theme) {
     if (!pPr || pPr.children.length === 0)
       return base;
     const out = {
       ...base,
       borders: { ...base.borders },
       tabStops: [...base.tabStops],
-      runDefaults: applyRunProps(base.runDefaults, firstChild(pPr, "rPr"))
+      runDefaults: { ...base.runDefaults }
     };
+    const numPr = firstChild(pPr, "numPr");
+    if (numPr) {
+      const nidEl = firstChild(numPr, "numId");
+      const ilvlEl = firstChild(numPr, "ilvl");
+      const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
+      if (nid !== undefined)
+        out.numId = nid;
+      if (ilvlEl) {
+        const iv = parseInt(getAttr(ilvlEl, "w:val") ?? "0", 10);
+        if (!Number.isNaN(iv))
+          out.numIlvl = Math.max(0, Math.min(8, iv));
+      }
+    }
     const jc = firstChild(pPr, "jc");
     if (jc) {
       const v = (getAttr(jc, "w:val") ?? "").toLowerCase();
@@ -6013,13 +6349,13 @@ button.accent {
     }
     const shd = firstChild(pPr, "shd");
     if (shd) {
-      const fill = parseColorVal(getAttr(shd, "w:fill"));
+      const fill = resolveShdColor(shd, theme);
       if (fill)
         out.shading = fill;
     }
     const pBdr = firstChild(pPr, "pBdr");
     if (pBdr) {
-      out.borders = { ...out.borders, ...parseBordersContainer(pBdr) };
+      out.borders = { ...out.borders, ...parseBordersContainer(pBdr, theme) };
     }
     const tabsEl = firstChild(pPr, "tabs");
     if (tabsEl) {
@@ -6206,9 +6542,13 @@ button.accent {
       if (mEl)
         metadata.modified = getTextContent(mEl).trim();
     }
+    const docRelsForTheme = opc.rels.get(relsPathForPart(opc.mainDocumentPath)) ?? [];
+    const themeRel = docRelsForTheme.find((r) => !r.targetMode && (r.type === REL_TYPES.theme || /\/theme$/i.test(r.type)));
+    const themePath = themeRel ? safeDecodeOpcPath(resolveOpcTarget(relsPathForPart(opc.mainDocumentPath), themeRel.target)) : "word/theme/theme1.xml";
+    const theme = parseThemeXml(opc.xmlDocs.get(themePath) ?? opc.xmlDocs.get("word/theme/theme1.xml"));
     const stylesDoc = opc.xmlDocs.get("word/styles.xml");
-    let docDefaultRun = { ...DEFAULT_RUN_STYLE };
-    let docDefaultPara = { ...DEFAULT_PARA_STYLE, runDefaults: { ...DEFAULT_RUN_STYLE } };
+    let docDefaultRun = { ...DEFAULT_RUN_STYLE, fontFamily: theme.minorFont };
+    let docDefaultPara = { ...DEFAULT_PARA_STYLE, runDefaults: { ...docDefaultRun } };
     const rawStyles = new Map;
     let defaultParaStyleId;
     if (stylesDoc) {
@@ -6216,11 +6556,11 @@ button.accent {
       if (defs) {
         const rDef = firstChild(defs, "rPrDefault");
         if (rDef)
-          docDefaultRun = applyRunProps(docDefaultRun, firstChild(rDef, "rPr"));
+          docDefaultRun = applyRunProps(docDefaultRun, firstChild(rDef, "rPr"), theme);
         docDefaultPara.runDefaults = { ...docDefaultRun };
         const pDef = firstChild(defs, "pPrDefault");
         if (pDef)
-          docDefaultPara = applyParaProps(docDefaultPara, firstChild(pDef, "pPr"));
+          docDefaultPara = applyParaProps(docDefaultPara, firstChild(pDef, "pPr"), theme);
       }
       for (const st of childElements(stylesDoc, "style")) {
         const sid = getAttr(st, "w:styleId");
@@ -6233,7 +6573,6 @@ button.accent {
       }
     }
     const paraStyleCache = new Map;
-    const runStyleCache = new Map;
     const resolveParaStyle = (styleId) => {
       const id = styleId ?? defaultParaStyleId;
       if (!id)
@@ -6276,15 +6615,37 @@ button.accent {
         const nhm = /^heading\s*([1-9])$/i.exec(sName);
         if (nhm)
           resolved.headingLevel = parseInt(nhm[1], 10);
-        resolved = applyParaProps(resolved, firstChild(st, "pPr"));
-        resolved.runDefaults = applyRunProps(resolved.runDefaults, firstChild(st, "rPr"));
+        resolved = applyParaProps(resolved, firstChild(st, "pPr"), theme);
+        resolved.runDefaults = applyRunProps(resolved.runDefaults, firstChild(st, "rPr"), theme);
       }
       paraStyleCache.set(id, resolved);
       return resolved;
     };
-    const resolveTableStyleBorders = (tblStyleId) => {
+    const parseCellMarEl = (marEl) => {
+      if (!marEl)
+        return;
+      const out = {};
+      const t = firstChild(marEl, "top");
+      const b = firstChild(marEl, "bottom");
+      const l = firstChild(marEl, "left") ?? firstChild(marEl, "start");
+      const r = firstChild(marEl, "right") ?? firstChild(marEl, "end");
+      if (t)
+        out.top = twipsToPt(getAttr(t, "w:w"), 4);
+      if (b)
+        out.bottom = twipsToPt(getAttr(b, "w:w"), 4);
+      if (l)
+        out.left = twipsToPt(getAttr(l, "w:w"), 6);
+      if (r)
+        out.right = twipsToPt(getAttr(r, "w:w"), 6);
+      return out;
+    };
+    const tableStyleCache = new Map;
+    const resolveTableStyle = (tblStyleId) => {
       if (!tblStyleId)
-        return {};
+        return null;
+      const cached = tableStyleCache.get(tblStyleId);
+      if (cached)
+        return cached;
       const chain = [];
       const seen = new Set;
       let curId = tblStyleId;
@@ -6297,23 +6658,89 @@ button.accent {
         const bo = firstChild(st, "basedOn");
         curId = bo ? getAttr(bo, "w:val") : undefined;
       }
-      let borders = {};
+      if (chain.length === 0)
+        return null;
+      const resolved = {
+        borders: {},
+        cellPad: {},
+        pPrs: [],
+        rPrs: [],
+        conds: new Map
+      };
       for (const st of chain) {
         const tp = firstChild(st, "tblPr");
-        const tb = tp ? firstChild(tp, "tblBorders") : undefined;
-        if (tb)
-          borders = { ...borders, ...parseBordersContainer(tb) };
+        if (tp) {
+          const tb = firstChild(tp, "tblBorders");
+          if (tb)
+            resolved.borders = { ...resolved.borders, ...parseBordersContainer(tb, theme) };
+          const cm = parseCellMarEl(firstChild(tp, "tblCellMar"));
+          if (cm)
+            resolved.cellPad = { ...resolved.cellPad, ...cm };
+          const tShd = resolveShdColor(firstChild(tp, "shd"), theme);
+          if (tShd)
+            resolved.bgColor = tShd;
+        }
+        const tcp = firstChild(st, "tcPr");
+        if (tcp) {
+          const cb = firstChild(tcp, "tcBorders");
+          if (cb)
+            resolved.borders = { ...resolved.borders, ...parseBordersContainer(cb, theme) };
+          const cShd = resolveShdColor(firstChild(tcp, "shd"), theme);
+          if (cShd)
+            resolved.bgColor = cShd;
+          const cm = parseCellMarEl(firstChild(tcp, "tcMar"));
+          if (cm)
+            resolved.cellPad = { ...resolved.cellPad, ...cm };
+        }
+        const stPpr = firstChild(st, "pPr");
+        if (stPpr)
+          resolved.pPrs.push(stPpr);
+        const stRpr = firstChild(st, "rPr");
+        if (stRpr)
+          resolved.rPrs.push(stRpr);
+        for (const tsp of childElements(st, "tblStylePr")) {
+          const cType = (getAttr(tsp, "w:type") ?? "").trim();
+          if (!cType)
+            continue;
+          let cond = resolved.conds.get(cType);
+          if (!cond) {
+            cond = { borders: {}, pPrs: [], rPrs: [] };
+            resolved.conds.set(cType, cond);
+          }
+          const cTcp = firstChild(tsp, "tcPr");
+          if (cTcp) {
+            const cb = firstChild(cTcp, "tcBorders");
+            if (cb)
+              cond.borders = { ...cond.borders, ...parseBordersContainer(cb, theme) };
+            const shd = resolveShdColor(firstChild(cTcp, "shd"), theme);
+            if (shd)
+              cond.bgColor = shd;
+            const cm = parseCellMarEl(firstChild(cTcp, "tcMar"));
+            if (cm)
+              cond.cellPad = { ...cond.cellPad ?? {}, ...cm };
+            const va = firstChild(cTcp, "vAlign");
+            if (va) {
+              const v = (getAttr(va, "w:val") ?? "").toLowerCase();
+              if (v === "center" || v === "bottom" || v === "top")
+                cond.vAlign = v;
+            }
+          }
+          const cPpr = firstChild(tsp, "pPr");
+          if (cPpr)
+            cond.pPrs.push(cPpr);
+          const cRpr = firstChild(tsp, "rPr");
+          if (cRpr)
+            cond.rPrs.push(cRpr);
+        }
       }
-      return borders;
+      tableStyleCache.set(tblStyleId, resolved);
+      return resolved;
     };
     const resolveCharStyle = (base, styleId) => {
       if (!styleId)
         return { ...base };
       if (styleId.toLowerCase() === "hyperlink" && !rawStyles.has(styleId)) {
-        return { ...base, color: "#1D4ED8", underline: "single" };
-      }
-      if (runStyleCache.has(styleId)) {
-        return { ...base, ...runStyleCache.get(styleId) };
+        return { ...base, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: "single" };
       }
       const chain = [];
       const seen = new Set;
@@ -6329,7 +6756,7 @@ button.accent {
       }
       let out = { ...base };
       for (const st of chain) {
-        out = applyRunProps(out, firstChild(st, "rPr"));
+        out = applyRunProps(out, firstChild(st, "rPr"), theme);
       }
       return out;
     };
@@ -6352,6 +6779,7 @@ button.accent {
           const numFmt = (numFmtEl ? getAttr(numFmtEl, "w:val") : undefined) ?? "decimal";
           const lvlText = (lvlTextEl ? getAttr(lvlTextEl, "w:val") : undefined) ?? "%1.";
           const pPr = firstChild(lvl, "pPr");
+          const rPr = firstChild(lvl, "rPr");
           const ind = pPr ? firstChild(pPr, "ind") : undefined;
           const indentLeftPt = ind ? twipsToPt(getAttr(ind, "w:left") ?? getAttr(ind, "w:start"), (ilvl + 1) * 24) : (ilvl + 1) * 24;
           const hangingPt = ind ? twipsToPt(getAttr(ind, "w:hanging"), 18) : 18;
@@ -6360,7 +6788,8 @@ button.accent {
             numFmt,
             lvlText,
             indentLeftPt,
-            hangingPt
+            hangingPt,
+            rPr
           });
         }
         abstractLevels.set(aid, lvlMap);
@@ -6398,7 +6827,7 @@ button.accent {
         counters[k] = 0;
       if (def.numFmt === "bullet") {
         const sym = def.lvlText && !/[\uF000-\uF0FF]/.test(def.lvlText) ? def.lvlText : ilvl % 3 === 0 ? "•" : ilvl % 3 === 1 ? "◦" : "▪";
-        return { marker: sym, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt };
+        return { marker: sym, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt, rPr: def.rPr };
       }
       const text = def.lvlText.replace(/%([1-9])/g, (_m, d) => {
         const lvlIdx = parseInt(d, 10) - 1;
@@ -6406,7 +6835,7 @@ button.accent {
         const val = Math.max(1, counters[lvlIdx] || lvlDef?.start || 1);
         return formatNumValue(val, lvlDef?.numFmt ?? def.numFmt);
       });
-      return { marker: text, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt };
+      return { marker: text, indentLeftPt: def.indentLeftPt, hangingPt: def.hangingPt, rPr: def.rPr };
     };
     const bookmarksMap = new Map;
     for (const bm of bookmarksList) {
@@ -6431,39 +6860,45 @@ button.accent {
       }
       return entry;
     };
-    const parseParagraph = (p, partPath, collectOutline) => {
+    const parseParagraph = (p, partPath, collectOutline, storyFieldStack, cellStyleCtx, extraBlocksOut) => {
       paragraphCount++;
       const { relsPath: partRelsPath, byId: relById } = getRelInfoForPart(partPath);
       const pPr = firstChild(p, "pPr");
       const pStyleEl = pPr ? firstChild(pPr, "pStyle") : undefined;
       const pStyleId = pStyleEl ? getAttr(pStyleEl, "w:val") : undefined;
       let style = resolveParaStyle(pStyleId);
+      if (cellStyleCtx) {
+        for (const cp of cellStyleCtx.pPrs)
+          style = applyParaProps(style, cp, theme);
+        for (const cr of cellStyleCtx.rPrs) {
+          style = { ...style, runDefaults: applyRunProps(style.runDefaults, cr, theme) };
+        }
+      }
       if (pPr)
-        style = applyParaProps(style, pPr);
+        style = applyParaProps(style, pPr, theme);
       let listMarker;
-      const numPr = pPr ? firstChild(pPr, "numPr") : undefined;
-      if (numPr) {
-        const nidEl = firstChild(numPr, "numId");
-        const ilvlEl = firstChild(numPr, "ilvl");
-        const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
-        const ilvl = parseInt((ilvlEl ? getAttr(ilvlEl, "w:val") : undefined) ?? "0", 10);
-        if (nid && nid !== "0") {
-          const lm = nextListMarker(nid, Number.isNaN(ilvl) ? 0 : Math.max(0, Math.min(8, ilvl)));
-          if (lm) {
-            listMarker = lm.marker;
-            if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
-              style = {
-                ...style,
-                indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
-                firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt
-              };
-            }
+      let listMarkerStyle;
+      const effectiveNumId = style.numId;
+      const effectiveIlvl = style.numIlvl ?? 0;
+      if (effectiveNumId && effectiveNumId !== "0") {
+        const lm = nextListMarker(effectiveNumId, effectiveIlvl);
+        if (lm) {
+          listMarker = lm.marker;
+          if (lm.rPr) {
+            listMarkerStyle = applyRunProps(style.runDefaults, lm.rPr, theme);
+          }
+          if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
+            style = {
+              ...style,
+              indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
+              firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt
+            };
           }
         }
       }
       const inlines = [];
       const activeComments = new Set;
-      const fieldStack = [];
+      const fieldStack = storyFieldStack;
       const currentField = () => fieldStack[fieldStack.length - 1];
       const activeFieldLink = () => {
         for (let k = fieldStack.length - 1;k >= 0; k--) {
@@ -6476,7 +6911,9 @@ button.accent {
         const rel = relById.get(rid);
         if (!rel || rel.targetMode)
           return;
-        const targetPath = resolveOpcTarget(partRelsPath, rel.target);
+        const rawTargetPath = resolveOpcTarget(partRelsPath, rel.target);
+        const decodedTargetPath = safeDecodeOpcPath(rawTargetPath);
+        const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedTargetPath) ? decodedTargetPath : rawTargetPath;
         const bytes = entries.get(targetPath);
         if (!bytes)
           return;
@@ -6510,10 +6947,10 @@ button.accent {
         const rStyleId = rStyleEl ? getAttr(rStyleEl, "w:val") : undefined;
         let runStyle = rStyleId ? resolveCharStyle(style.runDefaults, rStyleId) : style.runDefaults;
         if (rPr)
-          runStyle = applyRunProps(runStyle, rPr);
+          runStyle = applyRunProps(runStyle, rPr, theme);
         const effectiveLink = inheritedLink ?? activeFieldLink();
         if (effectiveLink && runStyle.color === style.runDefaults.color) {
-          runStyle = { ...runStyle, color: "#1D4ED8", underline: runStyle.underline ?? "single" };
+          runStyle = { ...runStyle, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: runStyle.underline ?? "single" };
         }
         for (const ch of r.children) {
           if (ch.kind !== "element")
@@ -6637,14 +7074,58 @@ button.accent {
             } else {
               const txbx = findAll(ch, "txbxContent")[0];
               if (txbx) {
-                const boxText = getTextContent(txbx).trim();
-                if (boxText) {
-                  inlines.push({
-                    kind: "text",
-                    text: boxText,
-                    style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
-                    link: runLink
+                const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+                if (boxBlocks.length > 0 && extraBlocksOut) {
+                  const spPr = findAll(ch, "spPr")[0];
+                  const solidFill = spPr ? firstChild(spPr, "solidFill") : undefined;
+                  const fillSrgb = solidFill ? firstChild(solidFill, "srgbClr") : undefined;
+                  const fillScheme = solidFill ? firstChild(solidFill, "schemeClr") : undefined;
+                  const boxBg = (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ?? (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ?? "#F8FAFC";
+                  const lnEl = spPr ? firstChild(spPr, "ln") : undefined;
+                  const lnFill = lnEl ? firstChild(lnEl, "solidFill") : undefined;
+                  const lnSrgb = lnFill ? firstChild(lnFill, "srgbClr") : undefined;
+                  const lnScheme = lnFill ? firstChild(lnFill, "schemeClr") : undefined;
+                  const borderCol = (lnSrgb ? parseColorVal(getAttr(lnSrgb, "val")) : null) ?? (lnScheme ? resolveThemeColor(theme, getAttr(lnScheme, "val")) : null) ?? "#CBD5E1";
+                  const boxBorder = { style: "single", widthPt: 0.75, color: borderCol };
+                  extraBlocksOut.push({
+                    kind: "table",
+                    colWidthsPt: [468],
+                    totalWidthPt: 468,
+                    align: "left",
+                    borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                    rows: [
+                      {
+                        isHeader: false,
+                        cantSplit: false,
+                        cells: [
+                          {
+                            colSpan: 1,
+                            rowSpan: 1,
+                            skipped: false,
+                            widthPt: 468,
+                            bgColor: boxBg,
+                            borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                            vAlign: "top",
+                            padTopPt: 6,
+                            padBottomPt: 6,
+                            padLeftPt: 10,
+                            padRightPt: 10,
+                            blocks: boxBlocks
+                          }
+                        ]
+                      }
+                    ]
                   });
+                } else {
+                  const boxText = getTextContent(txbx).trim();
+                  if (boxText) {
+                    inlines.push({
+                      kind: "text",
+                      text: boxText,
+                      style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
+                      link: runLink
+                    });
+                  }
                 }
               }
             }
@@ -6740,35 +7221,61 @@ button.accent {
         kind: "paragraph",
         style,
         listMarker,
+        listMarkerStyle,
         inlines,
         anchorId
       };
     };
-    const parseTable = (tbl, partPath, collectOutline) => {
+    const parseTableLook = (tblPr) => {
+      const look = tblPr ? firstChild(tblPr, "tblLook") : undefined;
+      if (!look) {
+        return { firstRow: true, lastRow: false, firstColumn: true, lastColumn: false, noHBand: false, noVBand: true };
+      }
+      const rawHex = parseInt(getAttr(look, "w:val") ?? "0", 16) || 0;
+      const readFlag = (attr, bit, defVal) => {
+        const a = getAttr(look, attr);
+        if (a !== undefined)
+          return a === "1" || a.toLowerCase() === "true";
+        if (rawHex > 0)
+          return (rawHex & bit) !== 0;
+        return defVal;
+      };
+      return {
+        firstRow: readFlag("w:firstRow", 32, true),
+        lastRow: readFlag("w:lastRow", 64, false),
+        firstColumn: readFlag("w:firstColumn", 128, false),
+        lastColumn: readFlag("w:lastColumn", 256, false),
+        noHBand: readFlag("w:noHBand", 512, false),
+        noVBand: readFlag("w:noVBand", 1024, true)
+      };
+    };
+    const parseTable = (tbl, partPath, collectOutline, storyFieldStack) => {
       tableCount++;
       const tblPr = firstChild(tbl, "tblPr");
       const tblStyleEl = tblPr ? firstChild(tblPr, "tblStyle") : undefined;
-      const styleBorders = resolveTableStyleBorders(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
-      const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined);
-      const tblBorders = { ...styleBorders, ...directBorders };
+      const tblStyle = resolveTableStyle(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
+      const look = parseTableLook(tblPr);
+      const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
+      const tblBorders = { ...tblStyle?.borders ?? {}, ...directBorders };
       const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
       const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
       const align = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
-      const defaultCellPad = { top: 4, bottom: 4, left: 6, right: 6 };
-      const tblCellMar = tblPr ? firstChild(tblPr, "tblCellMar") : undefined;
+      const defaultCellPad = {
+        top: tblStyle?.cellPad.top ?? 4,
+        bottom: tblStyle?.cellPad.bottom ?? 4,
+        left: tblStyle?.cellPad.left ?? 6,
+        right: tblStyle?.cellPad.right ?? 6
+      };
+      const tblCellMar = parseCellMarEl(tblPr ? firstChild(tblPr, "tblCellMar") : undefined);
       if (tblCellMar) {
-        const t = firstChild(tblCellMar, "top");
-        const b = firstChild(tblCellMar, "bottom");
-        const l = firstChild(tblCellMar, "left") ?? firstChild(tblCellMar, "start");
-        const r = firstChild(tblCellMar, "right") ?? firstChild(tblCellMar, "end");
-        if (t)
-          defaultCellPad.top = twipsToPt(getAttr(t, "w:w"), 4);
-        if (b)
-          defaultCellPad.bottom = twipsToPt(getAttr(b, "w:w"), 4);
-        if (l)
-          defaultCellPad.left = twipsToPt(getAttr(l, "w:w"), 6);
-        if (r)
-          defaultCellPad.right = twipsToPt(getAttr(r, "w:w"), 6);
+        if (tblCellMar.top !== undefined)
+          defaultCellPad.top = tblCellMar.top;
+        if (tblCellMar.bottom !== undefined)
+          defaultCellPad.bottom = tblCellMar.bottom;
+        if (tblCellMar.left !== undefined)
+          defaultCellPad.left = tblCellMar.left;
+        if (tblCellMar.right !== undefined)
+          defaultCellPad.right = tblCellMar.right;
       }
       const grid = firstChild(tbl, "tblGrid");
       const colWidthsPt = [];
@@ -6778,9 +7285,11 @@ button.accent {
         }
       }
       const trEls = childElements(tbl, "tr");
+      const totalRows = trEls.length;
       const rows = [];
       const vMergeOrigin = new Map;
-      for (const tr of trEls) {
+      for (let rIdx = 0;rIdx < trEls.length; rIdx++) {
+        const tr = trEls[rIdx];
         const trPr = firstChild(tr, "trPr");
         const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
         const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
@@ -6818,7 +7327,9 @@ button.accent {
           rowCells.push(makeSpacerCell(gridBefore, colIdx));
           colIdx += gridBefore;
         }
-        for (const tc of childElements(tr, "tc")) {
+        const tcEls = childElements(tr, "tc");
+        const totalColsEst = Math.max(colWidthsPt.length, tcEls.length + gridBefore + gridAfter);
+        for (const tc of tcEls) {
           const tcPr = firstChild(tc, "tcPr");
           const gs = tcPr ? firstChild(tcPr, "gridSpan") : undefined;
           const colSpan = Math.max(1, parseInt(gs ? getAttr(gs, "w:val") ?? "1" : "1", 10) || 1);
@@ -6843,21 +7354,99 @@ button.accent {
                 widthPt = explicit;
             }
           }
-          const shd = tcPr ? firstChild(tcPr, "shd") : undefined;
-          const bgColor = shd ? parseColorVal(getAttr(shd, "w:fill")) : null;
-          const tcBorders = parseBordersContainer(tcPr ? firstChild(tcPr, "tcBorders") : undefined);
+          let condBg = tblStyle?.bgColor ?? null;
+          let condBorders = {};
+          let condVAlign = "top";
+          const condPad = { ...defaultCellPad };
+          const cellPprs = tblStyle ? [...tblStyle.pPrs] : [];
+          const cellRprs = tblStyle ? [...tblStyle.rPrs] : [];
+          if (tblStyle && tblStyle.conds.size > 0) {
+            const isFirstRow = look.firstRow && rIdx === 0;
+            const isLastRow = look.lastRow && rIdx === totalRows - 1 && totalRows > 1;
+            const isFirstCol = look.firstColumn && colIdx === 0;
+            const isLastCol = look.lastColumn && colIdx + colSpan >= totalColsEst && totalColsEst > 1;
+            const activeConds = [];
+            if (!look.noVBand && !isFirstCol && !isLastCol) {
+              const vBandIdx = look.firstColumn ? colIdx - 1 : colIdx;
+              activeConds.push(vBandIdx % 2 === 0 ? "band1Vert" : "band2Vert");
+            }
+            if (!look.noHBand && !isFirstRow && !isLastRow) {
+              const hBandIdx = look.firstRow ? rIdx - 1 : rIdx;
+              activeConds.push(hBandIdx % 2 === 0 ? "band1Horz" : "band2Horz");
+            }
+            if (isFirstCol)
+              activeConds.push("firstCol");
+            if (isLastCol)
+              activeConds.push("lastCol");
+            if (isFirstRow)
+              activeConds.push("firstRow");
+            if (isLastRow)
+              activeConds.push("lastRow");
+            if (isFirstRow && isFirstCol)
+              activeConds.push("nwCell");
+            if (isFirstRow && isLastCol)
+              activeConds.push("neCell");
+            if (isLastRow && isFirstCol)
+              activeConds.push("swCell");
+            if (isLastRow && isLastCol)
+              activeConds.push("seCell");
+            for (const key of activeConds) {
+              const cond = tblStyle.conds.get(key);
+              if (!cond)
+                continue;
+              if (cond.bgColor)
+                condBg = cond.bgColor;
+              condBorders = { ...condBorders, ...cond.borders };
+              if (cond.vAlign)
+                condVAlign = cond.vAlign;
+              if (cond.cellPad) {
+                if (cond.cellPad.top !== undefined)
+                  condPad.top = cond.cellPad.top;
+                if (cond.cellPad.bottom !== undefined)
+                  condPad.bottom = cond.cellPad.bottom;
+                if (cond.cellPad.left !== undefined)
+                  condPad.left = cond.cellPad.left;
+                if (cond.cellPad.right !== undefined)
+                  condPad.right = cond.cellPad.right;
+              }
+              for (const cp of cond.pPrs)
+                cellPprs.push(cp);
+              for (const cr of cond.rPrs)
+                cellRprs.push(cr);
+            }
+          }
+          const directShd = tcPr ? resolveShdColor(firstChild(tcPr, "shd"), theme) : null;
+          const bgColor = directShd ?? condBg;
+          const directTcBorders = parseBordersContainer(tcPr ? firstChild(tcPr, "tcBorders") : undefined, theme);
+          const tcBorders = { ...condBorders, ...directTcBorders };
+          const directTcMar = parseCellMarEl(tcPr ? firstChild(tcPr, "tcMar") : undefined);
+          if (directTcMar) {
+            if (directTcMar.top !== undefined)
+              condPad.top = directTcMar.top;
+            if (directTcMar.bottom !== undefined)
+              condPad.bottom = directTcMar.bottom;
+            if (directTcMar.left !== undefined)
+              condPad.left = directTcMar.left;
+            if (directTcMar.right !== undefined)
+              condPad.right = directTcMar.right;
+          }
           const vAlignEl = tcPr ? firstChild(tcPr, "vAlign") : undefined;
-          const vAlignRaw = vAlignEl ? (getAttr(vAlignEl, "w:val") ?? "top").toLowerCase() : "top";
+          const vAlignRaw = vAlignEl ? (getAttr(vAlignEl, "w:val") ?? condVAlign).toLowerCase() : condVAlign;
           const vAlign = vAlignRaw === "center" ? "center" : vAlignRaw === "bottom" ? "bottom" : "top";
+          const cellStyleCtx = cellPprs.length > 0 || cellRprs.length > 0 ? { pPrs: cellPprs, rPrs: cellRprs } : undefined;
           const blocks = [];
           for (const ch of tc.children) {
             if (ch.kind !== "element")
               continue;
             const ln = localName(ch.name);
-            if (ln === "p")
-              blocks.push(parseParagraph(ch, partPath, collectOutline));
-            else if (ln === "tbl")
-              blocks.push(parseTable(ch, partPath, collectOutline));
+            if (ln === "p") {
+              const extra = [];
+              blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
+              for (const eb of extra)
+                blocks.push(eb);
+            } else if (ln === "tbl") {
+              blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+            }
           }
           const cell = {
             colSpan,
@@ -6867,10 +7456,10 @@ button.accent {
             bgColor,
             borders: tcBorders,
             vAlign,
-            padTopPt: defaultCellPad.top,
-            padBottomPt: defaultCellPad.bottom,
-            padLeftPt: defaultCellPad.left,
-            padRightPt: defaultCellPad.right,
+            padTopPt: condPad.top,
+            padBottomPt: condPad.bottom,
+            padLeftPt: condPad.left,
+            padRightPt: condPad.right,
             blocks
           };
           if (vm && vmVal !== "restart") {
@@ -6898,20 +7487,23 @@ button.accent {
       const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
       return { kind: "table", colWidthsPt, totalWidthPt, align, borders: tblBorders, rows };
     };
-    const parseBlocksFromContainer = (container, partPath, collectOutline) => {
+    const parseBlocksFromContainer = (container, partPath, collectOutline, storyFieldStack = []) => {
       const blocks = [];
       for (const ch of container.children) {
         if (ch.kind !== "element")
           continue;
         const ln = localName(ch.name);
-        if (ln === "p")
-          blocks.push(parseParagraph(ch, partPath, collectOutline));
-        else if (ln === "tbl")
-          blocks.push(parseTable(ch, partPath, collectOutline));
-        else if (ln === "sdt") {
+        if (ln === "p") {
+          const extra = [];
+          blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, undefined, extra));
+          for (const eb of extra)
+            blocks.push(eb);
+        } else if (ln === "tbl") {
+          blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+        } else if (ln === "sdt") {
           const sc = firstChild(ch, "sdtContent");
           if (sc)
-            blocks.push(...parseBlocksFromContainer(sc, partPath, collectOutline));
+            blocks.push(...parseBlocksFromContainer(sc, partPath, collectOutline, storyFieldStack));
         }
       }
       return blocks;
@@ -6997,6 +7589,7 @@ button.accent {
     if (mainBody) {
       let curBlocks = [];
       let finalSectPr;
+      const mainStoryFields = [];
       for (const ch of mainBody.children) {
         if (ch.kind !== "element")
           continue;
@@ -7004,7 +7597,8 @@ button.accent {
         if (ln === "sectPr") {
           finalSectPr = ch;
         } else if (ln === "p") {
-          const pb = parseParagraph(ch, opc.mainDocumentPath, true);
+          const extra = [];
+          const pb = parseParagraph(ch, opc.mainDocumentPath, true, mainStoryFields, undefined, extra);
           const pPr = firstChild(ch, "pPr");
           const pSect = pPr ? firstChild(pPr, "sectPr") : undefined;
           if (pSect) {
@@ -7012,17 +7606,21 @@ button.accent {
             const bt = (btEl ? getAttr(btEl, "w:val") : undefined) ?? "nextPage";
             pb.sectionBreakAfter = bt;
             curBlocks.push(pb);
+            for (const eb of extra)
+              curBlocks.push(eb);
             sections.push(buildSectionFromSectPr(pSect, curBlocks));
             curBlocks = [];
           } else {
             curBlocks.push(pb);
+            for (const eb of extra)
+              curBlocks.push(eb);
           }
         } else if (ln === "tbl") {
-          curBlocks.push(parseTable(ch, opc.mainDocumentPath, true));
+          curBlocks.push(parseTable(ch, opc.mainDocumentPath, true, mainStoryFields));
         } else if (ln === "sdt") {
           const sc = firstChild(ch, "sdtContent");
           if (sc)
-            curBlocks.push(...parseBlocksFromContainer(sc, opc.mainDocumentPath, true));
+            curBlocks.push(...parseBlocksFromContainer(sc, opc.mainDocumentPath, true, mainStoryFields));
         }
       }
       if (curBlocks.length > 0 || sections.length === 0) {
@@ -7960,7 +8558,7 @@ button.accent {
           bookmarkPages.set(name, pageIdx + 1);
         }
       };
-      const emitWrappedLine = (page, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true) => {
+      const emitWrappedLine = (page, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true, listMarkerStyle) => {
         const lineLeftBase = areaLeft + (line.isFirstLine && !listMarker ? firstLineIndent : 0);
         const effectiveAreaW = areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
         let startX = lineLeftBase;
@@ -7978,9 +8576,10 @@ button.accent {
         const baselineFromTop = topY + Math.max(line.maxFontPt * 0.92, line.heightPt - line.maxFontPt * 0.25);
         const pdfBaselineY = page.heightPt - baselineFromTop;
         if (line.isFirstLine && listMarker && paraStyle) {
-          const mFont = pickFont(paraStyle.runDefaults);
-          const mSize = paraStyle.runDefaults.fontSizePt;
-          const [r, g, b] = hexToRgb01(paraStyle.runDefaults.color);
+          const mStyle = listMarkerStyle ?? paraStyle.runDefaults;
+          const mFont = pickFont(mStyle);
+          const mSize = mStyle.fontSizePt;
+          const [r, g, b] = hexToRgb01(mStyle.color);
           const markerX = areaLeft + Math.min(-14, paraStyle.firstLinePt || -16);
           page.ops.push(`BT /${mFont} ${fmt(mSize)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(markerX)} ${fmt(pdfBaselineY)} Td ${pdfLiteralString(listMarker)} Tj ET`);
         }
@@ -8153,9 +8752,13 @@ button.accent {
         if (localY > sec.marginTopPt + 1 || !allowPageBreak) {
           localY += st.spaceBeforePt;
         }
+        const hasLeftBdr = !!(st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0);
+        const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
+        const leftPadExtra = hasLeftBdr ? 8 : 0;
+        const rightPadExtra = hasRightBdr ? 6 : 0;
         const atoms = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
-        const areaLeft = boxLeft + st.indentLeftPt;
-        const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt);
+        const areaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
+        const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
         const firstLineMaxW = p.listMarker ? areaWidth : Math.max(36, areaWidth - st.firstLinePt);
         const lines = wrapAtoms(atoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight);
         const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
@@ -8167,15 +8770,20 @@ button.accent {
           }
         };
         const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
-        if (st.shading && (!allowPageBreak || localY + totalParaH <= pageBottomLimit)) {
+        const bdrLeftX = boxLeft + st.indentLeftPt;
+        const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
+        const singlePageContiguous = !allowPageBreak || localY + totalParaH <= pageBottomLimit;
+        if (st.shading && singlePageContiguous) {
           const [sr, sg, sb] = hexToRgb01(st.shading);
           const bgPdfY = curPage.heightPt - (localY + totalParaH + 2);
-          curPage.ops.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(areaLeft - 3)} ${fmt(bgPdfY)} ${fmt(areaWidth + 6)} ${fmt(totalParaH + 4)} re f Q`);
+          curPage.ops.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(bdrLeftX - 3)} ${fmt(bgPdfY)} ${fmt(bdrRightX - bdrLeftX + 6)} ${fmt(totalParaH + 4)} re f Q`);
         }
         if (st.borders.top) {
           const py = curPage.heightPt - localY + 1;
-          drawBorderLine(curPage.ops, areaLeft, py, areaLeft + areaWidth, py, st.borders.top);
+          drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.top);
         }
+        const paraStartPage = curPage;
+        const paraStartY = localY;
         for (const line of lines) {
           if (line.atoms.length === 1 && line.atoms[0].kind === "break" && (line.atoms[0].breakType === "page" || line.atoms[0].breakType === "column")) {
             if (allowPageBreak) {
@@ -8189,12 +8797,28 @@ button.accent {
             localY = cursorY;
           }
           tryRecordParaAnchor(localY);
-          emitWrappedLine(curPage, line, areaLeft, areaWidth, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak);
+          emitWrappedLine(curPage, line, areaLeft, areaWidth, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle);
+          if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
+            const lyTop = curPage.heightPt - localY;
+            const lyBot = lyTop - line.heightPt;
+            if (hasLeftBdr)
+              drawBorderLine(curPage.ops, bdrLeftX, lyTop, bdrLeftX, lyBot, st.borders.left);
+            if (hasRightBdr)
+              drawBorderLine(curPage.ops, bdrRightX, lyTop, bdrRightX, lyBot, st.borders.right);
+          }
           localY += line.heightPt;
+        }
+        if (singlePageContiguous && curPage === paraStartPage && (hasLeftBdr || hasRightBdr)) {
+          const pyTop = curPage.heightPt - paraStartY + 1;
+          const pyBot = curPage.heightPt - localY - 1;
+          if (hasLeftBdr)
+            drawBorderLine(curPage.ops, bdrLeftX, pyTop, bdrLeftX, pyBot, st.borders.left);
+          if (hasRightBdr)
+            drawBorderLine(curPage.ops, bdrRightX, pyTop, bdrRightX, pyBot, st.borders.right);
         }
         if (st.borders.bottom) {
           const py = curPage.heightPt - localY - 1;
-          drawBorderLine(curPage.ops, areaLeft, py, areaLeft + areaWidth, py, st.borders.bottom);
+          drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.bottom);
         }
         localY += st.spaceAfterPt;
         if (allowPageBreak)
@@ -8264,7 +8888,8 @@ button.accent {
         const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
         const maxSinglePageH = Math.max(80, pageBottomLimit - sec.marginTopPt);
         const tb = tbl.borders;
-        const defaultBorder = { style: "single", widthPt: 0.5, color: "#CBD5E1" };
+        const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
+        const defaultBorder = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#CBD5E1" };
         const rowHeights = tbl.rows.map((row) => {
           let maxH = 18;
           let cIdx = 0;
@@ -8316,8 +8941,16 @@ button.accent {
                 curPage.ops.push(`q ${hexToRgbStr(cell.bgColor)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
               }
               drawCellBordersBatched(curPage.ops, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
-              let cellY = rowTopY + cell.padTopPt;
               const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+              let cellY = rowTopY + cell.padTopPt;
+              if (cell.vAlign === "center" || cell.vAlign === "bottom") {
+                const contentH = measureCellHeight(cell.blocks, innerW);
+                const extraV = Math.max(0, spanH - cell.padTopPt - cell.padBottomPt - contentH);
+                if (cell.vAlign === "center")
+                  cellY += extraV * 0.5;
+                else
+                  cellY += extraV;
+              }
               for (const blk of cell.blocks) {
                 if (blk.kind === "paragraph") {
                   cellY = layoutParagraphInBox(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
@@ -9102,8 +9735,9 @@ ${xrefOffset}
         `margin-bottom:${st.spaceAfterPt.toFixed(1)}pt`,
         `line-height:${st.lineHeight.toFixed(2)}`
       ];
-      if (st.indentLeftPt !== 0)
-        cssParts.push(`padding-left:${st.indentLeftPt.toFixed(1)}pt`);
+      const leftPadExtra = st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0 ? 8 : 0;
+      if (st.indentLeftPt !== 0 || leftPadExtra > 0)
+        cssParts.push(`padding-left:${(st.indentLeftPt + leftPadExtra).toFixed(1)}pt`);
       if (st.indentRightPt !== 0)
         cssParts.push(`padding-right:${st.indentRightPt.toFixed(1)}pt`);
       if (st.firstLinePt !== 0 && !p.listMarker)
@@ -9115,7 +9749,8 @@ ${xrefOffset}
         cssParts.push(bCss);
       const anchorAttr = p.anchorId ? ` id="${escHtml(sanitizeAnchorId(p.anchorId))}"` : "";
       const pageBreakHtml = st.pageBreakBefore ? `<div class="fm-page-break" role="separator"><span>Page Break (Before)</span></div>` : "";
-      const listHtml = p.listMarker ? `<span class="doc-list-marker" style="margin-left:${Math.min(0, st.firstLinePt || -18).toFixed(1)}pt;min-width:${Math.abs(st.firstLinePt || 18).toFixed(1)}pt">${escHtml(p.listMarker)}</span>` : "";
+      const markerStyleCss = p.listMarker ? runStyleToCss(p.listMarkerStyle ?? st.runDefaults) : "";
+      const listHtml = p.listMarker ? `<span class="doc-list-marker" style="margin-left:${Math.min(0, st.firstLinePt || -18).toFixed(1)}pt;min-width:${Math.abs(st.firstLinePt || 18).toFixed(1)}pt${markerStyleCss ? `;${markerStyleCss}` : ""}">${escHtml(p.listMarker)}</span>` : "";
       const bodyHtml = p.inlines.map(renderInline).join("");
       const endMark = isLastInTableCell ? `<span class="fm-cell-mark" title="End of cell">¤</span>` : `<span class="fm-pilcrow" title="End of paragraph">¶</span>`;
       const sectBreakHtml = p.sectionBreakAfter ? `<div class="fm-sect-break" role="separator"><span>Section Break (${escHtml(p.sectionBreakAfter)})</span></div>` : "";
@@ -9136,6 +9771,8 @@ ${xrefOffset}
       else if (tbl.align === "right")
         tblCss.push("margin-left:auto");
       const tb = tbl.borders;
+      const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
+      const defaultBdr = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#D1D5DB" };
       const rowsHtml = tbl.rows.map((row, rIdx) => {
         const isFirstRow = rIdx === 0;
         const isLastRow = rIdx === tbl.rows.length - 1;
@@ -9144,10 +9781,10 @@ ${xrefOffset}
             return "";
           const isFirstCol = cIdx === 0;
           const isLastCol = cIdx === row.cells.length - 1;
-          const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-          const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-          const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-          const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
+          const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBdr;
+          const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBdr;
+          const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBdr;
+          const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBdr;
           const scaledW = cell.widthPt * widthScale;
           const widthPct = tbl.totalWidthPt > 0 ? (cell.widthPt / tbl.totalWidthPt * 100).toFixed(2) : "";
           const cellCss = [
@@ -9314,7 +9951,10 @@ ${xrefOffset}
         if (m && pdfResult.bookmarkPages.has(m[1])) {
           const pgStr = String(pdfResult.bookmarkPages.get(m[1]));
           for (const t of findAll(fs, "t")) {
-            t.children = [makeText(pgStr)];
+            if (getTextContent(t).trim() !== pgStr) {
+              t.children = [makeText(pgStr)];
+              opc.dirtyParts.add(opc.mainDocumentPath);
+            }
             break;
           }
         }
@@ -9355,7 +9995,11 @@ ${xrefOffset}
           } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
             const tEl = findAll(ch, "t")[0];
             if (tEl) {
-              tEl.children = [makeText(String(pdfResult.bookmarkPages.get(activePagerefTarget)))];
+              const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget));
+              if (getTextContent(tEl).trim() !== pgStr) {
+                tEl.children = [makeText(pgStr)];
+                opc.dirtyParts.add(opc.mainDocumentPath);
+              }
               activePagerefTarget = null;
             }
           }
@@ -9375,20 +10019,36 @@ ${xrefOffset}
     for (const [name, root] of opc.xmlDocs.entries()) {
       if (name === "[Content_Types].xml" || name.toLowerCase().endsWith(".rels"))
         continue;
-      const xmlStr = serializeXml(root, true);
-      repairedXml.set(name, xmlStr);
-      finalEntries.set(name, encodeUtf8(xmlStr));
+      const origBytes = entries.get(name);
+      if (!opc.dirtyParts.has(name) && origBytes) {
+        finalEntries.set(name, origBytes);
+        repairedXml.set(name, opc.originalXml.get(name) ?? "");
+      } else {
+        const xmlStr = serializeXml(root, true);
+        repairedXml.set(name, xmlStr);
+        finalEntries.set(name, encodeUtf8(xmlStr));
+      }
     }
     for (const [rPath, list] of opc.rels.entries()) {
-      if (list.length > 0 || rPath === "_rels/.rels") {
+      const origBytes = entries.get(rPath);
+      if (!opc.dirtyParts.has(rPath) && origBytes) {
+        finalEntries.set(rPath, origBytes);
+        repairedXml.set(rPath, opc.originalXml.get(rPath) ?? "");
+      } else if (list.length > 0 || rPath === "_rels/.rels") {
         const xmlStr = serializeRels(list);
         repairedXml.set(rPath, xmlStr);
         finalEntries.set(rPath, encodeUtf8(xmlStr));
       }
     }
-    const ctXml = serializeContentTypes(opc.contentTypes);
-    repairedXml.set("[Content_Types].xml", ctXml);
-    finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+    const origCtBytes = entries.get("[Content_Types].xml");
+    if (!opc.dirtyParts.has("[Content_Types].xml") && origCtBytes) {
+      finalEntries.set("[Content_Types].xml", origCtBytes);
+      repairedXml.set("[Content_Types].xml", opc.originalXml.get("[Content_Types].xml") ?? "");
+    } else {
+      const ctXml = serializeContentTypes(opc.contentTypes);
+      repairedXml.set("[Content_Types].xml", ctXml);
+      finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+    }
     const fixedDocxBytes = await buildCanonicalZip(finalEntries);
     const renderedHtml = renderDocModelToHtml(model, {
       bookmarkPages: pdfResult.bookmarkPages,

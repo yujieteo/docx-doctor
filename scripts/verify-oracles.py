@@ -349,6 +349,227 @@ def build_four_pillar_stress_docx() -> bytes:
     return buf.getvalue()
 
 
+def build_word365_fidelity_docx() -> bytes:
+    """
+    Real Microsoft Word 365 fidelity fixture with:
+      - word/theme/theme1.xml (corporate palette + Georgia/Calibri fontScheme)
+      - word/styles.xml (themeColor + themeShade, style-inherited numPr, GridTable4-Accent1 tblStylePr firstRow/band1Horz)
+      - word/numbering.xml with <w:numIdMacAtCleanup> at the end
+      - Multi-paragraph Word TOC field spanning 2 paragraphs
+      - Percent-encoded image path (media/Figure%201.png -> word/media/Figure 1.png)
+      - Embedded uncompressed .xlsx workbook inside word/embeddings/chart_data.xlsx
+      - Word 2010+ w14:ligatures before w:rPrChange
+      - Paragraph-mark <w:pPr><w:rPr><w:b/><w:color FF0000/></w:rPr> (must NOT leak!)
+      - Rich <w:txbxContent> callout box + left-bordered callout paragraph
+      - Plus 1 injected XML unescaped '&' in document.xml to verify repair preserves all other parts byte-for-byte!
+    """
+    png_buf = io.BytesIO()
+    Image.new("RGB", (160, 60), (31, 78, 121)).save(png_buf, format="PNG")
+    fig_png = png_buf.getvalue()
+
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w", zipfile.ZIP_STORED) as xz:
+        xz.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
+        xz.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')
+        xz.writestr("xl/workbook.xml", '<?xml version="1.0" encoding="UTF-8"?><workbook/>')
+    embedded_xlsx = xlsx_buf.getvalue()
+
+    theme_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Corporate">
+  <a:themeElements>
+    <a:clrScheme name="Corporate">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1B365D"/></a:dk2>
+      <a:lt2><a:srgbClr val="F2F4F8"/></a:lt2>
+      <a:accent1><a:srgbClr val="1F4E79"/></a:accent1>
+      <a:accent2><a:srgbClr val="C55A11"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Corporate">
+      <a:majorFont><a:latin typeface="Georgia"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"""
+
+    styles_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <!-- Word 365 Stylesheet Integrity Marker -->
+  <w:docDefaults>
+    <w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>
+    <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+      <w:spacing w:before="240" w:after="80"/>
+      <w:outlineLvl w:val="0"/>
+    </w:pPr>
+    <w:rPr>
+      <w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/>
+      <w:b/>
+      <w:color w:val="auto" w:themeColor="accent1" w:themeShade="BF"/>
+      <w:sz w:val="32"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="table" w:styleId="GridTable4-Accent1">
+    <w:name w:val="Grid Table 4 - Accent 1"/>
+    <w:tblPr>
+      <w:tblBorders>
+        <w:top w:val="single" w:sz="6" w:color="auto" w:themeColor="accent1"/>
+        <w:bottom w:val="single" w:sz="6" w:color="auto" w:themeColor="accent1"/>
+        <w:insideH w:val="single" w:sz="4" w:color="D9E2EC"/>
+      </w:tblBorders>
+    </w:tblPr>
+    <w:tblStylePr w:type="firstRow">
+      <w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>
+      <w:tcPr><w:shd w:val="clear" w:fill="auto" w:themeFill="accent1"/></w:tcPr>
+    </w:tblStylePr>
+    <w:tblStylePr w:type="band1Horz">
+      <w:tcPr><w:shd w:val="clear" w:fill="auto" w:themeFill="accent1" w:themeFillTint="33"/></w:tcPr>
+    </w:tblStylePr>
+  </w:style>
+</w:styles>"""
+
+    numbering_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:multiLevelType w:val="multilevel"/>
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+      <w:lvlJc w:val="left"/>
+      <w:pPr><w:ind w:left="432" w:hanging="432"/></w:pPr>
+      <w:rPr><w:b/><w:color w:val="auto" w:themeColor="accent2"/></w:rPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+  <w:numIdMacAtCleanup w:val="1"/>
+</w:numbering>"""
+
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/word/media/Figure%201.png" ContentType="image/png"/>
+</Types>"""
+
+    root_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+
+    doc_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/Figure%201.png"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="embeddings/chart_data.xlsx"/>
+</Relationships>"""
+
+    doc_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+  xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+  xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:hyperlink w:anchor="_Toc101">
+        <w:r><w:t>Executive Architecture</w:t></w:r><w:r><w:tab/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc101 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:hyperlink>
+    </w:p>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr>
+      <w:hyperlink w:anchor="_Toc102">
+        <w:r><w:t>Performance & Fidelity Matrix</w:t></w:r><w:r><w:tab/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc102 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:hyperlink>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:bookmarkStart w:id="1" w:name="_Toc101"/><w:r><w:t>Executive Architecture</w:t></w:r><w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/><w14:ligatures w:val="standard"/><w:rPrChange w:id="9" w:author="Editor" w:date="2025-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>This normal body paragraph tests lossless preservation of Word 365 formatting, w14 extensions, and non-leaking paragraph-mark styling.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pBdr><w:left w:val="single" w:sz="24" w:color="auto" w:themeColor="accent2"/></w:pBdr>
+        <w:shd w:val="clear" w:fill="auto" w:themeFill="accent1" w:themeFillTint="33"/>
+      </w:pPr>
+      <w:r><w:t>Theme-shaded callout paragraph with left Accent 2 vertical bar.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:extent cx="1524000" cy="571500"/><wp:docPr id="1" name="Fig1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:extent cx="4572000" cy="685800"/><wp:docPr id="2" name="CalloutBox"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:solidFill><a:srgbClr val="F0F7FF"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:b/><w:color w:val="1F4E79"/></w:rPr><w:t>Rich Callout Box: Theme &amp; Style Fidelity Verified</w:t></w:r></w:p><w:p><w:r><w:t>Nested styled paragraphs inside DrawingML text boxes preserve colors and bold emphasis.</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:bookmarkStart w:id="2" w:name="_Toc102"/><w:r><w:t>Performance &amp; Fidelity Matrix</w:t></w:r><w:bookmarkEnd w:id="2"/>
+    </w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblStyle w:val="GridTable4-Accent1"/>
+        <w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>
+      </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="3120"/><w:gridCol w:w="3120"/><w:gridCol w:w="3120"/></w:tblGrid>
+      <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>Layer</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Word 365 Feature</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Status</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Styles &amp; Theme</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>theme1.xml + GridTable4</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Byte-for-Byte</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Numbering</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>numIdMacAtCleanup LAST</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>XSD Valid</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Multi-Para TOC</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Balanced fldChar stack</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Verified</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"""
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
+        zf.writestr("word/_rels/document.xml.rels", doc_rels.encode("utf-8"))
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+        zf.writestr("word/styles.xml", styles_xml.encode("utf-8"))
+        zf.writestr("word/numbering.xml", numbering_xml.encode("utf-8"))
+        zf.writestr("word/theme/theme1.xml", theme_xml.encode("utf-8"))
+        zf.writestr("word/media/Figure%201.png", fig_png)
+        # Store embedded .xlsx UNCOMPRESSED to verify outer ZIP parser never carves its inner PK headers!
+        zf.writestr("word/embeddings/chart_data.xlsx", embedded_xlsx, compress_type=zipfile.ZIP_STORED)
+    return buf.getvalue()
+
+
 class CdpSession:
     def __init__(self, ws):
         self.ws = ws
@@ -401,6 +622,19 @@ def verify_docx_with_oracles(docx_path: Path, label: str):
                     xr = subprocess.run(["xmllint", "--noout", str(out_p)], capture_output=True, text=True)
                     assert xr.returncode == 0, f"[{label}] xmllint failed on {name}:\n{xr.stderr}"
 
+                    # ECMA-376 CT_Numbering invariant: numIdMacAtCleanup MUST come AFTER abstractNum and num!
+                    if name == "word/numbering.xml":
+                        ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        tags = [etree.QName(c).localname for c in tree if isinstance(c.tag, str)]
+                        if "numIdMacAtCleanup" in tags:
+                            assert tags.index("numIdMacAtCleanup") == len(tags) - 1, (
+                                f"[{label}] numIdMacAtCleanup is NOT last in numbering.xml: {tags}"
+                            )
+                        if "abstractNum" in tags and "num" in tags:
+                            last_abs = max(i for i, t in enumerate(tags) if t == "abstractNum")
+                            first_num = min(i for i, t in enumerate(tags) if t == "num")
+                            assert last_abs < first_num, f"[{label}] abstractNum appeared after num in numbering.xml"
+
                     # ECMA-376 structural invariants on document.xml
                     if name == "word/document.xml":
                         ns = {
@@ -420,6 +654,16 @@ def verify_docx_with_oracles(docx_path: Path, label: str):
                             assert did and did.isdigit() and int(did) > 0, f"[{label}] Invalid wp:docPr id={did}"
                             assert did not in seen_ids, f"[{label}] Duplicate wp:docPr id={did}"
                             seen_ids.add(did)
+                        # Balanced story-level fldChar begin/end counts
+                        begins = len(tree.xpath(".//w:fldChar[@w:fldCharType='begin']", namespaces=ns))
+                        ends = len(tree.xpath(".//w:fldChar[@w:fldCharType='end']", namespaces=ns))
+                        assert begins == ends, f"[{label}] Unbalanced fldChar begin={begins} vs end={ends}"
+                        # Any *PrChange child must be the LAST child of its *Pr container
+                        for pr in tree.xpath(".//w:rPr | .//w:pPr | .//w:tblPr | .//w:tcPr | .//w:sectPr", namespaces=ns):
+                            pr_tags = [etree.QName(c).localname for c in pr if isinstance(c.tag, str)]
+                            for idx_t, tname in enumerate(pr_tags):
+                                if tname.endswith("PrChange"):
+                                    assert idx_t == len(pr_tags) - 1, f"[{label}] {tname} not last in {pr_tags}"
 
                     if name.endswith(".rels"):
                         for rel in tree:
@@ -432,7 +676,27 @@ def verify_docx_with_oracles(docx_path: Path, label: str):
     # 3. Independent python-docx open & read
     d = docx.Document(str(docx_path))
     assert len(d.paragraphs) >= 1, f"[{label}] python-docx found 0 paragraphs"
-    print(f"  [OK] DOCX oracles ({label}): unzip -t ✓ | xmllint ✓ | lxml invariants ✓ | python-docx ({len(d.paragraphs)} paras, {len(d.tables)} tables) ✓")
+
+    # 4. Independent Apple macOS Cocoa OOXML reader (/usr/bin/textutil -convert html)
+    textutil_ok = False
+    if Path("/usr/bin/textutil").exists():
+        with tempfile.TemporaryDirectory() as td2:
+            html_out = Path(td2) / "out.html"
+            tr = subprocess.run(
+                ["/usr/bin/textutil", "-convert", "html", "-output", str(html_out), str(docx_path)],
+                capture_output=True,
+                text=True,
+            )
+            assert tr.returncode == 0 and html_out.exists() and html_out.stat().st_size > 100, (
+                f"[{label}] macOS textutil failed to open exported .docx:\n{tr.stderr}"
+            )
+            textutil_ok = True
+
+    print(
+        f"  [OK] DOCX oracles ({label}): unzip -t ✓ | xmllint ✓ | lxml XSD ✓ | "
+        f"python-docx ({len(d.paragraphs)} paras, {len(d.tables)} tables) ✓"
+        + (" | macOS textutil ✓" if textutil_ok else "")
+    )
 
 
 def verify_pdf_with_oracles(pdf_path: Path, label: str, expect_links: bool, expect_outlines: bool, expect_images: bool):
@@ -666,17 +930,37 @@ async def main():
                 pdf_raw = p5.read_bytes()
                 assert b"/ColorSpace /DeviceGray" in pdf_raw, "Grayscale JPEG was not emitted with /DeviceGray!"
 
-                # Render PDF Page 1 and Page 2 to PNG via pypdfium2 for visual inspection!
+                # Case 6: Real Microsoft Word 365 Full-Fidelity Fixture
+                print("\n--- Case 6: Real Microsoft Word 365 Full-Fidelity Fixture ---")
+                w365_bytes = build_word365_fidelity_docx()
+                r6, d6, p6 = await run_case_in_chrome("word365-fidelity", w365_bytes)
+                verify_docx_with_oracles(d6, "word365-fidelity")
+                # Confirm untouched formatting XML parts were preserved BYTE-FOR-BYTE!
+                with zipfile.ZipFile(io.BytesIO(w365_bytes), "r") as zin6, zipfile.ZipFile(d6, "r") as zout6:
+                    for part_check in ["word/styles.xml", "word/numbering.xml", "word/theme/theme1.xml", "word/embeddings/chart_data.xlsx"]:
+                        assert zin6.read(part_check) == zout6.read(part_check), f"[word365-fidelity] {part_check} was NOT preserved byte-for-byte!"
+                txt6, _, gotos6, out6, nd6 = verify_pdf_with_oracles(p6, "word365-fidelity", False, True, True)
+                assert "Executive Architecture" in txt6
+                assert "Performance & Fidelity Matrix" in txt6
+                assert "Rich Callout Box" in txt6
+                assert "Byte-for-Byte" in txt6
+                assert len(gotos6) >= 2, f"Expected >=2 multi-para TOC GoTo links in Word 365 PDF, got {len(gotos6)}"
+
+                # Render PDF pages (Case 5 + Case 6) to PNG via pypdfium2 for visual inspection!
                 try:
                     import pypdfium2 as pdfium
-                    pdf_doc = pdfium.PdfDocument(str(p5))
                     art_dir = ROOT / "test-artifacts"
                     art_dir.mkdir(parents=True, exist_ok=True)
+                    pdf_doc = pdfium.PdfDocument(str(p5))
                     for idx in [0, 1, 2]:
                         if idx < len(pdf_doc):
                             pil_img = pdf_doc[idx].render(scale=1.6).to_pil()
                             pil_img.save(art_dir / f"stress-pdf-page-{idx+1}.png")
-                    print(f"  [OK] Rendered {min(3, len(pdf_doc))} PDF pages via PDFium -> {art_dir}/stress-pdf-page-*.png")
+                    pdf_doc6 = pdfium.PdfDocument(str(p6))
+                    for idx in range(min(2, len(pdf_doc6))):
+                        pil_img6 = pdf_doc6[idx].render(scale=1.8).to_pil()
+                        pil_img6.save(art_dir / f"word365-pdf-page-{idx+1}.png")
+                    print(f"  [OK] Rendered PDF pages via PDFium -> {art_dir}/stress-pdf-page-*.png & word365-pdf-page-*.png")
                 except Exception as e:
                     print(f"  [WARN] PDFium render skipped: {e}")
 

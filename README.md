@@ -1,6 +1,6 @@
 # docx-doctor
 
-`docx-doctor` diagnoses, autonomously repairs, renders, and exports `.docx` files directly in your browser. It is a single self-contained offline `.html` file (`docx-doctor.html`, ~397 KB) with inline JavaScript and CSS — no server, no CDN, no install, and your document never leaves the page. The UI follows the light-only `teoyujie.org` / Emil Kowalski design system (mechanically verified by `test/style.test.ts`).
+`docx-doctor` diagnoses, autonomously repairs, renders, and exports `.docx` files directly in your browser. It is a single self-contained offline `.html` file (`docx-doctor.html`, ~426 KB) with inline JavaScript and CSS — no server, no CDN, no install, and your document never leaves the page. The UI follows the light-only `teoyujie.org` / Emil Kowalski design system (mechanically verified by `test/style.test.ts`).
 
 Drop any `.docx` file onto the page and without any prompts it:
 
@@ -12,7 +12,7 @@ Drop any `.docx` file onto the page and without any prompts it:
    - **Broken references:** package-wide bookmark/heading/caption/footnote indexing across `document.xml`, headers, footers, footnotes, and endnotes; proper nested field stacks (handling real Word `TOC` containing `HYPERLINK` + `PAGEREF`); heals deleted `_Ref...` and `_Toc...` bookmarks by matching Figure/Table/Equation captions and headings and auto-inserting missing bookmarks; evaluates `SEQ` counters (`SEQ Figure`/`SEQ Table`), refreshes stale out-of-sync `REF` display text, supports `NOTEREF`/`STYLEREF`/`TITLE`/`AUTHOR`/`SUBJECT`, and stamps exact two-pass computed `PAGEREF` page numbers back into the repaired `.docx`.
    - **Large & complex tables:** mandatory trailing `<w:p>` inside `<w:tc>` and `<w:txbxContent>`, `<w:tblGrid>` reconstruction, legacy `<w:hMerge>` -> `<w:gridSpan>` normalization, `<w:gridBefore>`/`<w:gridAfter>` row offsets, `w:type="pct"` proportional widths, proportional wide-table scaling in HTML & PDF, recursive nested tables in PDF, page-break-safe `vMerge` clamping, multi-page splitting for giant (>1-page) table rows, and repeated `tblHeader` rows.
    - **Bad figures & binary media:** magic-byte format sniffing (fixes misnamed `.png`/`.jpg` MIME overrides), salvages truncated JPEGs (missing `0xFFD9` EOI) and truncated PNGs (missing `IEND`), detects 0-byte/corrupt media and replaces broken `a:blip`/`v:imagedata` safely, fixes incomplete `<wp:anchor>` required attributes and off-page `posOffset`, deduplicates `wp:docPr` IDs, scales oversized `wp:extent` proportionally and syncs `a:xfrm/a:ext`, resets collapsed `a:srcRect` crops, renders legacy VML `<w:pict>` figures, emits accurate PDF `/DeviceGray`/`/DeviceRGB`/`/DeviceCMYK` JPEG ColorSpaces, and renders crisp vector placeholder boxes for legacy EMF/WMF/TIFF figures (while preserving them losslessly in `.docx`).
-5. **Renders full-fidelity HTML** with toggleable Word-style formatting marks (`¶`, `·`, `°`, `→`, `↵`, `¤`, page/column/section breaks, bookmark brackets `[ ]`, hidden text, and `{ }` field codes), document outline sidebar, live clickable external hyperlinks, internal cross-reference jumps, tables with `colspan`/`rowspan`, embedded images, footnotes, endnotes, comments, and OMML math.
+5. **Preserves Word 365 formatting losslessly & renders full-fidelity HTML/PDF:** untouched valid XML, `.rels`, `styles.xml`, `theme1.xml`, `numbering.xml`, charts, and embedded `.xlsx` payloads are preserved **byte-for-byte** in the saved `.docx` (respecting `CT_Numbering` `<w:numIdMacAtCleanup>` ordering, Word 2010+ `w14:*`/`w15:*` extensions before `*PrChange`, multi-paragraph TOC `fldChar` stacks, percent-encoded OPC targets, and Strict OOXML). The shared layout engine resolves `word/theme/theme1.xml` theme colors (with ECMA-376 `themeTint`/`themeShade` & `pct` shading) and theme fonts (`majorHAnsi`/`minorHAnsi`), full conditional table styles (`<w:tblStylePr>` + `<w:tblLook>`), style-inherited `<w:numPr>` & `<w:lvl><w:rPr>` list styling, rich `<w:txbxContent>` callout boxes, paragraph left/right borders, and table cell `vAlign` — with toggleable Word-style formatting marks (`¶`, `·`, `°`, `→`, `↵`, `¤`, page/column/section breaks, bookmark brackets `[ ]`, hidden text, and `{ }` field codes).
 6. **Exports both a canonical fixed `.docx` and a native vector PDF 1.7 `.pdf`** (built directly in inline JS with selectable text streams, accurate Type-1 AFM font metrics, tables, embedded JPEG/PNG images, two-pass exact `PAGE`/`NUMPAGES`/`PAGEREF` pagination, clickable `/Annot /Subtype /Link` external `/URI` actions, clickable internal `/Dest` GoTo cross-reference links, hierarchical PDF `/Outlines`, and `/Names /Dests` named destinations).
 
 ## Use
@@ -42,7 +42,7 @@ bun run bench       # Stage-by-stage performance benchmark (1 MB XML / 6,050 par
 bun run build       # Bundles src/ into single offline docx-doctor.html + docs/index.html
 
 # External oracle suite: runs docx-doctor.html in real headless Google Chrome via file://
-# and validates outputs with unzip -t, xmllint, lxml, python-docx, pdfinfo, pdftotext, pypdf strict=True & PDFium
+# and validates outputs with unzip -t, xmllint, lxml XSD, python-docx, macOS textutil, pdfinfo, pdftotext, pypdf strict=True & PDFium
 uv run --with lxml --with python-docx --with pypdf --with pillow --with websockets --with pypdfium2 python3 scripts/verify-oracles.py
 ```
 
@@ -52,14 +52,14 @@ Measured via `bun run bench` on a synthetic 1.02 MB corrupt `word/document.xml` 
 
 | Stage | Median Time | Key Pure-TS Optimizations |
 | --- | ---: | --- |
-| `zipParse` | 4.5 ms | Direct `DataView` header scan + OLE2/encrypted CFBF detection |
-| `xmlOpc` | 11.0 ms | 128-byte ASCII LUT charCode tokenizer, cached `el.ln`, zero-alloc clean-text fast paths, copy-on-write namespace `Set` |
-| `wmlRepair` | 17.5 ms | Single-pass DFS collector, O(1) XSD sequence rank `Map`s, copy-on-write node walkers, field/hyperlink gating |
-| `model` | 6.4 ms | Pre-cached per-part relationship lookup maps (eliminates O(P×R) map rebuilds), zero-clone unmodified style cascade |
-| `pdf` (164 pg) | 77.2 ms | Zero-alloc ASCII AFM width & literal-string fast paths, coalesced `BT...Tj ET` runs, batched `re S` cell borders, conditional single-pass layout, parallel `Promise.all` zlib stream compression |
-| `html` | 15.7 ms | Delta-only inline styles + slice-based formatting-mark emitter |
-| `zipWrite` | 13.9 ms | Canonical OPC-ordered writer |
-| **Total** | **160.3 ms** | **5.2× faster** than initial baseline (830.2 ms) |
+| `zipParse` | 2.4 ms | Direct `DataView` header scan, CD-range-aware carving skip, OLE2/encrypted CFBF detection |
+| `xmlOpc` | 5.6 ms | 128-byte ASCII LUT charCode tokenizer, cached `el.ln`, dirty-part tracking for byte-for-byte lossless pass-through |
+| `wmlRepair` | 10.2 ms | Single-pass DFS collector, O(1) XSD sequence rank `Map`s, copy-on-write node walkers, story-level field stack |
+| `model` | 3.5 ms | Pre-cached per-part relationship lookup maps, cached theme & conditional table style cascades |
+| `pdf` (165 pg) | 42.1 ms | Zero-alloc ASCII AFM width & literal-string fast paths, coalesced `BT...Tj ET` runs, batched `re S` cell borders, parallel zlib stream compression |
+| `html` | 8.5 ms | Delta-only inline styles + slice-based formatting-mark emitter |
+| `zipWrite` | 7.3 ms | Canonical OPC-ordered writer with verbatim untouched XML pass-through |
+| **Total** | **79.1 ms** | **10.5× faster** than initial baseline (830.2 ms) |
 
 ## Architecture
 

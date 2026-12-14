@@ -231,7 +231,8 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
       `margin-bottom:${st.spaceAfterPt.toFixed(1)}pt`,
       `line-height:${st.lineHeight.toFixed(2)}`,
     ];
-    if (st.indentLeftPt !== 0) cssParts.push(`padding-left:${st.indentLeftPt.toFixed(1)}pt`);
+    const leftPadExtra = st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0 ? 8 : 0;
+    if (st.indentLeftPt !== 0 || leftPadExtra > 0) cssParts.push(`padding-left:${(st.indentLeftPt + leftPadExtra).toFixed(1)}pt`);
     if (st.indentRightPt !== 0) cssParts.push(`padding-right:${st.indentRightPt.toFixed(1)}pt`);
     if (st.firstLinePt !== 0 && !p.listMarker) cssParts.push(`text-indent:${st.firstLinePt.toFixed(1)}pt`);
     if (st.shading) cssParts.push(`background-color:${st.shading};padding:3pt 6pt`);
@@ -240,8 +241,9 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
 
     const anchorAttr = p.anchorId ? ` id="${escHtml(sanitizeAnchorId(p.anchorId))}"` : "";
     const pageBreakHtml = st.pageBreakBefore ? `<div class="fm-page-break" role="separator"><span>Page Break (Before)</span></div>` : "";
+    const markerStyleCss = p.listMarker ? runStyleToCss(p.listMarkerStyle ?? st.runDefaults) : "";
     const listHtml = p.listMarker
-      ? `<span class="doc-list-marker" style="margin-left:${Math.min(0, st.firstLinePt || -18).toFixed(1)}pt;min-width:${Math.abs(st.firstLinePt || 18).toFixed(1)}pt">${escHtml(p.listMarker)}</span>`
+      ? `<span class="doc-list-marker" style="margin-left:${Math.min(0, st.firstLinePt || -18).toFixed(1)}pt;min-width:${Math.abs(st.firstLinePt || 18).toFixed(1)}pt${markerStyleCss ? `;${markerStyleCss}` : ""}">${escHtml(p.listMarker)}</span>`
       : "";
 
     const bodyHtml = p.inlines.map(renderInline).join("");
@@ -269,6 +271,8 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
     if (tbl.align === "center") tblCss.push("margin-left:auto;margin-right:auto");
     else if (tbl.align === "right") tblCss.push("margin-left:auto");
     const tb = tbl.borders;
+    const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
+    const defaultBdr: BorderSpec | undefined = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#D1D5DB" };
 
     const rowsHtml = tbl.rows
       .map((row, rIdx) => {
@@ -279,10 +283,10 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
             if (cell.skipped) return "";
             const isFirstCol = cIdx === 0;
             const isLastCol = cIdx === row.cells.length - 1;
-            const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-            const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-            const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
-            const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
+            const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBdr;
+            const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBdr;
+            const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBdr;
+            const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBdr;
 
             const scaledW = cell.widthPt * widthScale;
             const widthPct = tbl.totalWidthPt > 0 ? ((cell.widthPt / tbl.totalWidthPt) * 100).toFixed(2) : "";
