@@ -1,0 +1,12 @@
+{
+  "name": "docx-doctor",
+  "version": "1.0.0",
+  "description": "Single offline HTML file for forensic OOXML (.docx) diagnosis, autonomous repair, high-fidelity HTML rendering with formatting marks, and native vector PDF export with live hyperlinks and cross-references.",
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "license": "MIT"
+}

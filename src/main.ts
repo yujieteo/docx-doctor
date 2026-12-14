@@ -1,0 +1,667 @@
+import { diagnoseAndRepairDocx } from "./engine";
+import { sanitizeAnchorId } from "./renderer";
+import { buildTortureCorruptDocx, buildTruncatedZipDocx } from "./samples";
+import type { Diagnostic, RepairResult } from "./types";
+
+type TabId = "preview" | "diagnostics" | "links" | "package";
+
+interface AppState {
+  result: RepairResult | null;
+  busy: boolean;
+  error: string | null;
+  activeTab: TabId;
+  showFormattingMarks: boolean;
+  showFieldCodes: boolean;
+  zoom: number;
+  filterSeverity: string;
+  filterLayer: string;
+  selectedPart: string;
+}
+
+const state: AppState = {
+  result: null,
+  busy: false,
+  error: null,
+  activeTab: "preview",
+  showFormattingMarks: true,
+  showFieldCodes: false,
+  zoom: 1,
+  filterSeverity: "all",
+  filterLayer: "all",
+  selectedPart: "word/document.xml",
+};
+
+function esc(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function downloadBlob(bytes: Uint8Array | string, filename: string, mime: string) {
+  const blob = new Blob([bytes as unknown as BlobPart], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function formatXmlPretty(xml: string): string {
+  // Light readable indentation for XML inspector without mutating text nodes
+  return xml.replace(/(>)(<)(\/?)/g, "$1\n$2$3");
+}
+
+function baseNameNoExt(filename: string): string {
+  return filename.replace(/\.docx$/i, "") || "document";
+}
+
+async function processBytes(bytes: Uint8Array, filename: string): Promise<RepairResult> {
+  state.busy = true;
+  state.error = null;
+  render();
+  try {
+    const res = await diagnoseAndRepairDocx(bytes, filename);
+    state.result = res;
+    state.selectedPart = res.repairedXml.has("word/document.xml")
+      ? "word/document.xml"
+      : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
+    state.activeTab = "preview";
+    return res;
+  } catch (err) {
+    state.error = err instanceof Error ? err.message : String(err);
+    throw err;
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function openFile(file: File): Promise<RepairResult> {
+  const buf = await file.arrayBuffer();
+  return processBytes(new Uint8Array(buf), file.name);
+}
+
+function jumpToAnchor(anchorName: string) {
+  state.activeTab = "preview";
+  render();
+  const id = anchorName.startsWith("bm-") || anchorName.startsWith("fn-") || anchorName.startsWith("en-") || anchorName.startsWith("fnref-") || anchorName.startsWith("enref-") || anchorName.startsWith("comment-")
+    ? anchorName
+    : sanitizeAnchorId(anchorName);
+  const el = document.getElementById(id);
+  if (el) {
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.remove("flash-target");
+    void el.offsetWidth;
+    el.classList.add("flash-target");
+  }
+}
+
+function renderTopbar(): string {
+  const r = state.result;
+  return `
+  <header class="topbar">
+    <div class="brand">
+      <h1>docx-doctor</h1>
+      <span class="tag">Offline OOXML Forensics · Autonomous Repair · HTML &amp; Vector PDF</span>
+    </div>
+    <div class="actions">
+      <input id="fileInput" type="file" accept=".docx,.zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document" style="display:none" />
+      <button id="btnOpen">Open .docx</button>
+      ${
+        r
+          ? `
+        <button id="btnDlDocx" class="primary">Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})</button>
+        <button id="btnDlPdf" class="teal">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlHtml">Export .html</button>
+        <button id="btnDlReport">Report .json</button>
+      `
+          : ""
+      }
+    </div>
+  </header>`;
+}
+
+function renderDropScreen(): string {
+  return `
+  <main class="drop-screen">
+    <div class="drop-card" id="dropZone">
+      <h2>Drop any .docx file to diagnose, repair &amp; export</h2>
+      <p>
+        Runs 100% locally in your browser with zero server and zero user prompts.
+        Recovers broken ZIP containers, repairs malformed XML &amp; OPC relationships, fixes Word-crashing WordprocessingML &amp; cross-references, renders with live formatting marks (¶), and writes native vector PDF with clickable hyperlinks and bookmarks.
+      </p>
+      <div class="drop-actions">
+        <button id="btnDropPick" class="primary">Choose .docx File</button>
+        <button id="btnSampleTorture">Load Torture-Test Corrupt .docx</button>
+        <button id="btnSampleTruncated">Load Truncated-ZIP Salvage .docx</button>
+      </div>
+      ${state.busy ? `<p class="mono">Running 6-stage forensic repair &amp; PDF build...</p>` : ""}
+      ${state.error ? `<p class="pill pill-crit">${esc(state.error)}</p>` : ""}
+      <div class="pipeline-list">
+        <div class="pipeline-item">
+          <strong>1. Raw PKZIP Salvage</strong>
+          <span>EOCD/CD recovery, LFH carving, CRC-32 verification, path &amp; Zip-Slip normalization, partial RFC 1951 inflate.</span>
+        </div>
+        <div class="pipeline-item">
+          <strong>2. XML &amp; OPC Healing</strong>
+          <span>Control char stripping, entity escaping, tag balancing, namespace injection, Content_Types &amp; TargetMode="External" repair.</span>
+        </div>
+        <div class="pipeline-item">
+          <strong>3. WML &amp; Cross-Ref Repair</strong>
+          <span>XSD child ordering, empty table cells, duplicate wp:docPr IDs, style cycles, bookmarks, hyperlinks &amp; REF/PAGEREF resolution.</span>
+        </div>
+        <div class="pipeline-item">
+          <strong>4. HTML + Native PDF 1.7</strong>
+          <span>Toggleable ¶ formatting marks, live internal/external links, two-pass page numbers, PDF /URI &amp; /Dest annotations &amp; /Outlines.</span>
+        </div>
+      </div>
+    </div>
+  </main>`;
+}
+
+function renderSummaryBar(r: RepairResult): string {
+  const s = r.stats;
+  return `
+  <section class="summary-bar">
+    <div class="file-meta">
+      <span class="file-name">${esc(r.filename)}</span>
+      <span class="pill pill-ok">✓ ${s.repairedCount} repaired</span>
+      ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
+      ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
+      ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
+      <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
+    </div>
+    <span class="mono" style="color:var(--ink-soft)">Completed autonomously in ${s.elapsedMs} ms</span>
+  </section>`;
+}
+
+function renderTabsBar(r: RepairResult): string {
+  const tab = (id: TabId, label: string) =>
+    `<button class="tab-btn${state.activeTab === id ? " active" : ""}" data-tab="${id}">${label}</button>`;
+  return `
+  <nav class="tabs-bar">
+    <div class="tabs">
+      ${tab("preview", "Rendered Document")}
+      ${tab("diagnostics", `Diagnostics (${r.diagnostics.length})`)}
+      ${tab("links", `Links & Cross-Refs (${r.hyperlinks.length + r.crossRefs.length})`)}
+      ${tab("package", `Package & XML (${r.packageEntries.size})`)}
+    </div>
+    ${
+      state.activeTab === "preview"
+        ? `
+      <div class="preview-controls">
+        <button id="btnToggleFm" class="${state.showFormattingMarks ? "active" : ""}" title="Show/Hide Formatting Marks (¶, ·, →, ↵, ¤, bookmarks)">¶ Marks</button>
+        <button id="btnToggleFields" class="${state.showFieldCodes ? "active" : ""}" title="Toggle Field Codes ({ REF ... } vs resolved text)">{ } Fields</button>
+        <button id="btnZoomOut" title="Zoom out">−</button>
+        <span class="mono">${Math.round(state.zoom * 100)}%</span>
+        <button id="btnZoomIn" title="Zoom in">+</button>
+      </div>`
+        : ""
+    }
+  </nav>`;
+}
+
+function renderPreviewTab(r: RepairResult): string {
+  const outlineHtml =
+    r.outline.length > 0
+      ? `<ul class="outline-list">${r.outline
+          .map(
+            (o) =>
+              `<li class="outline-item" style="padding-left:${(o.level - 1) * 10}px"><a href="#${esc(sanitizeAnchorId(o.anchorId))}" data-jump="${esc(o.anchorId)}"><span>${esc(o.text)}</span>${o.pageNumber ? `<span class="outline-page">p.${o.pageNumber}</span>` : ""}</a></li>`,
+          )
+          .join("")}</ul>`
+      : `<p style="font-size:12px;color:var(--ink-soft);margin:0 0 14px">No headings detected.</p>`;
+
+  const bmsHtml =
+    r.bookmarks.length > 0
+      ? `<ul class="outline-list">${r.bookmarks
+          .map(
+            (b) =>
+              `<li class="outline-item"><a href="#${esc(sanitizeAnchorId(b.name))}" data-jump="${esc(b.name)}"><span class="mono">${esc(b.name)}</span></a></li>`,
+          )
+          .join("")}</ul>`
+      : `<p style="font-size:12px;color:var(--ink-soft);margin:0">No bookmarks.</p>`;
+
+  const rootClasses = [
+    state.showFormattingMarks ? "show-fm" : "",
+    state.showFieldCodes ? "show-fields" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return `
+  <div class="preview-shell">
+    <aside class="outline-sidebar">
+      <div class="sidebar-heading">Document Outline</div>
+      ${outlineHtml}
+      <div class="sidebar-heading">Bookmarks (${r.bookmarks.length})</div>
+      ${bmsHtml}
+    </aside>
+    <div class="preview-canvas ${rootClasses}" id="previewCanvas">
+      <div style="transform:scale(${state.zoom});transform-origin:top center;">
+        ${r.renderedHtml}
+      </div>
+    </div>
+  </div>`;
+}
+
+function severityPill(sev: Diagnostic["severity"]): string {
+  const cls = sev === "critical" ? "pill-crit" : sev === "error" ? "pill-err" : sev === "warning" ? "pill-warn" : "pill-info";
+  return `<span class="pill ${cls}">${sev}</span>`;
+}
+
+function renderDiagnosticsTab(r: RepairResult): string {
+  const filtered = r.diagnostics.filter((d) => {
+    if (state.filterSeverity !== "all" && d.severity !== state.filterSeverity) return false;
+    if (state.filterLayer !== "all" && d.layer !== state.filterLayer) return false;
+    return true;
+  });
+
+  const sevBtn = (s: string, label: string) =>
+    `<button class="${state.filterSeverity === s ? "active" : ""}" data-fsev="${s}">${label}</button>`;
+  const layBtn = (l: string, label: string) =>
+    `<button class="${state.filterLayer === l ? "active" : ""}" data-flay="${l}">${label}</button>`;
+
+  return `
+  <div class="panel-container">
+    <div class="filter-row">
+      <span class="mono" style="color:var(--ink-soft)">Severity:</span>
+      ${sevBtn("all", "All")}
+      ${sevBtn("critical", "Critical")}
+      ${sevBtn("error", "Error")}
+      ${sevBtn("warning", "Warning")}
+      ${sevBtn("info", "Info")}
+      <span class="mono" style="color:var(--ink-soft);margin-left:8px">Layer:</span>
+      ${layBtn("all", "All")}
+      ${layBtn("zip", "ZIP")}
+      ${layBtn("xml", "XML")}
+      ${layBtn("opc", "OPC")}
+      ${layBtn("wml", "WML")}
+      ${layBtn("crossref", "Cross-Ref")}
+      ${layBtn("media", "Media")}
+      ${layBtn("pdf", "PDF")}
+    </div>
+    <table class="diag-table">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Severity</th>
+          <th>Layer / Part</th>
+          <th>ECMA-376 Rule &amp; Issue</th>
+          <th>Autonomous Repair Applied</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${filtered
+          .map(
+            (d) => `
+          <tr>
+            <td class="mono">${esc(d.id)}</td>
+            <td>${severityPill(d.severity)}</td>
+            <td>
+              <span class="pill pill-neutral">${esc(d.layer.toUpperCase())}</span>
+              <div class="mono" style="margin-top:4px">${esc(d.part)}</div>
+            </td>
+            <td>
+              <div class="mono" style="color:var(--ink-soft);margin-bottom:2px">${esc(d.rule)}</div>
+              <div>${esc(d.message)}</div>
+              ${d.beforeSnippet ? `<div class="snippet">Before: ${esc(d.beforeSnippet)}</div>` : ""}
+            </td>
+            <td>
+              <div><span class="pill ${d.repaired ? "pill-ok" : "pill-warn"}">${d.repaired ? "Repaired" : "Reported"}</span></div>
+              <div style="margin-top:4px">${esc(d.fixApplied)}</div>
+              ${d.afterSnippet ? `<div class="snippet">After: ${esc(d.afterSnippet)}</div>` : ""}
+            </td>
+          </tr>`,
+          )
+          .join("")}
+      </tbody>
+    </table>
+  </div>`;
+}
+
+function renderLinksTab(r: RepairResult): string {
+  return `
+  <div class="panel-container">
+    <h3 style="margin:0 0 10px">Hyperlinks (${r.hyperlinks.length})</h3>
+    <table class="diag-table" style="margin-bottom:24px">
+      <thead>
+        <tr><th>Kind</th><th>Status</th><th>Display Text</th><th>Target</th><th>Notes</th></tr>
+      </thead>
+      <tbody>
+        ${
+          r.hyperlinks.length === 0
+            ? `<tr><td colspan="5" style="color:var(--ink-soft)">No hyperlinks found.</td></tr>`
+            : r.hyperlinks
+                .map(
+                  (h) => `
+          <tr>
+            <td class="mono">${esc(h.kind)}</td>
+            <td><span class="pill ${h.status === "valid" ? "pill-ok" : h.status === "repaired" ? "pill-info" : "pill-warn"}">${esc(h.status)}</span></td>
+            <td>${esc(h.displayText || "(empty)")}</td>
+            <td class="mono">
+              ${
+                h.kind.includes("external") && h.status !== "unwrapped"
+                  ? `<a href="${esc(h.target)}" target="_blank" rel="noopener noreferrer">${esc(h.target)}</a>`
+                  : h.anchor && h.status !== "unwrapped"
+                    ? `<a href="#${esc(sanitizeAnchorId(h.anchor))}" data-jump="${esc(h.anchor)}">${esc(h.target)}</a>`
+                    : esc(h.target)
+              }
+            </td>
+            <td>${esc(h.note ?? "")}</td>
+          </tr>`,
+                )
+                .join("")
+        }
+      </tbody>
+    </table>
+
+    <h3 style="margin:0 0 10px">Cross-Reference Fields (${r.crossRefs.length})</h3>
+    <table class="diag-table" style="margin-bottom:24px">
+      <thead>
+        <tr><th>Type</th><th>Status</th><th>Instruction</th><th>Target Bookmark</th><th>Original Text</th><th>Resolved Text</th></tr>
+      </thead>
+      <tbody>
+        ${
+          r.crossRefs.length === 0
+            ? `<tr><td colspan="6" style="color:var(--ink-soft)">No cross-reference fields found.</td></tr>`
+            : r.crossRefs
+                .map(
+                  (x) => `
+          <tr>
+            <td class="mono">${esc(x.fieldType)}</td>
+            <td><span class="pill ${x.status === "valid" ? "pill-ok" : x.status === "repaired" ? "pill-info" : "pill-warn"}">${esc(x.status)}</span></td>
+            <td class="mono">${esc(x.instruction)}</td>
+            <td class="mono">${x.targetBookmark ? `<a href="#${esc(sanitizeAnchorId(x.targetBookmark))}" data-jump="${esc(x.targetBookmark)}">${esc(x.targetBookmark)}</a>` : "—"}</td>
+            <td>${esc(x.originalDisplay || "(empty)")}</td>
+            <td><strong>${esc(x.resolvedDisplay)}</strong></td>
+          </tr>`,
+                )
+                .join("")
+        }
+      </tbody>
+    </table>
+
+    <h3 style="margin:0 0 10px">Bookmarks (${r.bookmarks.length})</h3>
+    <table class="diag-table">
+      <thead><tr><th>ID</th><th>Name</th><th>Part</th><th>Spanned / Paragraph Text</th></tr></thead>
+      <tbody>
+        ${
+          r.bookmarks.length === 0
+            ? `<tr><td colspan="4" style="color:var(--ink-soft)">No bookmarks found.</td></tr>`
+            : r.bookmarks
+                .map(
+                  (b) => `
+          <tr>
+            <td class="mono">${esc(b.id)}</td>
+            <td class="mono"><a href="#${esc(sanitizeAnchorId(b.name))}" data-jump="${esc(b.name)}">${esc(b.name)}</a></td>
+            <td class="mono">${esc(b.part)}</td>
+            <td>${esc(b.text.slice(0, 120))}</td>
+          </tr>`,
+                )
+                .join("")
+        }
+      </tbody>
+    </table>
+  </div>`;
+}
+
+function renderPackageTab(r: RepairResult): string {
+  const parts = Array.from(r.packageEntries.keys()).sort();
+  const sel = state.selectedPart;
+  const isXml = r.repairedXml.has(sel);
+  const orig = r.originalXml.get(sel);
+  const fixed = r.repairedXml.get(sel);
+  const changed = isXml && orig !== fixed;
+
+  return `
+  <div class="panel-container">
+    <div class="xml-grid">
+      <div class="part-list">
+        ${parts
+          .map((p) => {
+            const bytes = r.packageEntries.get(p)!;
+            const mod = r.repairedXml.has(p) && r.originalXml.get(p) !== r.repairedXml.get(p);
+            return `<button class="part-item${p === sel ? " active" : ""}" data-part="${esc(p)}">
+              <span>${esc(p)}</span>
+              <span class="pill ${mod ? "pill-info" : "pill-neutral"}">${fmtBytes(bytes.length)}</span>
+            </button>`;
+          })
+          .join("")}
+      </div>
+      <div>
+        ${
+          isXml
+            ? `
+          <div class="xml-diff-panes">
+            <div class="xml-pane">
+              <div class="xml-pane-head"><span>Original XML</span><span class="mono">${orig ? fmtBytes(orig.length) : "synthesized"}</span></div>
+              <pre>${esc(orig ? formatXmlPretty(orig) : "(Part did not exist in original archive — synthesized during repair)")}</pre>
+            </div>
+            <div class="xml-pane">
+              <div class="xml-pane-head"><span>Repaired XML ${changed ? "(Modified)" : "(Unchanged)"}</span><span class="mono">${fmtBytes(fixed!.length)}</span></div>
+              <pre>${esc(formatXmlPretty(fixed!))}</pre>
+            </div>
+          </div>`
+            : `
+          <div class="xml-pane">
+            <div class="xml-pane-head"><span>Binary Media Part: ${esc(sel)}</span><span class="mono">${fmtBytes(r.packageEntries.get(sel)?.length ?? 0)}</span></div>
+            <div style="padding:20px">Binary part preserved losslessly in repaired .docx archive.</div>
+          </div>`
+        }
+      </div>
+    </div>
+  </div>`;
+}
+
+function render() {
+  const app = document.getElementById("app");
+  if (!app) return;
+
+  const r = state.result;
+  let body = "";
+  if (!r) {
+    body = renderDropScreen();
+  } else {
+    body = renderSummaryBar(r) + renderTabsBar(r) + `<div class="workspace">`;
+    if (state.activeTab === "preview") body += renderPreviewTab(r);
+    else if (state.activeTab === "diagnostics") body += renderDiagnosticsTab(r);
+    else if (state.activeTab === "links") body += renderLinksTab(r);
+    else body += renderPackageTab(r);
+    body += `</div>`;
+  }
+
+  app.innerHTML = renderTopbar() + body;
+  bindEvents();
+}
+
+function bindEvents() {
+  const fileInput = document.getElementById("fileInput") as HTMLInputElement | null;
+  const triggerPick = () => fileInput?.click();
+
+  document.getElementById("btnOpen")?.addEventListener("click", triggerPick);
+  document.getElementById("btnDropPick")?.addEventListener("click", triggerPick);
+
+  fileInput?.addEventListener("change", async () => {
+    const f = fileInput.files?.[0];
+    if (f) await openFile(f).catch(() => {});
+  });
+
+  document.getElementById("btnSampleTorture")?.addEventListener("click", async () => {
+    const bytes = await buildTortureCorruptDocx();
+    await processBytes(bytes, "torture-corrupt-sample.docx");
+  });
+
+  document.getElementById("btnSampleTruncated")?.addEventListener("click", async () => {
+    const bytes = await buildTruncatedZipDocx();
+    await processBytes(bytes, "truncated-zip-salvage.docx");
+  });
+
+  // Drag and drop on entire window
+  const dropZone = document.getElementById("dropZone");
+  const onDragOver = (e: DragEvent) => {
+    e.preventDefault();
+    dropZone?.classList.add("dragover");
+  };
+  const onDragLeave = () => {
+    dropZone?.classList.remove("dragover");
+  };
+  const onDrop = async (e: DragEvent) => {
+    e.preventDefault();
+    dropZone?.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) await openFile(file).catch(() => {});
+  };
+  window.ondragover = onDragOver;
+  window.ondragleave = onDragLeave;
+  window.ondrop = onDrop;
+
+  const r = state.result;
+  if (!r) return;
+
+  document.getElementById("btnDlDocx")?.addEventListener("click", () => {
+    downloadBlob(
+      r.fixedDocxBytes,
+      `${baseNameNoExt(r.filename)}-fixed.docx`,
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+  });
+
+  document.getElementById("btnDlPdf")?.addEventListener("click", () => {
+    downloadBlob(r.fixedPdfBytes, `${baseNameNoExt(r.filename)}-fixed.pdf`, "application/pdf");
+  });
+
+  document.getElementById("btnDlHtml")?.addEventListener("click", () => {
+    downloadBlob(r.standaloneHtml, `${baseNameNoExt(r.filename)}-rendered.html`, "text/html;charset=utf-8");
+  });
+
+  document.getElementById("btnDlReport")?.addEventListener("click", () => {
+    const report = {
+      filename: r.filename,
+      stats: r.stats,
+      diagnostics: r.diagnostics,
+      bookmarks: r.bookmarks,
+      hyperlinks: r.hyperlinks,
+      crossRefs: r.crossRefs,
+    };
+    downloadBlob(JSON.stringify(report, null, 2), `${baseNameNoExt(r.filename)}-report.json`, "application/json");
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeTab = btn.dataset.tab as TabId;
+      render();
+    });
+  });
+
+  document.getElementById("btnToggleFm")?.addEventListener("click", () => {
+    state.showFormattingMarks = !state.showFormattingMarks;
+    render();
+  });
+
+  document.getElementById("btnToggleFields")?.addEventListener("click", () => {
+    state.showFieldCodes = !state.showFieldCodes;
+    render();
+  });
+
+  document.getElementById("btnZoomOut")?.addEventListener("click", () => {
+    state.zoom = Math.max(0.5, Math.round((state.zoom - 0.1) * 10) / 10);
+    render();
+  });
+
+  document.getElementById("btnZoomIn")?.addEventListener("click", () => {
+    state.zoom = Math.min(1.6, Math.round((state.zoom + 0.1) * 10) / 10);
+    render();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fsev]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filterSeverity = btn.dataset.fsev!;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-flay]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filterLayer = btn.dataset.flay!;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-part]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedPart = btn.dataset.part!;
+      render();
+    });
+  });
+
+  // Smooth jump for internal links, outline items, bookmarks, footnotes
+  document.querySelectorAll<HTMLAnchorElement>("[data-jump], a.doc-link-int, a.doc-fn-ref, a.doc-fn-back, a.doc-cm-badge").forEach((a) => {
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      const target = a.dataset.jump ?? a.dataset.anchor ?? (a.getAttribute("href") ?? "").replace(/^#/, "");
+      if (target) jumpToAnchor(target);
+    });
+  });
+}
+
+// Expose deterministic scripting & verification API on window.docxDoctor
+declare global {
+  interface Window {
+    docxDoctor: {
+      diagnoseAndRepair: (input: Uint8Array | ArrayBuffer | File, filename?: string) => Promise<RepairResult>;
+      openFile: (file: File) => Promise<RepairResult>;
+      loadSample: (kind?: "torture" | "truncated") => Promise<RepairResult>;
+      getResult: () => RepairResult | null;
+      setShowFormattingMarks: (on: boolean) => void;
+      setShowFieldCodes: (on: boolean) => void;
+      buildTortureCorruptDocx: () => Promise<Uint8Array>;
+      buildTruncatedZipDocx: () => Promise<Uint8Array>;
+    };
+  }
+}
+
+window.docxDoctor = {
+  async diagnoseAndRepair(input, filename) {
+    let bytes: Uint8Array;
+    let name = filename ?? "document.docx";
+    if (input instanceof File) {
+      bytes = new Uint8Array(await input.arrayBuffer());
+      name = filename ?? input.name;
+    } else if (input instanceof ArrayBuffer) {
+      bytes = new Uint8Array(input);
+    } else {
+      bytes = input;
+    }
+    return processBytes(bytes, name);
+  },
+  openFile,
+  async loadSample(kind = "torture") {
+    const bytes = kind === "truncated" ? await buildTruncatedZipDocx() : await buildTortureCorruptDocx();
+    return processBytes(bytes, kind === "truncated" ? "truncated-zip-salvage.docx" : "torture-corrupt-sample.docx");
+  },
+  getResult: () => state.result,
+  setShowFormattingMarks(on: boolean) {
+    state.showFormattingMarks = on;
+    render();
+  },
+  setShowFieldCodes(on: boolean) {
+    state.showFieldCodes = on;
+    render();
+  },
+  buildTortureCorruptDocx,
+  buildTruncatedZipDocx,
+};
+
+render();
