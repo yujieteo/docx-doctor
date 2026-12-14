@@ -1,4 +1,4 @@
-import type { Diagnostic, PackageStats, RepairResult, Severity } from "./types";
+import type { Diagnostic, PackageStats, RepairMode, RepairOptions, RepairResult, Severity } from "./types";
 import { buildDocModel } from "./model";
 import { repairOpcPackage, serializeContentTypes, serializeRels } from "./opc";
 import { generateNativePdf } from "./pdf";
@@ -10,7 +10,9 @@ import { buildCanonicalZip, encodeUtf8, parseAndSalvageZip } from "./zip";
 export async function diagnoseAndRepairDocx(
   inputBytes: Uint8Array,
   filename = "document.docx",
+  options: RepairOptions = {},
 ): Promise<RepairResult> {
+  const mode: RepairMode = options.mode ?? "critical";
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const diagnostics: Diagnostic[] = [];
 
@@ -22,18 +24,19 @@ export async function diagnoseAndRepairDocx(
   }
 
   // Stage 2 & 3: Raw XML lexical sanitization/tag-balancing + OPC graph repair
-  const opc = repairOpcPackage(entries, diagnostics);
+  const opc = repairOpcPackage(entries, diagnostics, mode);
 
   // Stage 4: WordprocessingML semantic, schema, table, DrawingML, bookmark, hyperlink & cross-ref repair
-  const wml = repairWordprocessingML(opc, entries, diagnostics);
+  const wml = repairWordprocessingML(opc, entries, diagnostics, mode);
 
   // Stage 5: Build resolved Document Model & Native Vector PDF (two-pass computes exact page numbers!)
   const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
   const pdfResult = await generateNativePdf(model);
 
-  // Stamp computed PAGEREF page numbers back into the repaired document.xml before final ZIP pack!
+  // Stamp computed PAGEREF page numbers back into document.xml ONLY in Full Repair mode
+  // (in Critical-Only mode, never overwrite Word's cached pagination or dirty word/document.xml!)
   const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
-  if (mainDoc && pdfResult.bookmarkPages.size > 0) {
+  if (mode === "full" && mainDoc && pdfResult.bookmarkPages.size > 0) {
     for (const fs of findAll(mainDoc, "fldSimple")) {
       const instr = (getAttr(fs, "w:instr") ?? "").trim();
       const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
@@ -209,6 +212,7 @@ export async function diagnoseAndRepairDocx(
 
   return {
     filename,
+    mode,
     diagnostics,
     bookmarks: wml.bookmarks,
     hyperlinks: wml.hyperlinks,

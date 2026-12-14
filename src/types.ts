@@ -2,6 +2,12 @@ export type Severity = "critical" | "error" | "warning" | "info";
 
 export type Layer = "zip" | "xml" | "opc" | "wml" | "crossref" | "media" | "pdf";
 
+export type RepairMode = "critical" | "full";
+
+export interface RepairOptions {
+  mode?: RepairMode;
+}
+
 export interface Diagnostic {
   id: string;
   severity: Severity;
@@ -9,6 +15,9 @@ export interface Diagnostic {
   rule: string;
   part: string;
   location?: string;
+  contextText?: string;
+  searchPhrase?: string;
+  wordFixHint?: string;
   message: string;
   fixApplied: string;
   repaired: boolean;
@@ -105,6 +114,7 @@ export interface PackageStats {
 
 export interface RepairResult {
   filename: string;
+  mode: RepairMode;
   diagnostics: Diagnostic[];
   bookmarks: BookmarkInfo[];
   hyperlinks: HyperlinkAudit[];

@@ -43,9 +43,9 @@ const runOnce = async () => {
   const entries = new Map<string, Uint8Array>();
   for (const [k, v] of ze) entries.set(k, v.data);
   const t1 = performance.now();
-  const opc = repairOpcPackage(entries, diags);
+  const opc = repairOpcPackage(entries, diags, "full");
   const t2 = performance.now();
-  const wml = repairWordprocessingML(opc, entries, diags);
+  const wml = repairWordprocessingML(opc, entries, diags, "full");
   const t3 = performance.now();
   const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
   const t4 = performance.now();

@@ -808,17 +808,18 @@ async def main():
             with tempfile.TemporaryDirectory(prefix="docx-doctor-oracles-") as outdir:
                 out_dir = Path(outdir)
 
-                async def run_case_in_chrome(label: str, raw_bytes: bytes | None, sample_kind: str | None = None):
+                async def run_case_in_chrome(label: str, raw_bytes: bytes | None, sample_kind: str | None = None, mode: str = "full"):
                     if sample_kind:
                         js = f"""
                         (async () => {{
-                          const res = await window.docxDoctor.loadSample({json.dumps(sample_kind)});
+                          const res = await window.docxDoctor.loadSample({json.dumps(sample_kind)}, {{ mode: {json.dumps(mode)} }});
                           const toB64 = (u8) => {{
                             let s = "";
                             for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
                             return btoa(s);
                           }};
                           return {{
+                            mode: res.mode,
                             stats: res.stats,
                             diagnostics: res.diagnostics,
                             docxB64: toB64(res.fixedDocxBytes),
@@ -836,13 +837,14 @@ async def main():
                           const bin = atob({json.dumps(b64_in)});
                           const u8 = new Uint8Array(bin.length);
                           for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-                          const res = await window.docxDoctor.diagnoseAndRepair(u8, {json.dumps(label + '.docx')});
+                          const res = await window.docxDoctor.diagnoseAndRepair(u8, {json.dumps(label + '.docx')}, {{ mode: {json.dumps(mode)} }});
                           const toB64 = (u) => {{
                             let s = "";
                             for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
                             return btoa(s);
                           }};
                           return {{
+                            mode: res.mode,
                             stats: res.stats,
                             diagnostics: res.diagnostics,
                             docxB64: toB64(res.fixedDocxBytes),
@@ -930,10 +932,11 @@ async def main():
                 pdf_raw = p5.read_bytes()
                 assert b"/ColorSpace /DeviceGray" in pdf_raw, "Grayscale JPEG was not emitted with /DeviceGray!"
 
-                # Case 6: Real Microsoft Word 365 Full-Fidelity Fixture
-                print("\n--- Case 6: Real Microsoft Word 365 Full-Fidelity Fixture ---")
+                # Case 6: Real Microsoft Word 365 Full-Fidelity Fixture (in DEFAULT Critical-Only mode!)
+                print("\n--- Case 6: Real Microsoft Word 365 Full-Fidelity Fixture (Critical-Only Safe Mode) ---")
                 w365_bytes = build_word365_fidelity_docx()
-                r6, d6, p6 = await run_case_in_chrome("word365-fidelity", w365_bytes)
+                r6, d6, p6 = await run_case_in_chrome("word365-fidelity", w365_bytes, mode="critical")
+                assert r6["mode"] == "critical"
                 verify_docx_with_oracles(d6, "word365-fidelity")
                 # Confirm untouched formatting XML parts were preserved BYTE-FOR-BYTE!
                 with zipfile.ZipFile(io.BytesIO(w365_bytes), "r") as zin6, zipfile.ZipFile(d6, "r") as zout6:
@@ -945,6 +948,17 @@ async def main():
                 assert "Rich Callout Box" in txt6
                 assert "Byte-for-Byte" in txt6
                 assert len(gotos6) >= 2, f"Expected >=2 multi-para TOC GoTo links in Word 365 PDF, got {len(gotos6)}"
+
+                # Case 7: Critical-Only Safe Mode + Word Location Context Verification (URI + unclosed field)
+                print("\n--- Case 7: Critical-Only Safe Mode + Word Location Context ---")
+                r7, d7, p7 = await run_case_in_chrome("torture-critical-only", None, sample_kind="torture", mode="critical")
+                assert r7["mode"] == "critical"
+                crit_diags = [d for d in r7["diagnostics"] if d["severity"] == "critical"]
+                assert any(d.get("location") and d.get("contextText") and d.get("wordFixHint") for d in crit_diags), (
+                    f"Expected Word location & contextText on critical diagnostics, got {crit_diags[:3]}"
+                )
+                verify_docx_with_oracles(d7, "torture-critical-only")
+                verify_pdf_with_oracles(p7, "torture-critical-only", True, True, True)
 
                 # Render PDF pages (Case 5 + Case 6) to PNG via pypdfium2 for visual inspection!
                 try:

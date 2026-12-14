@@ -329,6 +329,8 @@ export function parseAndRepairXml(
     fixApplied: string,
     beforeSnippet?: string,
     afterSnippet?: string,
+    contextText?: string,
+    searchPhrase?: string,
   ) => {
     hadIssues = true;
     diagnostics.push({
@@ -337,12 +339,27 @@ export function parseAndRepairXml(
       layer: "xml",
       rule,
       part: partName,
+      contextText,
+      searchPhrase,
+      wordFixHint: searchPhrase
+        ? `In Word, search (Ctrl/Cmd+F) for "${searchPhrase.slice(0, 60)}" to inspect this paragraph.`
+        : undefined,
       message,
       fixApplied,
       repaired: true,
       beforeSnippet,
       afterSnippet,
     });
+  };
+
+  const snippetAroundOffset = (src: string, idx: number): { ctx: string; phrase?: string } => {
+    const start = Math.max(0, idx - 160);
+    const end = Math.min(src.length, idx + 160);
+    const win = src.slice(start, end);
+    const stripped = win.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const ctx = stripped ? stripped.slice(0, 140) : win.slice(0, 120);
+    const phrase = stripped.length >= 4 ? stripped.slice(0, 48).trim() : undefined;
+    return { ctx, phrase };
   };
 
   let raw: string;
@@ -359,6 +376,7 @@ export function parseAndRepairXml(
   // 1. Strip illegal XML 1.0 control characters and lone surrogates (ZERO-ALLOC fast path when clean!)
   if (ILLEGAL_XML_RE.test(raw)) {
     let illegalCount = 0;
+    let firstIllegalIdx = -1;
     const chunks: string[] = [];
     let segStart = 0;
     const n = raw.length;
@@ -370,18 +388,21 @@ export function parseAndRepairXml(
           i++;
           continue;
         }
+        if (firstIllegalIdx < 0) firstIllegalIdx = i;
         if (i > segStart) chunks.push(raw.slice(segStart, i));
         segStart = i + 1;
         illegalCount++;
         continue;
       }
       if ((code >= 0xdc00 && code <= 0xdfff) || isIllegalXmlChar(code)) {
+        if (firstIllegalIdx < 0) firstIllegalIdx = i;
         if (i > segStart) chunks.push(raw.slice(segStart, i));
         segStart = i + 1;
         illegalCount++;
       }
     }
     if (illegalCount > 0) {
+      const sn = firstIllegalIdx >= 0 ? snippetAroundOffset(raw, firstIllegalIdx) : { ctx: "" };
       if (segStart < n) chunks.push(raw.slice(segStart));
       raw = chunks.join("");
       pushDiag(
@@ -389,6 +410,10 @@ export function parseAndRepairXml(
         "XML 1.0 §2.2",
         `Found ${illegalCount} illegal XML 1.0 control character(s) or lone surrogate(s) (forbidden by Word/MSXML).`,
         `Stripped all ${illegalCount} forbidden character(s).`,
+        undefined,
+        undefined,
+        sn.ctx ? `Near text: "${sn.ctx}"` : undefined,
+        sn.phrase,
       );
     }
   }
@@ -436,16 +461,24 @@ export function parseAndRepairXml(
     }
 
     let bareAmpCount = 0;
-    raw = raw.replace(BARE_AMP_RE, () => {
+    let firstAmpOffset = -1;
+    const rawBeforeAmp = raw;
+    raw = raw.replace(BARE_AMP_RE, (_m, off: number) => {
+      if (firstAmpOffset < 0) firstAmpOffset = off;
       bareAmpCount++;
       return "&amp;";
     });
     if (bareAmpCount > 0) {
+      const sn = firstAmpOffset >= 0 ? snippetAroundOffset(rawBeforeAmp, firstAmpOffset) : { ctx: "" };
       pushDiag(
         "critical",
         "XML 1.0 §2.4",
         `Found ${bareAmpCount} unescaped ampersand(s) ('&') in XML content or attributes.`,
         "Escaped bare '&' as '&amp;'.",
+        undefined,
+        undefined,
+        sn.ctx ? `Near text: "${sn.ctx}"` : undefined,
+        sn.phrase,
       );
     }
   }

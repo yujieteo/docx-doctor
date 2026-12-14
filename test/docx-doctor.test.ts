@@ -6,7 +6,7 @@ import { buildCanonicalZip, decodeUtf8, encodeUtf8 } from "../src/zip";
 describe("docx-doctor forensic repair & export suite", () => {
   test("repairs full 20+ fault torture-test .docx autonomously and achieves idempotence", async () => {
     const corrupt = await buildTortureCorruptDocx();
-    const res = await diagnoseAndRepairDocx(corrupt, "torture.docx");
+    const res = await diagnoseAndRepairDocx(corrupt, "torture.docx", { mode: "full" });
 
     expect(res.stats.repairedCount).toBeGreaterThanOrEqual(20);
     expect(res.stats.unrepairedCount).toBe(0);
@@ -43,7 +43,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(pdfStr).toContain("%%EOF");
 
     // CRITICAL IDEMPOTENCE TEST: re-running on the repaired .docx must find ZERO critical/error/warning issues!
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "torture-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "torture-fixed.docx", { mode: "full" });
     const nonInfo = round2.diagnostics.filter((d) => d.severity !== "info");
     if (nonInfo.length > 0) {
       console.error("Residual diagnostics on round 2:", nonInfo);
@@ -53,14 +53,14 @@ describe("docx-doctor forensic repair & export suite", () => {
 
   test("salvages truncated ZIP with completely missing Central Directory and EOCD", async () => {
     const truncated = await buildTruncatedZipDocx();
-    const res = await diagnoseAndRepairDocx(truncated, "truncated.docx");
+    const res = await diagnoseAndRepairDocx(truncated, "truncated.docx", { mode: "full" });
 
     expect(res.diagnostics.some((d) => d.layer === "zip" && d.message.includes("EOCD"))).toBe(true);
     expect(res.repairedXml.has("word/document.xml")).toBe(true);
     expect(res.repairedXml.has("[Content_Types].xml")).toBe(true);
 
     // Re-running on fixed .docx must have zero ZIP/XML/OPC/WML errors!
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "truncated-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "truncated-fixed.docx", { mode: "full" });
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
 
@@ -151,7 +151,7 @@ describe("docx-doctor forensic repair & export suite", () => {
         ["word/footnotes.xml", encodeUtf8(badFootnotes)],
       ]),
     );
-    const res = await diagnoseAndRepairDocx(zip, "advanced-edge.docx");
+    const res = await diagnoseAndRepairDocx(zip, "advanced-edge.docx", { mode: "full" });
 
     expect(res.diagnostics.some((d) => d.part === "word/settings.xml" && d.message.includes("attachedTemplate"))).toBe(true);
     expect(res.diagnostics.some((d) => d.part === "word/footnotes.xml" && d.message.includes("Duplicate"))).toBe(true);
@@ -164,7 +164,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(pdfStr).toContain("(ch1)");
     expect(pdfStr).toContain("(ch1_1)");
 
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "advanced-edge-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "advanced-edge-fixed.docx", { mode: "full" });
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
 
@@ -266,7 +266,7 @@ describe("docx-doctor forensic repair & export suite", () => {
         ["word/footnotes.xml", encodeUtf8(footnotesXml)],
       ]),
     );
-    const res = await diagnoseAndRepairDocx(zip, "links-and-refs.docx");
+    const res = await diagnoseAndRepairDocx(zip, "links-and-refs.docx", { mode: "full" });
 
     const relsFixed = res.repairedXml.get("word/_rels/document.xml.rels")!;
     expect(relsFixed).toContain('Target="https://example.org/docs/guide.html" TargetMode="External"');
@@ -296,7 +296,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(pdfStr).toContain("(_Toc999)");
     expect(pdfStr).toContain("(_Ref888)");
 
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "links-and-refs-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "links-and-refs-fixed.docx", { mode: "full" });
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
 
@@ -332,7 +332,7 @@ describe("docx-doctor forensic repair & export suite", () => {
 </w:document>`;
 
     const zip = await buildCanonicalZip(new Map([["word/document.xml", encodeUtf8(docXml)]]));
-    const res = await diagnoseAndRepairDocx(zip, "large-table.docx");
+    const res = await diagnoseAndRepairDocx(zip, "large-table.docx", { mode: "full" });
 
     expect(res.stats.elapsedMs).toBeLessThan(5000);
     expect(res.stats.pageCount).toBeGreaterThanOrEqual(5);
@@ -342,7 +342,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     const plainHtml = res.renderedHtml.replace(/<[^>]+>/g, "");
     expect(plainHtml).toContain("Nested table inside cell");
 
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "large-table-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "large-table-fixed.docx", { mode: "full" });
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
 
@@ -423,7 +423,7 @@ describe("docx-doctor forensic repair & export suite", () => {
         ["word/media/vector.emf", emfBytes],
       ]),
     );
-    const res = await diagnoseAndRepairDocx(zip, "bad-figures.docx");
+    const res = await diagnoseAndRepairDocx(zip, "bad-figures.docx", { mode: "full" });
 
     expect(res.diagnostics.some((d) => d.message.includes("IEND"))).toBe(true);
     expect(res.diagnostics.some((d) => d.message.includes("wp:anchor"))).toBe(true);
@@ -464,7 +464,7 @@ describe("docx-doctor forensic repair & export suite", () => {
 </w:document>`;
 
     const zip = await buildCanonicalZip(new Map([["word/document.xml", encodeUtf8(docXml)]]));
-    const res = await diagnoseAndRepairDocx(zip, "enums.docx");
+    const res = await diagnoseAndRepairDocx(zip, "enums.docx", { mode: "full" });
     const fixedXml = res.repairedXml.get("word/document.xml")!;
     expect(fixedXml).toContain('w:val="both"');
     expect(fixedXml).toContain('w:val="center"');
@@ -473,7 +473,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(res.diagnostics.some((d) => d.message.includes("zero <w:tr> rows"))).toBe(true);
     expect(res.diagnostics.some((d) => d.message.includes("Duplicate tracked change"))).toBe(true);
 
-    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "enums-fixed.docx");
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "enums-fixed.docx", { mode: "full" });
     expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
   });
 
@@ -747,5 +747,120 @@ describe("docx-doctor forensic repair & export suite", () => {
     // Idempotence!
     const round2Word = await diagnoseAndRepairDocx(dirtyRes.fixedDocxBytes, "word365-repaired-2.docx");
     expect(round2Word.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
+  });
+
+  test("Critical-Only (Safe) default mode fixes ONLY critical errors (invalid external URI + unclosed field), ignores fields closed inside <w:ins>, preserves formatting untouched, and pinpoints exact Word location & associated text", async () => {
+    const validPng = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAf0lEQVR42mOU9bvBQA3AxEAlQDWDWOCsRxvVydAv53+TZi5Cs4EgQPPB4Atskg3CFSdMZJiC1SwmSqKcTIMgDsEVrUxEhgXB5MpETFjAGXhSGRP+UEB2CP60ykQwRPEHDVGBTXx2IRxrELOIMZGJvFRDOPeTVypRM9MyDt/CHwCCPit1tiBniQAAAABJRU5ErkJggg=="),
+      (c) => c.charCodeAt(0),
+    );
+    const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>
+</w:styles>`;
+
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/Report [Final] v2.pdf" TargetMode="External"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/wide.png"/>
+</Relationships>`;
+
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>`;
+
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Benchmarks</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="justify"/></w:pPr>
+      <w:r><w:rPr><w:sz w:val="24"/><w:b/></w:rPr><w:t xml:space="preserve">As shown in the latency benchmark </w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> REF _Ref123 \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>Figure 4</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Tracked change field closed inside w:ins: </w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> CITATION Smith2025 </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:ins w:id="1" w:author="Reviewer"><w:r><w:t>(Smith, 2025)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:extent cx="10972800" cy="3657600"/><wp:docPr id="1" name="WideDiagram"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>2. References</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Full archive available at </w:t></w:r>
+      <w:hyperlink r:id="rId2"><w:r><w:t>Download Final Report</w:t></w:r></w:hyperlink>
+      <w:r><w:t>.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/styles.xml", encodeUtf8(stylesXml)],
+        ["word/media/wide.png", validPng],
+      ]),
+    );
+
+    // Default mode MUST be "critical"!
+    const res = await diagnoseAndRepairDocx(zip, "user-real-doc.docx");
+    expect(res.mode).toBe("critical");
+
+    // Exactly 2 critical errors repaired: invalid external URI + genuinely unclosed REF _Ref123!
+    const crits = res.diagnostics.filter((d) => d.severity === "critical");
+    expect(crits.length).toBe(2);
+
+    const uriDiag = crits.find((d) => d.layer === "opc")!;
+    expect(uriDiag).toBeDefined();
+    expect(uriDiag.location).toContain('under "2. References"');
+    expect(uriDiag.contextText).toContain("Download Final Report");
+    expect(uriDiag.searchPhrase).toBe("Download Final Report");
+    expect(uriDiag.wordFixHint).toContain("Edit Hyperlink");
+
+    const fldDiag = crits.find((d) => d.layer === "crossref")!;
+    expect(fldDiag).toBeDefined();
+    expect(fldDiag.location).toContain('under "1. Benchmarks"');
+    expect(fldDiag.contextText).toContain("REF _Ref123");
+    expect(fldDiag.contextText).toContain("latency benchmark");
+    expect(fldDiag.searchPhrase).toBeDefined();
+    expect(fldDiag.wordFixHint).toContain("Alt+F9");
+
+    // Formatting MUST be untouched:
+    expect(res.packageEntries.get("word/styles.xml")).toEqual(encodeUtf8(stylesXml));
+    const fixedDoc = res.repairedXml.get("word/document.xml")!;
+    expect(fixedDoc).toContain("Figure 4");
+    expect(fixedDoc).toContain('cx="10972800"');
+    expect(fixedDoc).toContain('w:val="justify"');
+    expect(fixedDoc).toContain('<w:sz w:val="24"/><w:b/>');
+    expect((fixedDoc.match(/fldCharType="begin"/g) ?? []).length).toBe(2);
+    expect((fixedDoc.match(/fldCharType="end"/g) ?? []).length).toBe(2);
+
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "user-real-doc-fixed.docx");
+    expect(round2.diagnostics.filter((d) => d.severity === "critical").length).toBe(0);
   });
 });

@@ -1,12 +1,15 @@
 import { diagnoseAndRepairDocx } from "./engine";
 import { sanitizeAnchorId } from "./renderer";
 import { buildTortureCorruptDocx, buildTruncatedZipDocx } from "./samples";
-import type { Diagnostic, RepairResult } from "./types";
+import type { Diagnostic, RepairMode, RepairOptions, RepairResult } from "./types";
 
 type TabId = "preview" | "diagnostics" | "links" | "package";
 
 interface AppState {
   result: RepairResult | null;
+  lastBytes: Uint8Array | null;
+  lastFilename: string | null;
+  repairMode: RepairMode;
   busy: boolean;
   error: string | null;
   activeTab: TabId;
@@ -21,6 +24,9 @@ interface AppState {
 
 const state: AppState = {
   result: null,
+  lastBytes: null,
+  lastFilename: null,
+  repairMode: "critical",
   busy: false,
   error: null,
   activeTab: "preview",
@@ -81,17 +87,20 @@ function baseNameNoExt(filename: string): string {
   return filename.replace(/\.docx$/i, "") || "document";
 }
 
-async function processBytes(bytes: Uint8Array, filename: string): Promise<RepairResult> {
+async function processBytes(bytes: Uint8Array, filename: string, options?: RepairOptions): Promise<RepairResult> {
+  const mode = options?.mode ?? state.repairMode;
+  state.repairMode = mode;
+  state.lastBytes = bytes;
+  state.lastFilename = filename;
   state.busy = true;
   state.error = null;
   render();
   try {
-    const res = await diagnoseAndRepairDocx(bytes, filename);
+    const res = await diagnoseAndRepairDocx(bytes, filename, { mode });
     state.result = res;
     state.selectedPart = res.repairedXml.has("word/document.xml")
       ? "word/document.xml"
       : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
-    state.activeTab = "preview";
     return res;
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
@@ -128,9 +137,13 @@ function renderTopbar(): string {
   <header class="topbar">
     <div class="brand">
       <h1>docx-doctor</h1>
-      <span class="tag">Offline OOXML Forensics · Autonomous Repair · HTML &amp; Vector PDF</span>
+      <span class="tag">Offline OOXML Forensics · Lossless Repair · HTML &amp; Vector PDF</span>
     </div>
     <div class="actions">
+      <div class="mode-switch" role="group" aria-label="Repair Mode">
+        <button data-mode="critical" data-active="${state.repairMode === "critical" ? "true" : "false"}" title="Fix ONLY critical Word-crashing errors (invalid URIs, unclosed fields, fatal XML/ZIP/table bugs); zero formatting edits">Critical Only (Safe)</button>
+        <button data-mode="full" data-active="${state.repairMode === "full" ? "true" : "false"}" title="Run full exhaustive repair including styling, table layout, figure scaling, and cross-reference rewriting">Full Repair</button>
+      </div>
       <input id="fileInput" type="file" accept=".docx,.zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document" style="display:none" />
       <button id="btnOpen">Open .docx</button>
       ${
@@ -187,17 +200,19 @@ function renderDropScreen(): string {
 
 function renderSummaryBar(r: RepairResult): string {
   const s = r.stats;
+  const modeLabel = r.mode === "critical" ? "Critical-Only (Safe · formatting untouched)" : "Full Repair";
   return `
   <section class="summary-bar">
     <div class="file-meta">
       <span class="file-name">${esc(r.filename)}</span>
+      <span class="pill ${r.mode === "critical" ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
       <span class="pill pill-ok">✓ ${s.repairedCount} repaired</span>
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
       <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
     </div>
-    <span class="elapsed-meta">Autonomous repair + PDF in ${s.elapsedMs} ms</span>
+    <span class="elapsed-meta">Repaired + PDF in ${s.elapsedMs} ms</span>
   </section>`;
 }
 
@@ -329,8 +344,18 @@ function renderDiagnosticsTab(r: RepairResult): string {
               <div class="mono" style="margin-top:4px">${esc(d.part)}</div>
             </td>
             <td>
-              <div class="mono" style="color:var(--ink-soft);margin-bottom:2px">${esc(d.rule)}</div>
+              <div class="mono" style="color:var(--muted);margin-bottom:2px">${esc(d.rule)}</div>
               <div>${esc(d.message)}</div>
+              ${
+                d.location || d.contextText
+                  ? `<div class="diag-context">
+                      ${d.location ? `<div class="diag-loc"><strong>Where in Word:</strong> ${esc(d.location)}</div>` : ""}
+                      ${d.contextText ? `<div class="diag-ctx-text">${esc(d.contextText)}</div>` : ""}
+                      ${d.wordFixHint ? `<div class="diag-hint">${esc(d.wordFixHint)}</div>` : ""}
+                      ${d.searchPhrase ? `<div class="diag-ctx-actions"><button type="button" class="btn-mini" data-copy-search="${esc(d.searchPhrase)}">Copy Ctrl/Cmd+F search text</button></div>` : ""}
+                    </div>`
+                  : ""
+              }
               ${d.beforeSnippet ? `<div class="snippet">Before: ${esc(d.beforeSnippet)}</div>` : ""}
             </td>
             <td>
@@ -505,6 +530,33 @@ function render() {
 }
 
 function bindEvents() {
+  document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextMode = btn.dataset.mode as RepairMode;
+      if (nextMode === state.repairMode) return;
+      state.repairMode = nextMode;
+      if (state.lastBytes && state.lastFilename) {
+        await processBytes(state.lastBytes, state.lastFilename, { mode: nextMode });
+        showToast(nextMode === "critical" ? "Switched to Critical-Only (Safe) mode" : "Switched to Full Repair mode");
+      } else {
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-copy-search]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const phrase = btn.dataset.copySearch ?? "";
+      if (!phrase) return;
+      try {
+        await navigator.clipboard.writeText(phrase);
+        showToast(`Copied for Word search: "${phrase.slice(0, 42)}"`);
+      } catch {
+        showToast(`Search in Word for: "${phrase.slice(0, 42)}"`);
+      }
+    });
+  });
+
   const fileInput = document.getElementById("fileInput") as HTMLInputElement | null;
   const triggerPick = () => fileInput?.click();
 
@@ -660,9 +712,10 @@ function bindEvents() {
 declare global {
   interface Window {
     docxDoctor: {
-      diagnoseAndRepair: (input: Uint8Array | ArrayBuffer | File, filename?: string) => Promise<RepairResult>;
+      diagnoseAndRepair: (input: Uint8Array | ArrayBuffer | File, filename?: string, options?: RepairOptions) => Promise<RepairResult>;
       openFile: (file: File) => Promise<RepairResult>;
-      loadSample: (kind?: "torture" | "truncated") => Promise<RepairResult>;
+      loadSample: (kind?: "torture" | "truncated", options?: RepairOptions) => Promise<RepairResult>;
+      setRepairMode: (mode: RepairMode) => Promise<RepairResult | null>;
       getResult: () => RepairResult | null;
       setShowFormattingMarks: (on: boolean) => void;
       setShowFieldCodes: (on: boolean) => void;
@@ -673,7 +726,7 @@ declare global {
 }
 
 window.docxDoctor = {
-  async diagnoseAndRepair(input, filename) {
+  async diagnoseAndRepair(input, filename, options) {
     let bytes: Uint8Array;
     let name = filename ?? "document.docx";
     if (input instanceof File) {
@@ -684,12 +737,20 @@ window.docxDoctor = {
     } else {
       bytes = input;
     }
-    return processBytes(bytes, name);
+    return processBytes(bytes, name, options);
   },
   openFile,
-  async loadSample(kind = "torture") {
+  async loadSample(kind = "torture", options) {
     const bytes = kind === "truncated" ? await buildTruncatedZipDocx() : await buildTortureCorruptDocx();
-    return processBytes(bytes, kind === "truncated" ? "truncated-zip-salvage.docx" : "torture-corrupt-sample.docx");
+    return processBytes(bytes, kind === "truncated" ? "truncated-zip-salvage.docx" : "torture-corrupt-sample.docx", options);
+  },
+  async setRepairMode(mode: RepairMode) {
+    state.repairMode = mode;
+    if (state.lastBytes && state.lastFilename) {
+      return processBytes(state.lastBytes, state.lastFilename, { mode });
+    }
+    render();
+    return null;
   },
   getResult: () => state.result,
   setShowFormattingMarks(on: boolean) {

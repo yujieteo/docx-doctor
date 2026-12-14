@@ -1,6 +1,9 @@
-import type { ContentTypes, Diagnostic, Relationship } from "./types";
+import type { ContentTypes, Diagnostic, Relationship, RepairMode } from "./types";
 import {
   childElements,
+  firstChild,
+  getAttr,
+  getTextContent,
   KNOWN_NAMESPACES,
   makeElement,
   parseAndRepairXml,
@@ -269,10 +272,142 @@ export function isXmlPart(name: string): boolean {
   return lower.endsWith(".xml") || lower.endsWith(".rels");
 }
 
+export function ownerPartFromRelsPath(relsPath: string): string | null {
+  if (relsPath === "_rels/.rels") return null;
+  const idx = relsPath.lastIndexOf("/_rels/");
+  if (idx >= 0 && relsPath.endsWith(".rels")) {
+    const dir = relsPath.slice(0, idx);
+    const file = relsPath.slice(idx + 7, -5);
+    return dir ? `${dir}/${file}` : file;
+  }
+  if (relsPath.startsWith("_rels/") && relsPath.endsWith(".rels")) {
+    return relsPath.slice(6, -5);
+  }
+  return null;
+}
+
+interface RelUsageContext {
+  location: string;
+  linkText: string;
+  paraSnippet: string;
+  searchPhrase?: string;
+}
+
+function extractVisibleNodeText(el: XmlElement): string {
+  let out = "";
+  const walk = (n: XmlElement) => {
+    for (const ch of n.children) {
+      if (ch.kind !== "element") continue;
+      if (ch.ln === "t" || ch.ln === "delText") out += getTextContent(ch);
+      else if (ch.ln === "tab" || ch.ln === "br" || ch.ln === "cr") out += " ";
+      else if (ch.ln !== "instrText" && ch.ln !== "pPr" && ch.ln !== "rPr") walk(ch);
+    }
+  };
+  walk(el);
+  return out.replace(/\s+/g, " ").trim();
+}
+
+function buildRelUsageIndex(ownerDoc: XmlElement, ownerPart: string): Map<string, RelUsageContext> {
+  const map = new Map<string, RelUsageContext>();
+  let paraIdx = 0;
+  let tableIdx = 0;
+  let lastHeading = "";
+
+  const scanParaForRels = (p: XmlElement, loc: string) => {
+    const pText = extractVisibleNodeText(p);
+    // Track nearest heading for human-readable Word location
+    const pPr = firstChild(p, "pPr");
+    const pStyle = pPr ? firstChild(pPr, "pStyle") : undefined;
+    const sid = pStyle ? (getAttr(pStyle, "w:val") ?? "") : "";
+    if (/^heading\s*[1-9]/i.test(sid) || (pPr && firstChild(pPr, "outlineLvl"))) {
+      if (pText) lastHeading = pText.slice(0, 60);
+    }
+    const fullLoc = lastHeading && !loc.includes("under ") ? `${loc} (under "${lastHeading}")` : loc;
+
+    const walk = (node: XmlElement, curHyperlinkText?: string) => {
+      for (const ch of node.children) {
+        if (ch.kind !== "element") continue;
+        if (ch.ln === "hyperlink") {
+          const rid = getAttr(ch, "r:id");
+          const hlText = extractVisibleNodeText(ch);
+          if (rid && !map.has(rid)) {
+            const phrase = hlText || pText.slice(0, 50);
+            map.set(rid, {
+              location: fullLoc,
+              linkText: hlText,
+              paraSnippet: pText.slice(0, 140),
+              searchPhrase: phrase.length >= 2 ? phrase.slice(0, 60) : undefined,
+            });
+          }
+          walk(ch, hlText);
+        } else if (ch.ln === "hlinkClick" || ch.ln === "blip" || ch.ln === "imagedata" || ch.ln === "headerReference" || ch.ln === "footerReference") {
+          const rid = getAttr(ch, "r:id") ?? getAttr(ch, "r:embed") ?? getAttr(ch, "r:link");
+          if (rid && !map.has(rid)) {
+            const label = curHyperlinkText || pText.slice(0, 60);
+            map.set(rid, {
+              location: fullLoc,
+              linkText: curHyperlinkText ?? "",
+              paraSnippet: pText.slice(0, 140),
+              searchPhrase: label.length >= 2 ? label.slice(0, 60) : undefined,
+            });
+          }
+        } else if (ch.children.length > 0 && ch.ln !== "pPr" && ch.ln !== "rPr") {
+          walk(ch, curHyperlinkText);
+        }
+      }
+    };
+    walk(p);
+  };
+
+  const partLabel = /^word\/header/i.test(ownerPart)
+    ? "Header"
+    : /^word\/footer/i.test(ownerPart)
+      ? "Footer"
+      : /footnotes\.xml$/i.test(ownerPart)
+        ? "Footnotes"
+        : /endnotes\.xml$/i.test(ownerPart)
+          ? "Endnotes"
+          : /comments\.xml$/i.test(ownerPart)
+            ? "Comments"
+            : "";
+
+  const walkBlocks = (container: XmlElement, inTable?: { t: number; r: number; c: number }) => {
+    for (const ch of container.children) {
+      if (ch.kind !== "element") continue;
+      if (ch.ln === "p") {
+        paraIdx++;
+        const baseLoc = inTable
+          ? `Table ${inTable.t}, Row ${inTable.r}, Col ${inTable.c}`
+          : partLabel
+            ? `${partLabel}, Paragraph ${paraIdx}`
+            : `Paragraph ${paraIdx}`;
+        scanParaForRels(ch, baseLoc);
+      } else if (ch.ln === "tbl") {
+        const tNum = ++tableIdx;
+        let rNum = 0;
+        for (const tr of childElements(ch, "tr")) {
+          rNum++;
+          let cNum = 0;
+          for (const tc of childElements(tr, "tc")) {
+            cNum++;
+            walkBlocks(tc, { t: tNum, r: rNum, c: cNum });
+          }
+        }
+      } else if (ch.ln === "body" || ch.ln === "sdt" || ch.ln === "sdtContent" || ch.ln === "footnote" || ch.ln === "endnote" || ch.ln === "comment") {
+        walkBlocks(ch, inTable);
+      }
+    }
+  };
+  walkBlocks(ownerDoc);
+  return map;
+}
+
 export function repairOpcPackage(
   entries: Map<string, Uint8Array>,
   diagnostics: Diagnostic[],
+  mode: RepairMode = "critical",
 ): OpcRepairOutput {
+  const criticalOnly = mode === "critical";
   let diagIdx = diagnostics.filter((d) => d.layer === "opc").length;
   const pushDiag = (
     severity: Diagnostic["severity"],
@@ -282,6 +417,7 @@ export function repairOpcPackage(
     fixApplied: string,
     beforeSnippet?: string,
     afterSnippet?: string,
+    extra?: { location?: string; contextText?: string; searchPhrase?: string; wordFixHint?: string; repaired?: boolean },
   ) => {
     diagnostics.push({
       id: `OPC-${String(++diagIdx).padStart(3, "0")}`,
@@ -289,9 +425,13 @@ export function repairOpcPackage(
       layer: "opc",
       rule,
       part,
+      location: extra?.location,
+      contextText: extra?.contextText,
+      searchPhrase: extra?.searchPhrase,
+      wordFixHint: extra?.wordFixHint,
       message,
       fixApplied,
-      repaired: true,
+      repaired: extra?.repaired ?? true,
       beforeSnippet,
       afterSnippet,
     });
@@ -385,6 +525,18 @@ export function repairOpcPackage(
     allRelsPaths.push(docRelsPath);
   }
 
+  const relUsageByRelsPath = new Map<string, Map<string, RelUsageContext>>();
+  const getRelUsage = (rPath: string, rid: string): RelUsageContext | undefined => {
+    let idx = relUsageByRelsPath.get(rPath);
+    if (!idx) {
+      const ownerPart = ownerPartFromRelsPath(rPath);
+      const ownerDoc = ownerPart ? xmlDocs.get(ownerPart) : undefined;
+      idx = ownerDoc && ownerPart ? buildRelUsageIndex(ownerDoc, ownerPart) : new Map();
+      relUsageByRelsPath.set(rPath, idx);
+    }
+    return idx.get(rid);
+  };
+
   for (const rPath of allRelsPaths) {
     const doc = xmlDocs.get(rPath);
     const list: Relationship[] = [];
@@ -436,6 +588,18 @@ export function repairOpcPackage(
         const probeExists = entries.has(resolvedProbe) || entries.has(safeDecodeOpcPath(resolvedProbe));
 
         if (targetMode === "External" || looksExternal || (isHyperlinkRel && !target.startsWith("#") && !probeExists)) {
+          const usage = getRelUsage(rPath, id);
+          const ctxLine = usage
+            ? usage.linkText
+              ? `Link text: "${usage.linkText}"${usage.paraSnippet && usage.paraSnippet !== usage.linkText ? ` — in: "${usage.paraSnippet}"` : ""}`
+              : usage.paraSnippet
+                ? `Paragraph text: "${usage.paraSnippet}"`
+                : undefined
+            : undefined;
+          const hint = usage?.searchPhrase
+            ? `In Word, press Ctrl/Cmd+F for "${usage.searchPhrase}" → right-click the link → Edit Hyperlink → fix the URL.`
+            : `Check external hyperlink "${target}" in Word (right-click → Edit Hyperlink).`;
+
           if (targetMode !== "External") {
             relsMutated = true;
             pushDiag(
@@ -446,12 +610,22 @@ export function repairOpcPackage(
               `Added TargetMode="External" to relationship '${id}'.`,
               `<Relationship Id="${id}" Target="${target}"/>`,
               `<Relationship Id="${id}" Target="${target}" TargetMode="External"/>`,
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
             );
             targetMode = "External";
           }
           if (!target) {
             relsMutated = true;
-            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `External relationship '${id}' has empty Target.`, "Removed broken relationship.");
+            pushDiag(
+              "error",
+              "ECMA-376 Part 2 §9.3",
+              rPath,
+              `External relationship '${id}' has empty Target.`,
+              "Removed broken relationship.",
+              undefined,
+              undefined,
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
+            );
             removedSet.add(id);
             continue;
           }
@@ -466,6 +640,7 @@ export function repairOpcPackage(
               `Percent-encoded Target to '${sanitized.uri}'.`,
               target,
               sanitized.uri,
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
             );
             target = sanitized.uri;
           }
@@ -485,16 +660,22 @@ export function repairOpcPackage(
             if (caseHit) {
               const baseDir = owningDirFromRelsPath(rPath);
               const fixedRel = baseDir && caseHit.startsWith(baseDir + "/") ? caseHit.slice(baseDir.length + 1) : `/${caseHit}`;
-              relsMutated = true;
+              if (!criticalOnly) {
+                relsMutated = true;
+                target = fixedRel;
+              }
               pushDiag(
                 "warning",
                 "ECMA-376 Part 2 §9.1.1",
                 rPath,
                 `Relationship '${id}' target '${target}' had case mismatch against package part '${caseHit}'.`,
-                `Updated Target to '${fixedRel}'.`,
+                criticalOnly ? "Audit only in Critical-Only mode (no change applied)." : `Updated Target to '${fixedRel}'.`,
+                undefined,
+                undefined,
+                { repaired: !criticalOnly },
               );
-              target = fixedRel;
             } else {
+              const usage = getRelUsage(rPath, id);
               relsMutated = true;
               pushDiag(
                 "critical",
@@ -502,6 +683,13 @@ export function repairOpcPackage(
                 rPath,
                 `Dangling internal relationship '${id}' points to missing part '${resolved}' (Target='${target}').`,
                 `Removed dangling relationship '${id}' and scheduled reference cleanup.`,
+                undefined,
+                undefined,
+                {
+                  location: usage?.location,
+                  contextText: usage?.paraSnippet ? `Paragraph text: "${usage.paraSnippet}"` : undefined,
+                  searchPhrase: usage?.searchPhrase,
+                },
               );
               removedSet.add(id);
               continue;
@@ -540,10 +728,14 @@ export function repairOpcPackage(
   ];
   for (const op of optionalRootParts) {
     if (entries.has(op.path) && !rootRels.some((r) => safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", r.target)).toLowerCase() === op.path.toLowerCase())) {
-      const id = nextRelId(rootRels);
-      rootRels.push({ id, type: op.type, target: op.path });
-      dirtyParts.add("_rels/.rels");
-      pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
+      if (!criticalOnly) {
+        const id = nextRelId(rootRels);
+        rootRels.push({ id, type: op.type, target: op.path });
+        dirtyParts.add("_rels/.rels");
+        pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
+      } else {
+        pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' is not linked from '_rels/.rels'.`, "Skipped in Critical-Only mode (safe — no metadata modified).", undefined, undefined, { repaired: false });
+      }
     }
   }
 
@@ -566,16 +758,29 @@ export function repairOpcPackage(
     if (entries.has(cand.path)) {
       const alreadyLinked = docRels.some((r) => !r.targetMode && safeDecodeOpcPath(resolveOpcTarget(docRelsPath, r.target)).toLowerCase() === cand.path.toLowerCase());
       if (!alreadyLinked) {
-        const id = nextRelId(docRels);
-        docRels.push({ id, type: cand.type, target: cand.relTarget });
-        dirtyParts.add(docRelsPath);
-        pushDiag(
-          "warning",
-          "ECMA-376 Part 2 §9.3",
-          docRelsPath,
-          `Part '${cand.path}' exists in archive but was unlinked from '${docRelsPath}'.`,
-          `Added relationship ${id} -> '${cand.relTarget}'.`,
-        );
+        if (!criticalOnly) {
+          const id = nextRelId(docRels);
+          docRels.push({ id, type: cand.type, target: cand.relTarget });
+          dirtyParts.add(docRelsPath);
+          pushDiag(
+            "warning",
+            "ECMA-376 Part 2 §9.3",
+            docRelsPath,
+            `Part '${cand.path}' exists in archive but was unlinked from '${docRelsPath}'.`,
+            `Added relationship ${id} -> '${cand.relTarget}'.`,
+          );
+        } else {
+          pushDiag(
+            "warning",
+            "ECMA-376 Part 2 §9.3",
+            docRelsPath,
+            `Part '${cand.path}' exists in archive but is unlinked from '${docRelsPath}'.`,
+            "Skipped in Critical-Only mode (safe).",
+            undefined,
+            undefined,
+            { repaired: false },
+          );
+        }
       }
     }
   }
