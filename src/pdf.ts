@@ -7,7 +7,7 @@ import type {
   ResolvedRunStyle,
   TableBlock,
 } from "./model";
-import { inspectImageDimensions } from "./wml-repair";
+import { inspectAndRepairMedia } from "./media";
 import { deflateZlib, encodeUtf8 } from "./zip";
 
 export interface PdfBuildResult {
@@ -212,6 +212,7 @@ interface PdfImageResource {
   width: number;
   height: number;
   isJpeg: boolean;
+  colorSpace: "/DeviceRGB" | "/DeviceGray" | "/DeviceCMYK";
   data: Uint8Array; // raw JPEG bytes or compressed/raw RGB bytes
   compressed: boolean;
   alphaData?: Uint8Array;
@@ -219,24 +220,34 @@ interface PdfImageResource {
 }
 
 async function preparePdfImage(bytes: Uint8Array, mime: string, name: string): Promise<PdfImageResource | null> {
-  // 1. Direct lossless JPEG passthrough (/Filter /DCTDecode)
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    const dims = inspectImageDimensions(bytes);
-    if (!dims) return null;
+  const insp = inspectAndRepairMedia(bytes);
+  if (!insp.valid) return null;
+  const effectiveBytes = insp.repairedBytes ?? bytes;
+
+  // 1. Direct lossless JPEG passthrough (/Filter /DCTDecode) with exact ColorSpace!
+  if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0) {
+    const cs: PdfImageResource["colorSpace"] =
+      insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
     return {
       name,
-      width: dims.width,
-      height: dims.height,
+      width: insp.width,
+      height: insp.height,
       isJpeg: true,
-      data: bytes,
+      colorSpace: cs,
+      data: effectiveBytes,
       compressed: false,
     };
+  }
+
+  // Non-browser vector formats (EMF/WMF/TIFF) are drawn as clean framed vector placeholder boxes in PDF
+  if (!insp.browserRenderable) {
+    return null;
   }
 
   // 2. Browser Canvas decode (handles PNG, GIF, BMP, WebP, SVG cleanly!)
   if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
     try {
-      const blob = new Blob([bytes as unknown as BlobPart], { type: mime });
+      const blob = new Blob([effectiveBytes as unknown as BlobPart], { type: insp.mime || mime });
       const url = URL.createObjectURL(blob);
       try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -275,6 +286,7 @@ async function preparePdfImage(bytes: Uint8Array, mime: string, name: string): P
               width: w,
               height: h,
               isJpeg: false,
+              colorSpace: "/DeviceRGB",
               data: compRgb ?? rgb,
               compressed: !!compRgb,
               alphaData: hasTransparency ? compAlpha : undefined,
@@ -290,11 +302,10 @@ async function preparePdfImage(bytes: Uint8Array, mime: string, name: string): P
     }
   }
 
-  // 3. Fallback when running headless without canvas (e.g., Bun unit test): generate clean placeholder RGB box with exact PNG/GIF dimensions
-  const dims = inspectImageDimensions(bytes);
-  if (dims) {
-    const w = Math.min(dims.width, 64);
-    const h = Math.min(dims.height, 64);
+  // 3. Fallback when running headless without canvas (e.g. Bun unit test)
+  if (insp.width > 0 && insp.height > 0) {
+    const w = Math.min(insp.width, 64);
+    const h = Math.min(insp.height, 64);
     const rgb = new Uint8Array(w * h * 3);
     for (let i = 0; i < w * h; i++) {
       rgb[i * 3] = 226;
@@ -307,6 +318,7 @@ async function preparePdfImage(bytes: Uint8Array, mime: string, name: string): P
       width: w,
       height: h,
       isJpeg: false,
+      colorSpace: "/DeviceRGB",
       data: comp ?? rgb,
       compressed: !!comp,
     };
@@ -348,7 +360,7 @@ interface AnchorDest {
 }
 
 interface LayoutAtom {
-  kind: "word" | "space" | "tab" | "break" | "image" | "bookmark";
+  kind: "word" | "space" | "tab" | "break" | "image" | "placeholder" | "bookmark";
   text?: string;
   font?: PdfFontKey;
   fontSizePt?: number;
@@ -361,6 +373,7 @@ interface LayoutAtom {
   imgName?: string;
   imgW?: number;
   imgH?: number;
+  placeholderLabel?: string;
   anchorName?: string;
   anchorSelfId?: string;
   breakType?: "line" | "page" | "column";
@@ -398,6 +411,19 @@ function tokenizeParagraphAtoms(
           imgName: res.name,
           imgW: inl.widthPt,
           imgH: inl.heightPt,
+          link: inl.link,
+        });
+      } else {
+        // Legacy EMF/WMF/TIFF vector figure: render clean framed vector box in PDF!
+        const w = Math.min(440, Math.max(120, inl.widthPt));
+        const h = Math.min(200, Math.max(40, inl.heightPt));
+        atoms.push({
+          kind: "placeholder",
+          widthPt: w,
+          heightPt: h,
+          imgW: w,
+          imgH: h,
+          placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
           link: inl.link,
         });
       }
@@ -538,8 +564,8 @@ function wrapAtoms(
 
     const availW = Math.max(24, isFirst ? firstLineMaxW : contLineMaxW);
 
-    // Clamp oversized image to available width proportionally
-    if (atom.kind === "image" && atom.imgW && atom.imgH && atom.imgW > availW) {
+    // Clamp oversized image or placeholder to available width proportionally
+    if ((atom.kind === "image" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
       const scale = availW / atom.imgW;
       atom.imgW = availW;
       atom.imgH = atom.imgH * scale;
@@ -575,7 +601,7 @@ function wrapAtoms(
 
     cur.push(atom);
     curW += atom.widthPt;
-    if (atom.kind === "image") {
+    if (atom.kind === "image" || atom.kind === "placeholder") {
       maxImgH = Math.max(maxImgH, atom.heightPt);
     } else {
       maxF = Math.max(maxF, atom.heightPt);
@@ -670,6 +696,12 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       if (fieldKind === "TITLE" && model.metadata.title) return model.metadata.title;
       if (fieldKind === "AUTHOR" && model.metadata.author) return model.metadata.author;
       if (fieldKind === "SUBJECT" && model.metadata.subject) return model.metadata.subject;
+      if (fieldKind === "STYLEREF" && fieldTarget && model.outline.length > 0 && (!fallback || /Error!/i.test(fallback))) {
+        const hm = /(\d)/.exec(fieldTarget);
+        const lvl = hm ? parseInt(hm[1], 10) : 1;
+        const match = model.outline.find((o) => o.level === lvl) ?? model.outline[0];
+        if (match) return match.text;
+      }
       if (fieldKind === "PAGEREF" && fieldTarget) {
         const pg = knownBookmarkPages.get(fieldTarget);
         if (pg) return String(pg);
@@ -736,6 +768,18 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
         if (atom.anchorSelfId && allowPageBreakRecord) {
           recordAnchor(atom.anchorSelfId, x, topY);
+        }
+        if (atom.kind === "placeholder" && atom.imgW && atom.imgH) {
+          const boxBottomY = page.heightPt - (topY + atom.imgH);
+          page.ops.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
+          const label = atom.placeholderLabel ?? "[Figure]";
+          const lfs = 8.5;
+          const lw = measureTextPt(label, "F1", lfs);
+          const lx = x + Math.max(4, (atom.imgW - lw) / 2);
+          const ly = boxBottomY + atom.imgH / 2 - lfs * 0.35;
+          page.ops.push(`BT /F1 ${fmt(lfs)} Tf 0.28 0.34 0.42 rg ${fmt(lx)} ${fmt(ly)} Td ${pdfLiteralString(label)} Tj ET`);
+          x += atom.widthPt;
+          continue;
         }
         if (atom.kind === "image" && atom.imgName && atom.imgW && atom.imgH) {
           const imgBottomPdfY = page.heightPt - (topY + atom.imgH);
@@ -922,6 +966,32 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       return localY;
     };
 
+    const measureTableHeight = (tbl: TableBlock, availW: number): number => {
+      const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [availW];
+      const totalW = colWidths.reduce((a, b) => a + b, 0);
+      if (totalW > availW && totalW > 0) {
+        const sc = availW / totalW;
+        for (let i = 0; i < colWidths.length; i++) colWidths[i] *= sc;
+      }
+      let h = 10;
+      for (const row of tbl.rows) {
+        let maxH = 16;
+        let cIdx = 0;
+        for (const cell of row.cells) {
+          let cw = 0;
+          for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx + k] ?? 48;
+          if (!cell.skipped && cell.rowSpan === 1) {
+            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
+            if (ch > maxH) maxH = ch;
+          }
+          cIdx += cell.colSpan;
+        }
+        h += maxH;
+      }
+      return h;
+    };
+
     const measureCellHeight = (blocks: DocBlock[], cellInnerW: number): number => {
       let h = 0;
       for (const blk of blocks) {
@@ -932,14 +1002,20 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           const lines = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
           h += st.spaceBeforePt + lines.reduce((s, l) => s + l.heightPt, 0) + st.spaceAfterPt;
         } else {
-          // Nested table estimate
-          h += blk.rows.length * 22 + 8;
+          h += measureTableHeight(blk, cellInnerW);
         }
       }
       return Math.max(14, h);
     };
 
-    const layoutTable = (tbl: TableBlock, sec: DocModel["sections"][number], areaLeft: number, areaWidth: number) => {
+    const layoutTable = (
+      tbl: TableBlock,
+      sec: DocModel["sections"][number],
+      areaLeft: number,
+      areaWidth: number,
+      allowPageBreak = true,
+      boxStartY?: number,
+    ): number => {
       const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [areaWidth];
       let totalW = colWidths.reduce((a, b) => a + b, 0);
       if (totalW > areaWidth && totalW > 0) {
@@ -955,10 +1031,11 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       for (let i = 0; i < colWidths.length; i++) colXs.push(colXs[i] + colWidths[i]);
 
       const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
+      const maxSinglePageH = Math.max(80, pageBottomLimit - sec.marginTopPt);
       const tb = tbl.borders;
       const defaultBorder: BorderSpec = { style: "single", widthPt: 0.5, color: "#CBD5E1" };
 
-      // Precompute row heights
+      // Precompute row heights accurately (including nested tables!)
       const rowHeights: number[] = tbl.rows.map((row) => {
         let maxH = 18;
         let cIdx = 0;
@@ -966,7 +1043,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           let cw = 0;
           for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx + k] ?? 60;
           if (!cell.skipped && cell.rowSpan === 1) {
-            const innerW = Math.max(16, cw - cell.padLeftPt - cell.padRightPt);
+            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
             const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
             if (ch > maxH) maxH = ch;
           }
@@ -976,11 +1053,13 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       });
 
       const headerRows = tbl.rows.map((r, i) => ({ r, i })).filter((x) => x.r.isHeader);
+      const headerTotalH = headerRows.reduce((s, h) => s + rowHeights[h.i], 0);
+      let localY = allowPageBreak ? cursorY : (boxStartY ?? cursorY);
 
-      const renderRow = (rIdx: number) => {
+      const renderRowSlice = (rIdx: number, pageEndRowIdx: number) => {
         const row = tbl.rows[rIdx];
         const rh = rowHeights[rIdx];
-        const rowTopY = cursorY;
+        const rowTopY = localY;
         const isFirstRow = rIdx === 0;
         const isLastRow = rIdx === tbl.rows.length - 1;
 
@@ -993,10 +1072,17 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           const isFirstCol = cIdx === 0;
           const isLastCol = cIdx + cell.colSpan >= colWidths.length;
 
+          const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBorder;
+          const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBorder;
+          const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
+          const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
+
           if (!cell.skipped) {
+            // Clamp vMerge rowSpan cleanly to the rows that actually fit on THIS page!
             let spanH = rh;
-            for (let s = 1; s < cell.rowSpan && rIdx + s < rowHeights.length; s++) {
-              spanH += rowHeights[rIdx + s];
+            const maxSpanRow = Math.min(tbl.rows.length - 1, Math.min(rIdx + cell.rowSpan - 1, pageEndRowIdx));
+            for (let s = rIdx + 1; s <= maxSpanRow; s++) {
+              spanH += rowHeights[s];
             }
             const pdfTop = curPage.heightPt - rowTopY;
             const pdfBot = pdfTop - spanH;
@@ -1006,43 +1092,206 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
               curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
             }
 
-            const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBorder;
-            const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBorder;
-            const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
-            const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
-
             drawBorderLine(curPage.ops, x1, pdfTop, x2, pdfTop, topB);
             drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
             drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
             drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
 
-            // Render cell paragraphs
             let cellY = rowTopY + cell.padTopPt;
-            const innerW = Math.max(16, cw - cell.padLeftPt - cell.padRightPt);
+            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
             for (const blk of cell.blocks) {
               if (blk.kind === "paragraph") {
                 cellY = layoutParagraphInBox(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
+              } else {
+                cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
               }
+            }
+          } else {
+            // Continuation cell from a vMerge origin: draw side/bottom borders cleanly if on a new page!
+            const pdfTop = curPage.heightPt - rowTopY;
+            const pdfBot = pdfTop - rh;
+            drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
+            drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
+            if (rIdx === pageEndRowIdx || isLastRow) {
+              drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
             }
           }
           cIdx += cell.colSpan;
         }
-        cursorY = rowTopY + rh;
+        localY = rowTopY + rh;
+        if (allowPageBreak) cursorY = localY;
       };
 
-      cursorY += 4;
-      for (let rIdx = 0; rIdx < tbl.rows.length; rIdx++) {
+      // Multi-page splitter for a giant row whose content exceeds a single page!
+      const renderGiantRowSplit = (rIdx: number) => {
+        const row = tbl.rows[rIdx];
+        interface CellLineEntry {
+          line: WrappedLine;
+          para: ParagraphBlock;
+          indentLeft: number;
+          areaW: number;
+        }
+        const cellEntries: Array<{
+          x1: number;
+          cw: number;
+          cell: TableBlock["rows"][number]["cells"][number];
+          isFirstCol: boolean;
+          isLastCol: boolean;
+          lines: CellLineEntry[];
+          cursor: number;
+        }> = [];
+
+        let cIdx = 0;
+        for (const cell of row.cells) {
+          const x1 = colXs[cIdx] ?? tableLeft;
+          let cw = 0;
+          for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx + k] ?? 60;
+          const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+          const entriesList: CellLineEntry[] = [];
+          if (!cell.skipped) {
+            for (const blk of cell.blocks) {
+              if (blk.kind === "paragraph") {
+                const st = blk.style;
+                const atoms = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+                const aw = Math.max(14, innerW - st.indentLeftPt - st.indentRightPt);
+                const wrapped = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
+                for (const wl of wrapped) {
+                  entriesList.push({ line: wl, para: blk, indentLeft: st.indentLeftPt, areaW: aw });
+                }
+              }
+            }
+          }
+          cellEntries.push({
+            x1,
+            cw,
+            cell,
+            isFirstCol: cIdx === 0,
+            isLastCol: cIdx + cell.colSpan >= colWidths.length,
+            lines: entriesList,
+            cursor: 0,
+          });
+          cIdx += cell.colSpan;
+        }
+
+        let firstSlice = true;
+        while (cellEntries.some((ce) => ce.cursor < ce.lines.length) || firstSlice) {
+          if (!firstSlice) {
+            startPageForSection(sec);
+            localY = cursorY;
+            for (const hr of headerRows) {
+              if (hr.i < rIdx) renderRowSlice(hr.i, hr.i);
+            }
+          }
+          const sliceTopY = localY;
+          const availH = Math.max(36, pageBottomLimit - sliceTopY);
+          let sliceMaxH = 18;
+
+          // Determine how many lines fit in each cell on this page
+          const counts: number[] = cellEntries.map((ce) => {
+            let h = ce.cell.padTopPt + ce.cell.padBottomPt;
+            let n = 0;
+            while (ce.cursor + n < ce.lines.length) {
+              const lh = ce.lines[ce.cursor + n].line.heightPt;
+              if (n > 0 && h + lh > availH) break;
+              h += lh;
+              n++;
+            }
+            if (h > sliceMaxH) sliceMaxH = h;
+            return n;
+          });
+
+          const pdfTop = curPage.heightPt - sliceTopY;
+          const pdfBot = pdfTop - sliceMaxH;
+
+          cellEntries.forEach((ce, idx) => {
+            const topB = ce.cell.borders.top ?? tb.insideH ?? defaultBorder;
+            const botB = ce.cell.borders.bottom ?? tb.insideH ?? defaultBorder;
+            const leftB = ce.cell.borders.left ?? (ce.isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
+            const rightB = ce.cell.borders.right ?? (ce.isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
+
+            if (ce.cell.bgColor) {
+              const [r, g, b] = hexToRgb01(ce.cell.bgColor);
+              curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re f Q`);
+            }
+            drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1 + ce.cw, pdfTop, topB);
+            drawBorderLine(curPage.ops, ce.x1, pdfBot, ce.x1 + ce.cw, pdfBot, botB);
+            drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1, pdfBot, leftB);
+            drawBorderLine(curPage.ops, ce.x1 + ce.cw, pdfTop, ce.x1 + ce.cw, pdfBot, rightB);
+
+            let cy = sliceTopY + ce.cell.padTopPt;
+            const take = counts[idx];
+            for (let k = 0; k < take; k++) {
+              const item = ce.lines[ce.cursor + k];
+              emitWrappedLine(
+                curPage,
+                item.line,
+                ce.x1 + ce.cell.padLeftPt + item.indentLeft,
+                item.areaW,
+                cy,
+                item.para.style.align,
+                0,
+                undefined,
+                item.para.style,
+                true,
+              );
+              cy += item.line.heightPt;
+            }
+            ce.cursor += take;
+          });
+
+          localY = sliceTopY + sliceMaxH;
+          cursorY = localY;
+          firstSlice = false;
+        }
+      };
+
+      localY += 4;
+      if (allowPageBreak) cursorY = localY;
+
+      let rIdx = 0;
+      while (rIdx < tbl.rows.length) {
         const rh = rowHeights[rIdx];
-        if (cursorY + rh > pageBottomLimit && cursorY > sec.marginTopPt + 2) {
+        if (allowPageBreak && rh > maxSinglePageH - headerTotalH && !tbl.rows[rIdx].isHeader) {
+          // Giant row taller than a single page: split cleanly across pages!
+          if (localY + 60 > pageBottomLimit && localY > sec.marginTopPt + 2) {
+            startPageForSection(sec);
+            localY = cursorY;
+            for (const hr of headerRows) {
+              if (hr.i < rIdx) renderRowSlice(hr.i, hr.i);
+            }
+          }
+          renderGiantRowSplit(rIdx);
+          rIdx++;
+          continue;
+        }
+
+        if (allowPageBreak && localY + rh > pageBottomLimit && localY > sec.marginTopPt + 2) {
           startPageForSection(sec);
-          // Repeat table header rows on new page
+          localY = cursorY;
           for (const hr of headerRows) {
-            if (hr.i < rIdx) renderRow(hr.i);
+            if (hr.i < rIdx) renderRowSlice(hr.i, hr.i);
           }
         }
-        renderRow(rIdx);
+
+        // Compute last row index that fits on this page so vMerge spans never overflow the bottom margin!
+        let pageEndRow = rIdx;
+        if (allowPageBreak) {
+          let simY = localY + rh;
+          while (pageEndRow + 1 < tbl.rows.length && simY + rowHeights[pageEndRow + 1] <= pageBottomLimit) {
+            pageEndRow++;
+            simY += rowHeights[pageEndRow];
+          }
+        } else {
+          pageEndRow = tbl.rows.length - 1;
+        }
+
+        renderRowSlice(rIdx, pageEndRow);
+        rIdx++;
       }
-      cursorY += 6;
+
+      localY += 6;
+      if (allowPageBreak) cursorY = localY;
+      return localY;
     };
 
     // Layout all sections
@@ -1279,9 +1528,10 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
     const imId = allocObj();
     imgObjIds.set(res.name, imId);
     const filter = res.isJpeg ? "/Filter /DCTDecode " : res.compressed ? "/Filter /FlateDecode " : "";
+    const decodeStr = res.colorSpace === "/DeviceCMYK" ? "/Decode [1 0 1 0 1 0 1 0] " : "";
     setObjStream(
       imId,
-      `<< /Type /XObject /Subtype /Image /Width ${res.width} /Height ${res.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 ${filter}${smaskRef}/Length ${res.data.length} >>`,
+      `<< /Type /XObject /Subtype /Image /Width ${res.width} /Height ${res.height} /ColorSpace ${res.colorSpace} /BitsPerComponent 8 ${decodeStr}${filter}${smaskRef}/Length ${res.data.length} >>`,
       res.data,
     );
   }

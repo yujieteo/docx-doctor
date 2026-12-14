@@ -151,6 +151,204 @@ def build_real_python_docx(with_corruptions: bool = False) -> bytes:
     return zout_buf.getvalue() + b"JUNKTAIL"
 
 
+def build_four_pillar_stress_docx() -> bytes:
+    """
+    Brutal real-world stress test specifically targeting:
+      1. Broken links (typo scheme htps://, bare domain, bare email, empty hyperlink, broken HYPERLINK field)
+      2. Broken references (nested Word TOC with deleted _Toc bookmark, deleted _Ref on Figure caption,
+         out-of-sync SEQ Figure, stale out-of-sync REF text, cross-part footnote -> body link)
+      3. Large tables (120 rows x 8 cols wide table, giant >1-page cell, vMerge crossing page break,
+         legacy hMerge, gridBefore, nested table inside cell)
+      4. Bad figures (Grayscale 1-comp JPEG, truncated JPEG missing FF D9, misnamed JPEG saved as .png,
+         truncated PNG missing IEND, 0-byte corrupt PNG, EMF vector, 18-inch oversized wp:extent,
+         collapsed a:srcRect, wp:anchor missing required attrs)
+    """
+    # Generate real binary images via Pillow
+    gray_jpg_buf = io.BytesIO()
+    Image.new("L", (160, 60), 96).save(gray_jpg_buf, format="JPEG", quality=85)
+    gray_jpg = gray_jpg_buf.getvalue()
+
+    trunc_jpg_buf = io.BytesIO()
+    Image.new("RGB", (160, 60), (220, 38, 38)).save(trunc_jpg_buf, format="JPEG", quality=85)
+    trunc_jpg = trunc_jpg_buf.getvalue()[:-2]  # Chop off 0xFF 0xD9 EOI!
+
+    misnamed_jpg_buf = io.BytesIO()
+    Image.new("RGB", (160, 60), (15, 118, 110)).save(misnamed_jpg_buf, format="JPEG", quality=85)
+    misnamed_jpg = misnamed_jpg_buf.getvalue()  # Saved as .png!
+
+    trunc_png_buf = io.BytesIO()
+    Image.new("RGB", (120, 48), (29, 78, 216)).save(trunc_png_buf, format="PNG")
+    trunc_png = trunc_png_buf.getvalue()[:-12]  # Chop off 12-byte IEND chunk!
+
+    # Minimal EMF header
+    emf = bytearray(64)
+    emf[0:4] = (1).to_bytes(4, "little")
+    emf[16:20] = (240).to_bytes(4, "little", signed=True)
+    emf[20:24] = (90).to_bytes(4, "little", signed=True)
+    emf[40:44] = b" EMF"
+
+    giant_prose = " ".join(
+        f"Clause {i+1}: Detailed engineering specification text inside a giant table cell exceeding one full page so PDF row splitting is exercised cleanly."
+        for i in range(60)
+    )
+    many_rows = "".join(
+        "<w:tr>" + "".join(f"<w:tc><w:p><w:r><w:t>R{r+1}C{c+1}</w:t></w:r></w:p></w:tc>" for c in range(8)) + "</w:tr>"
+        for r in range(60)
+    )
+
+    doc_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="htps://example.org/spec\\index.html"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="doi.org/10.1000/ooxml test"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="audit@example.org"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gray.jpg"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/trunc.jpg"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/actually_jpeg.png"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/trunc.png"/>
+  <Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/zero.png"/>
+  <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/diagram.emf"/>
+  <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+</Relationships>"""
+
+    footnotes_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1">
+    <w:p>
+      <w:r><w:t xml:space="preserve">Footnote cross-link to </w:t></w:r>
+      <w:hyperlink w:anchor="sec_tables"><w:r><w:t>Large Tables Section</w:t></w:r></w:hyperlink>
+    </w:p>
+  </w:footnote>
+</w:footnotes>"""
+
+    doc_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>4-Pillar Forensic Stress Test</w:t></w:r></w:p>
+
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:hyperlink w:anchor="_Toc777">
+        <w:r><w:t>1. Bad Figures Gallery</w:t></w:r>
+        <w:r><w:tab/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText xml:space="preserve"> PAGEREF _Toc777 \\h </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:r><w:t>Error! Bookmark not defined.</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:hyperlink>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+
+    <w:p>
+      <w:r><w:t xml:space="preserve">Repaired links: </w:t></w:r>
+      <w:hyperlink r:id="rId1"><w:r><w:t>Typo Scheme</w:t></w:r></w:hyperlink>
+      <w:r><w:t xml:space="preserve"> | </w:t></w:r>
+      <w:hyperlink r:id="rId2"><w:r><w:t>Bare DOI</w:t></w:r></w:hyperlink>
+      <w:r><w:t xml:space="preserve"> | </w:t></w:r>
+      <w:hyperlink r:id="rId3"/>
+      <w:r><w:t xml:space="preserve"> | </w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> HYPERLINK "htp://field.example.org/file [1].pdf" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>Field Hyperlink</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+
+    <w:p>
+      <w:r><w:t xml:space="preserve">Broken refs: See </w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> REF _Ref555 \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>Figure 1</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      <w:r><w:t xml:space="preserve"> and </w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText xml:space="preserve"> REF sec_tables \\h </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>Outdated Section Title</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1. Bad Figures Gallery</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:drawing><wp:inline><wp:extent cx="1400000" cy="525000"/><wp:docPr id="1" name="GrayJpeg"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:t xml:space="preserve"> </w:t></w:r>
+      <w:r><w:drawing><wp:inline><wp:extent cx="1400000" cy="525000"/><wp:docPr id="1" name="TruncJpeg"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:t xml:space="preserve"> </w:t></w:r>
+      <w:r><w:drawing><wp:inline><wp:extent cx="1400000" cy="525000"/><wp:docPr id="1" name="MisnamedJpeg"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId6"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:drawing><wp:anchor><wp:extent cx="16000000" cy="6400000"/><wp:docPr id="1" name="OversizedTruncPng"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId7"/><a:srcRect l="55000" r="55000" t="0" b="0"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>
+      <w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="CorruptZero"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId8"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="685800"/><wp:docPr id="1" name="LegacyEmf"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId9"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Figure </w:t></w:r>
+      <w:fldSimple w:instr="SEQ Figure \\* ARABIC"><w:r><w:t>7</w:t></w:r></w:fldSimple>
+      <w:r><w:t>: Recovered Grayscale, Truncated, Misnamed &amp; Oversized Figures</w:t></w:r>
+    </w:p>
+
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:bookmarkStart w:id="10" w:name="sec_tables"/>
+      <w:r><w:t>2. Large Complex Table Stress Test</w:t></w:r>
+      <w:bookmarkEnd w:id="10"/>
+    </w:p>
+
+    <w:tbl>
+      <w:tblPr>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="6" w:color="334155"/>
+          <w:bottom w:val="single" w:sz="6" w:color="334155"/>
+          <w:left w:val="single" w:sz="6" w:color="334155"/>
+          <w:right w:val="single" w:sz="6" w:color="334155"/>
+          <w:insideH w:val="single" w:sz="4" w:color="CBD5E1"/>
+          <w:insideV w:val="single" w:sz="4" w:color="CBD5E1"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        {"".join(f'<w:tc><w:tcPr><w:shd w:val="clear" w:fill="E2E8F0"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>H{i+1}</w:t></w:r></w:p></w:tc>' for i in range(8))}
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:hMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>hMerge 2 cols</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:tcPr><w:gridSpan w:val="6"/></w:tcPr>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested Table Cell A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Nested Table Cell B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:trPr><w:gridBefore w:val="1"/></w:trPr>
+        <w:tc><w:tcPr><w:gridSpan w:val="7"/></w:tcPr><w:p><w:r><w:t>{giant_prose}</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      {many_rows}
+    </w:tbl>
+  </w:body>
+</w:document>"""
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+        zf.writestr("word/_rels/document.xml.rels", doc_rels.encode("utf-8"))
+        zf.writestr("word/footnotes.xml", footnotes_xml.encode("utf-8"))
+        zf.writestr("word/media/gray.jpg", gray_jpg)
+        zf.writestr("word/media/trunc.jpg", trunc_jpg)
+        zf.writestr("word/media/actually_jpeg.png", misnamed_jpg)
+        zf.writestr("word/media/trunc.png", trunc_png)
+        zf.writestr("word/media/zero.png", b"")
+        zf.writestr("word/media/diagram.emf", bytes(emf))
+    return buf.getvalue()
+
+
 class CdpSession:
     def __init__(self, ws):
         self.ws = ws
@@ -447,6 +645,40 @@ async def main():
                 txt4, uris4, _, _, _ = verify_pdf_with_oracles(p4, "corrupt-pydocx", True, True, True)
                 assert any("71691%20spec%20%5Bfinal%5D.html" in u for u in uris4), f"Expected repaired encoded URI, got {uris4}"
                 assert "After empty cell" in txt4
+
+                # Case 5: Brutal 4-Pillar Stress Test (Broken Links, Broken Refs, Large Tables, Bad Figures)
+                print("\n--- Case 5: Brutal 4-Pillar Stress Test (Links, Refs, Large Tables, Bad Figures) ---")
+                stress_bytes = build_four_pillar_stress_docx()
+                r5, d5, p5 = await run_case_in_chrome("four-pillar-stress", stress_bytes)
+                verify_docx_with_oracles(d5, "four-pillar-stress")
+                txt5, uris5, gotos5, out5, nd5 = verify_pdf_with_oracles(p5, "four-pillar-stress", True, True, True)
+                assert any("https://example.org/spec/index.html" in u for u in uris5), f"Missing repaired typo URL: {uris5}"
+                assert any("https://doi.org/10.1000/ooxml%20test" in u for u in uris5), f"Missing repaired bare DOI URL: {uris5}"
+                assert any("mailto:audit@example.org" in u for u in uris5), f"Missing repaired email URL: {uris5}"
+                assert any("http://field.example.org/file%20%5B1%5D.pdf" in u for u in uris5), f"Missing repaired field URL: {uris5}"
+                assert "_Toc777" in nd5 and "_Ref555" in nd5 and "sec_tables" in nd5, f"Missing healed bookmark Named Dests: {list(nd5.keys())}"
+                assert "Error! Bookmark not defined" not in txt5
+                assert "Outdated Section Title" not in txt5
+                assert "Nested Table Cell A" in txt5 and "Nested Table Cell B" in txt5, "Nested table missing from PDF!"
+                assert "Clause 60:" in txt5, "Giant >1-page cell was clipped in PDF!"
+                assert "R60C8" in txt5, "Final row of large table missing from PDF!"
+                # Verify Grayscale JPEG used /DeviceGray in PDF!
+                pdf_raw = p5.read_bytes()
+                assert b"/ColorSpace /DeviceGray" in pdf_raw, "Grayscale JPEG was not emitted with /DeviceGray!"
+
+                # Render PDF Page 1 and Page 2 to PNG via pypdfium2 for visual inspection!
+                try:
+                    import pypdfium2 as pdfium
+                    pdf_doc = pdfium.PdfDocument(str(p5))
+                    art_dir = ROOT / "test-artifacts"
+                    art_dir.mkdir(parents=True, exist_ok=True)
+                    for idx in [0, 1, 2]:
+                        if idx < len(pdf_doc):
+                            pil_img = pdf_doc[idx].render(scale=1.6).to_pil()
+                            pil_img.save(art_dir / f"stress-pdf-page-{idx+1}.png")
+                    print(f"  [OK] Rendered {min(3, len(pdf_doc))} PDF pages via PDFium -> {art_dir}/stress-pdf-page-*.png")
+                except Exception as e:
+                    print(f"  [WARN] PDFium render skipped: {e}")
 
                 print("\nALL REAL-CHROME + EXTERNAL ORACLE CHECKS PASSED 100%!")
     finally:

@@ -1,4 +1,5 @@
 import type { BookmarkInfo, OutlineItem, Relationship } from "./types";
+import type { MediaFormat, MediaInspection } from "./media";
 import { relsPathForPart, resolveOpcTarget, type OpcRepairOutput } from "./opc";
 import { inspectImageDimensions, parseFieldInstruction } from "./wml-repair";
 import {
@@ -104,6 +105,9 @@ export type DocInline =
       kind: "image";
       mediaPath: string;
       mime: string;
+      format: MediaFormat;
+      browserRenderable: boolean;
+      jpegComponents?: number;
       bytes: Uint8Array;
       widthPt: number;
       heightPt: number;
@@ -152,6 +156,7 @@ export interface TableCellModel {
 
 export interface TableRowModel {
   isHeader: boolean;
+  cantSplit: boolean;
   cells: TableCellModel[];
 }
 
@@ -570,6 +575,7 @@ export function buildDocModel(
   entries: Map<string, Uint8Array>,
   bookmarksList: BookmarkInfo[],
   headingAnchors: Map<XmlElement, string>,
+  mediaInfo: Map<string, MediaInspection> = new Map(),
 ): DocModel {
   // 1. Metadata from docProps/core.xml
   const metadata: DocMetadata = {
@@ -833,7 +839,57 @@ export function buildDocModel(
 
     const inlines: DocInline[] = [];
     const activeComments = new Set<string>();
-    let fieldState: { phase: "instr" | "result"; instr: string; link?: DocLink; fieldKind?: string; fieldTarget?: string } | null = null;
+    interface ActiveField {
+      phase: "instr" | "result";
+      instr: string;
+      link?: DocLink;
+      fieldKind?: string;
+      fieldTarget?: string;
+    }
+    const fieldStack: ActiveField[] = [];
+    const currentField = (): ActiveField | undefined => fieldStack[fieldStack.length - 1];
+    const activeFieldLink = (): DocLink | undefined => {
+      for (let k = fieldStack.length - 1; k >= 0; k--) {
+        if (fieldStack[k].link) return fieldStack[k].link;
+      }
+      return undefined;
+    };
+
+    const pushImageFromRel = (
+      rid: string,
+      widthPtIn: number,
+      heightPtIn: number,
+      alt: string,
+      link?: DocLink,
+    ) => {
+      const rel = relById.get(rid);
+      if (!rel || rel.targetMode) return;
+      const targetPath = resolveOpcTarget(partRelsPath, rel.target);
+      const bytes = entries.get(targetPath);
+      if (!bytes) return;
+      const insp = mediaInfo.get(targetPath);
+      if (insp && !insp.valid) return;
+      let widthPt = widthPtIn;
+      let heightPt = heightPtIn;
+      if (widthPt <= 0 || heightPt <= 0) {
+        const dims = insp && insp.width > 0 && insp.height > 0 ? { width: insp.width, height: insp.height } : inspectImageDimensions(bytes);
+        widthPt = dims ? dims.width * 0.75 : 180;
+        heightPt = dims ? dims.height * 0.75 : 120;
+      }
+      inlines.push({
+        kind: "image",
+        mediaPath: targetPath,
+        mime: insp?.mime ?? mimeFromPath(targetPath),
+        format: insp?.format ?? "unknown",
+        browserRenderable: insp ? insp.browserRenderable : true,
+        jpegComponents: insp?.jpegComponents,
+        bytes,
+        widthPt,
+        heightPt,
+        alt,
+        link,
+      });
+    };
 
     const processRun = (r: XmlElement, inheritedLink?: DocLink) => {
       const rPr = firstChild(r, "rPr");
@@ -841,7 +897,7 @@ export function buildDocModel(
       let runStyle = resolveCharStyle(style.runDefaults, rStyleId);
       runStyle = applyRunProps(runStyle, rPr);
 
-      const effectiveLink = inheritedLink ?? fieldState?.link;
+      const effectiveLink = inheritedLink ?? activeFieldLink();
       if (effectiveLink && runStyle.color === style.runDefaults.color) {
         runStyle = { ...runStyle, color: "#1D4ED8", underline: runStyle.underline ?? "single" };
       }
@@ -853,39 +909,45 @@ export function buildDocModel(
         if (ln === "fldChar") {
           const ft = getAttr(ch, "w:fldCharType");
           if (ft === "begin") {
-            fieldState = { phase: "instr", instr: "" };
-          } else if (ft === "separate" && fieldState) {
-            fieldState.phase = "result";
-            const parsed = parseFieldInstruction(fieldState.instr);
+            fieldStack.push({ phase: "instr", instr: "" });
+          } else if (ft === "separate" && fieldStack.length > 0) {
+            const top = fieldStack[fieldStack.length - 1];
+            top.phase = "result";
+            const parsed = parseFieldInstruction(top.instr);
             if (parsed) {
-              fieldState.fieldKind = parsed.kind;
-              fieldState.fieldTarget = parsed.target;
+              top.fieldKind = parsed.kind;
+              top.fieldTarget = parsed.target;
               if (parsed.kind === "HYPERLINK") {
-                if (parsed.flags.includes("\\l")) {
-                  fieldState.link = { kind: "internal", anchor: parsed.target, fieldKind: "HYPERLINK" };
+                if (parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor)) {
+                  top.link = { kind: "internal", anchor: parsed.anchor ?? parsed.target, fieldKind: "HYPERLINK" };
                 } else if (parsed.target) {
-                  fieldState.link = { kind: "external", url: parsed.target, fieldKind: "HYPERLINK" };
+                  const fullUrl = parsed.target + (parsed.anchor && parsed.anchor !== parsed.target ? `#${parsed.anchor}` : "");
+                  top.link = { kind: "external", url: fullUrl, fieldKind: "HYPERLINK" };
                 }
-              } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF") && parsed.target) {
-                fieldState.link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
+              } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") && parsed.target) {
+                top.link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
               }
             }
-          } else if (ft === "end") {
-            fieldState = null;
+          } else if (ft === "end" && fieldStack.length > 0) {
+            fieldStack.pop();
           }
           continue;
         }
 
         if (ln === "instrText") {
-          if (fieldState && fieldState.phase === "instr") {
-            fieldState.instr += getTextContent(ch);
+          const top = currentField();
+          if (top && top.phase === "instr") {
+            top.instr += getTextContent(ch);
           }
           continue;
         }
 
-        if (fieldState && fieldState.phase === "instr") {
+        const topField = currentField();
+        if (topField && topField.phase === "instr") {
           continue;
         }
+
+        const runLink = inheritedLink ?? activeFieldLink();
 
         if (ln === "t") {
           let txt = getTextContent(ch);
@@ -895,24 +957,24 @@ export function buildDocModel(
               kind: "text",
               text: txt,
               style: runStyle,
-              link: effectiveLink,
-              fieldInstr: fieldState ? fieldState.instr.trim() : undefined,
-              fieldKind: fieldState?.fieldKind,
-              fieldTarget: fieldState?.fieldTarget,
+              link: runLink,
+              fieldInstr: topField ? topField.instr.trim() : undefined,
+              fieldKind: topField?.fieldKind,
+              fieldTarget: topField?.fieldTarget,
               commentIds: activeComments.size > 0 ? Array.from(activeComments) : undefined,
             });
           }
         } else if (ln === "tab") {
-          inlines.push({ kind: "tab", style: runStyle, link: effectiveLink });
+          inlines.push({ kind: "tab", style: runStyle, link: runLink });
         } else if (ln === "br" || ln === "cr") {
           const btype = (getAttr(ch, "w:type") ?? "textWrapping").toLowerCase();
           if (btype === "page") inlines.push({ kind: "break", breakType: "page" });
           else if (btype === "column") inlines.push({ kind: "break", breakType: "column" });
           else inlines.push({ kind: "break", breakType: "line" });
         } else if (ln === "noBreakHyphen") {
-          inlines.push({ kind: "text", text: "\u2011", style: runStyle, link: effectiveLink });
+          inlines.push({ kind: "text", text: "\u2011", style: runStyle, link: runLink });
         } else if (ln === "softHyphen") {
-          inlines.push({ kind: "text", text: "\u00AD", style: runStyle, link: effectiveLink });
+          inlines.push({ kind: "text", text: "\u00AD", style: runStyle, link: runLink });
         } else if (ln === "footnoteReference") {
           const fid = getAttr(ch, "w:id") ?? "";
           if (fid && fid !== "-1" && fid !== "0") {
@@ -928,41 +990,35 @@ export function buildDocModel(
         } else if (ln === "commentReference") {
           const cid = getAttr(ch, "w:id") ?? "";
           if (cid) inlines.push({ kind: "commentRef", id: cid });
+        } else if (ln === "pict") {
+          // Legacy VML figure (<w:pict><v:shape style="width:...pt;height:...pt"><v:imagedata r:id="..."/>)
+          const imgData = findAll(ch, "imagedata")[0];
+          const rid = imgData ? getAttr(imgData, "r:id") : undefined;
+          if (rid) {
+            const shape = findAll(ch, "shape")[0];
+            const cssStyle = shape ? (getAttr(shape, "style") ?? "") : "";
+            const wm = /width\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
+            const hm = /height\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
+            const toPt = (m: RegExpExecArray | null): number => {
+              if (!m) return 0;
+              const v = parseFloat(m[1]);
+              const u = m[2].toLowerCase();
+              return u === "in" ? v * 72 : u === "px" ? v * 0.75 : u === "cm" ? v * 28.346 : v;
+            };
+            const alt = (imgData ? getAttr(imgData, "o:title") : undefined) ?? "VML Figure";
+            pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
+          }
         } else if (ln === "drawing") {
           const blip = findAll(ch, "blip")[0];
           const embed = blip ? getAttr(blip, "r:embed") : undefined;
           if (embed) {
-            const rel = relById.get(embed);
-            if (rel && !rel.targetMode) {
-              const targetPath = resolveOpcTarget(partRelsPath, rel.target);
-              const bytes = entries.get(targetPath);
-              if (bytes) {
-                const ext = findAll(ch, "extent")[0];
-                const cx = parseInt(ext ? (getAttr(ext, "cx") ?? "0") : "0", 10);
-                const cy = parseInt(ext ? (getAttr(ext, "cy") ?? "0") : "0", 10);
-                let widthPt = cx > 0 ? cx / 12700 : 0;
-                let heightPt = cy > 0 ? cy / 12700 : 0;
-                if (widthPt <= 0 || heightPt <= 0) {
-                  const dims = inspectImageDimensions(bytes);
-                  widthPt = dims ? dims.width * 0.75 : 180;
-                  heightPt = dims ? dims.height * 0.75 : 120;
-                }
-                const docPr = findAll(ch, "docPr")[0];
-                const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? targetPath;
-                inlines.push({
-                  kind: "image",
-                  mediaPath: targetPath,
-                  mime: mimeFromPath(targetPath),
-                  bytes,
-                  widthPt,
-                  heightPt,
-                  alt,
-                  link: effectiveLink,
-                });
-              }
-            }
+            const ext = findAll(ch, "extent")[0];
+            const cx = parseInt(ext ? (getAttr(ext, "cx") ?? "0") : "0", 10);
+            const cy = parseInt(ext ? (getAttr(ext, "cy") ?? "0") : "0", 10);
+            const docPr = findAll(ch, "docPr")[0];
+            const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
+            pushImageFromRel(embed, cx > 0 ? cx / 12700 : 0, cy > 0 ? cy / 12700 : 0, alt, runLink);
           } else {
-            // Check for DrawingML Text Box (<w:txbxContent>) inside shape
             const txbx = findAll(ch, "txbxContent")[0];
             if (txbx) {
               const boxText = getTextContent(txbx).trim();
@@ -971,7 +1027,7 @@ export function buildDocModel(
                   kind: "text",
                   text: boxText,
                   style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
-                  link: effectiveLink,
+                  link: runLink,
                 });
               }
             }
@@ -1004,17 +1060,16 @@ export function buildDocModel(
           let link: DocLink | undefined = inheritedLink;
           if (parsed) {
             if (parsed.kind === "HYPERLINK") {
-              link = parsed.flags.includes("\\l")
-                ? { kind: "internal", anchor: parsed.target, fieldKind: "HYPERLINK" }
+              link = parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor)
+                ? { kind: "internal", anchor: parsed.anchor ?? parsed.target, fieldKind: "HYPERLINK" }
                 : { kind: "external", url: parsed.target, fieldKind: "HYPERLINK" };
-            } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF") && parsed.target) {
+            } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") && parsed.target) {
               link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
             }
           }
-          const prevField = fieldState;
-          fieldState = { phase: "result", instr, link, fieldKind: parsed?.kind, fieldTarget: parsed?.target };
+          fieldStack.push({ phase: "result", instr, link, fieldKind: parsed?.kind, fieldTarget: parsed?.target });
           walkParaChildren(ch, link);
-          fieldState = prevField;
+          fieldStack.pop();
         } else if (ln === "bookmarkStart") {
           const id = getAttr(ch, "w:id") ?? "";
           const name = getAttr(ch, "w:name") ?? "";
@@ -1039,10 +1094,16 @@ export function buildDocModel(
           const txt = extractMathPlainText(ch);
           if (txt) inlines.push({ kind: "math", text: txt });
         } else if (ln === "AlternateContent") {
+          // Prefer modern DrawingML in mc:Choice when it contains usable drawings/runs; fall back to mc:Fallback
           const choice = firstChild(ch, "Choice");
           const fallback = firstChild(ch, "Fallback");
-          if (fallback) walkParaChildren(fallback, inheritedLink);
-          else if (choice) walkParaChildren(choice, inheritedLink);
+          if (choice && (findAll(choice, "drawing").length > 0 || findAll(choice, "r").length > 0)) {
+            walkParaChildren(choice, inheritedLink);
+          } else if (fallback) {
+            walkParaChildren(fallback, inheritedLink);
+          } else if (choice) {
+            walkParaChildren(choice, inheritedLink);
+          }
         }
       }
     };
@@ -1115,8 +1176,40 @@ export function buildDocModel(
     for (const tr of trEls) {
       const trPr = firstChild(tr, "trPr");
       const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
+      const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
+      const gridBefore = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "gridBefore") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "0", 10) || 0);
+      const gridAfter = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "gridAfter") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "0", 10) || 0);
       const rowCells: TableCellModel[] = [];
       let colIdx = 0;
+
+      const makeSpacerCell = (span: number, startCol: number): TableCellModel => {
+        let w = 0;
+        for (let k = 0; k < span; k++) w += colWidthsPt[startCol + k] ?? 60;
+        return {
+          colSpan: span,
+          rowSpan: 1,
+          skipped: false,
+          widthPt: w,
+          bgColor: null,
+          borders: {
+            top: { style: "none", widthPt: 0, color: "transparent" },
+            bottom: { style: "none", widthPt: 0, color: "transparent" },
+            left: { style: "none", widthPt: 0, color: "transparent" },
+            right: { style: "none", widthPt: 0, color: "transparent" },
+          },
+          vAlign: "top",
+          padTopPt: 0,
+          padBottomPt: 0,
+          padLeftPt: 0,
+          padRightPt: 0,
+          blocks: [],
+        };
+      };
+
+      if (gridBefore > 0) {
+        rowCells.push(makeSpacerCell(gridBefore, colIdx));
+        colIdx += gridBefore;
+      }
 
       for (const tc of childElements(tr, "tc")) {
         const tcPr = firstChild(tc, "tcPr");
@@ -1130,9 +1223,18 @@ export function buildDocModel(
           widthPt += colWidthsPt[colIdx + k] ?? 90;
         }
         const tcW = tcPr ? firstChild(tcPr, "tcW") : undefined;
-        if (tcW && getAttr(tcW, "w:type") !== "pct" && getAttr(tcW, "w:type") !== "auto") {
-          const explicit = twipsToPt(getAttr(tcW, "w:w"), 0);
-          if (explicit > 0) widthPt = explicit;
+        if (tcW) {
+          const tcWType = getAttr(tcW, "w:type");
+          if (tcWType === "pct") {
+            const pctVal = parseFloat(getAttr(tcW, "w:w") ?? "0");
+            if (pctVal > 0 && pctVal <= 5000) {
+              const refTotal = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
+              widthPt = (pctVal / 5000) * refTotal;
+            }
+          } else if (tcWType !== "auto") {
+            const explicit = twipsToPt(getAttr(tcW, "w:w"), 0);
+            if (explicit > 0) widthPt = explicit;
+          }
         }
 
         const shd = tcPr ? firstChild(tcPr, "shd") : undefined;
@@ -1181,7 +1283,12 @@ export function buildDocModel(
         colIdx += colSpan;
       }
 
-      rows.push({ isHeader, cells: rowCells });
+      if (gridAfter > 0) {
+        rowCells.push(makeSpacerCell(gridAfter, colIdx));
+        colIdx += gridAfter;
+      }
+
+      rows.push({ isHeader, cantSplit, cells: rowCells });
     }
 
     const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;

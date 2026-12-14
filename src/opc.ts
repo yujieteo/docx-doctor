@@ -105,14 +105,46 @@ export function resolveOpcTarget(relsPath: string, target: string): string {
 
 export function isLikelyExternalUri(target: string): boolean {
   const t = target.trim();
-  return /^(https?:\/\/|mailto:|ftp:\/\/|ftps:\/\/|tel:|file:\/\/|www\.)/i.test(t);
+  if (!t) return false;
+  if (/^(https?:\/\/|htps?:\/\/|https?:\/(?!\/)|mailto:|ftp:\/\/|ftps:\/\/|tel:|file:\/\/|www\.|\/\/[a-z0-9])/i.test(t)) {
+    return true;
+  }
+  // Bare email address like user@example.com (must not already have a scheme like mailto:)
+  if (/^[^\s@:]+@[^\s@:]+\.[a-z]{2,}$/i.test(t)) return true;
+  // Bare domain with TLD & optional path like doi.org/10.1000/xyz or github.com/foo
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|edu|gov|io|ai|dev|co|uk|de|jp|sg|ch|fr|ca|au|info|app|pdf|html?)(\/|\?|#|$)/i.test(t) && !/\.xml$/i.test(t)) {
+    return true;
+  }
+  // Windows drive path (external file link)
+  if (/^[A-Za-z]:\\/.test(t)) return true;
+  return false;
 }
 
 export function sanitizeExternalUri(raw: string): { uri: string; changed: boolean } {
-  let uri = raw.trim();
-  if (/^www\./i.test(uri)) {
+  // Strip embedded newlines/tabs/leading-trailing whitespace
+  let uri = raw.replace(/[\r\n\t]+/g, "").trim();
+  // Repair common scheme typos
+  if (/^htps:\/\//i.test(uri)) uri = "https://" + uri.slice(7);
+  else if (/^htp:\/\//i.test(uri)) uri = "http://" + uri.slice(6);
+  else if (/^https:\/(?!\/)/i.test(uri)) uri = "https://" + uri.slice(7);
+  else if (/^http:\/(?!\/)/i.test(uri)) uri = "http://" + uri.slice(6);
+  else if (/^https:\/\/\/+/i.test(uri)) uri = "https://" + uri.replace(/^https:\/\/\/+/i, "");
+  else if (/^http:\/\/\/+/i.test(uri)) uri = "http://" + uri.replace(/^http:\/\/\/+/i, "");
+  else if (/^\/\/[a-z0-9]/i.test(uri)) uri = "https:" + uri;
+  else if (/^www\./i.test(uri)) uri = "https://" + uri;
+  else if (/^[^\s@:]+@[^\s@:]+\.[a-z]{2,}$/i.test(uri)) uri = "mailto:" + uri;
+  else if (
+    !/^[a-z][a-z0-9+.-]*:/i.test(uri) &&
+    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|edu|gov|io|ai|dev|co|uk|de|jp|sg|ch|fr|ca|au|info|app)(\/|\?|#|$)/i.test(uri)
+  ) {
     uri = "https://" + uri;
   }
+
+  // Convert backslashes inside http(s) URLs to forward slashes
+  if (/^https?:\/\//i.test(uri) && uri.includes("\\")) {
+    uri = uri.replace(/\\/g, "/");
+  }
+
   // Percent-encode characters illegal in RFC 3986 URIs / Word OOXML relationships
   // without double-encoding existing %XX escapes.
   let out = "";
@@ -139,7 +171,6 @@ export function sanitizeExternalUri(raw: string): { uri: string; changed: boolea
       ch === "[" ||
       ch === "]"
     ) {
-      // Preserve IPv6 brackets in host? Only if immediately after ://
       if ((ch === "[" || ch === "]") && /^https?:\/\/\[[0-9a-fA-F:]+\]/.test(uri)) {
         out += ch;
       } else {

@@ -438,6 +438,8 @@ button.active {
 .doc-commented { background: rgba(254, 243, 199, 0.55); border-bottom: 1px dashed #d97706; }
 .doc-math { font-family: Georgia, serif; font-style: italic; background: #f8fafc; padding: 1px 4px; border-radius: 3px; }
 .doc-table { width: 100%; }
+.doc-img-placeholder { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1.5px dashed #94a3b8; background: #f8fafc; color: #475569; border-radius: 6px; padding: 8px 12px; font-size: 9pt; text-align: center; vertical-align: middle; max-width: 100%; }
+.doc-img-placeholder strong { font-size: 9.5pt; color: #1e3a5f; }
 .doc-notes-title { font-weight: 700; font-size: 11pt; color: #334155; border-bottom: 1px solid #cbd5e1; padding-bottom: 4pt; margin-bottom: 8pt; }
 .doc-note-item { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6pt; font-size: 9.5pt; }
 .doc-note-body { flex: 1; }
@@ -2293,12 +2295,45 @@ button.active {
   }
   function isLikelyExternalUri(target) {
     const t = target.trim();
-    return /^(https?:\/\/|mailto:|ftp:\/\/|ftps:\/\/|tel:|file:\/\/|www\.)/i.test(t);
+    if (!t)
+      return false;
+    if (/^(https?:\/\/|htps?:\/\/|https?:\/(?!\/)|mailto:|ftp:\/\/|ftps:\/\/|tel:|file:\/\/|www\.|\/\/[a-z0-9])/i.test(t)) {
+      return true;
+    }
+    if (/^[^\s@:]+@[^\s@:]+\.[a-z]{2,}$/i.test(t))
+      return true;
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|edu|gov|io|ai|dev|co|uk|de|jp|sg|ch|fr|ca|au|info|app|pdf|html?)(\/|\?|#|$)/i.test(t) && !/\.xml$/i.test(t)) {
+      return true;
+    }
+    if (/^[A-Za-z]:\\/.test(t))
+      return true;
+    return false;
   }
   function sanitizeExternalUri(raw) {
-    let uri = raw.trim();
-    if (/^www\./i.test(uri)) {
+    let uri = raw.replace(/[\r\n\t]+/g, "").trim();
+    if (/^htps:\/\//i.test(uri))
+      uri = "https://" + uri.slice(7);
+    else if (/^htp:\/\//i.test(uri))
+      uri = "http://" + uri.slice(6);
+    else if (/^https:\/(?!\/)/i.test(uri))
+      uri = "https://" + uri.slice(7);
+    else if (/^http:\/(?!\/)/i.test(uri))
+      uri = "http://" + uri.slice(6);
+    else if (/^https:\/\/\/+/i.test(uri))
+      uri = "https://" + uri.replace(/^https:\/\/\/+/i, "");
+    else if (/^http:\/\/\/+/i.test(uri))
+      uri = "http://" + uri.replace(/^http:\/\/\/+/i, "");
+    else if (/^\/\/[a-z0-9]/i.test(uri))
+      uri = "https:" + uri;
+    else if (/^www\./i.test(uri))
       uri = "https://" + uri;
+    else if (/^[^\s@:]+@[^\s@:]+\.[a-z]{2,}$/i.test(uri))
+      uri = "mailto:" + uri;
+    else if (!/^[a-z][a-z0-9+.-]*:/i.test(uri) && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|edu|gov|io|ai|dev|co|uk|de|jp|sg|ch|fr|ca|au|info|app)(\/|\?|#|$)/i.test(uri)) {
+      uri = "https://" + uri;
+    }
+    if (/^https?:\/\//i.test(uri) && uri.includes("\\")) {
+      uri = uri.replace(/\\/g, "/");
     }
     let out = "";
     for (let i = 0;i < uri.length; i++) {
@@ -2622,6 +2657,315 @@ button.active {
     };
   }
 
+  // src/media.ts
+  var PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+  var PNG_IEND_CHUNK = new Uint8Array([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
+  function extMatchesFormat(path, fmt) {
+    const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+    if (fmt === "jpeg")
+      return ext === "jpg" || ext === "jpeg" || ext === "jfif";
+    if (fmt === "tiff")
+      return ext === "tif" || ext === "tiff";
+    return ext === fmt;
+  }
+  function inspectAndRepairMedia(bytes) {
+    if (!bytes || bytes.length < 4) {
+      return {
+        format: "unknown",
+        mime: "application/octet-stream",
+        width: 0,
+        height: 0,
+        valid: false,
+        browserRenderable: false,
+        errorReason: `Media binary is empty or too short (${bytes?.length ?? 0} bytes).`
+      };
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length >= 8 && PNG_SIG.every((b, i) => bytes[i] === b)) {
+      if (bytes.length < 24) {
+        return {
+          format: "png",
+          mime: "image/png",
+          width: 0,
+          height: 0,
+          valid: false,
+          browserRenderable: false,
+          errorReason: "PNG file truncated before IHDR header."
+        };
+      }
+      const ihdrType = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      const w = view.getUint32(16, false);
+      const h = view.getUint32(20, false);
+      if (ihdrType !== "IHDR" || w <= 0 || h <= 0 || w > 50000 || h > 50000) {
+        return {
+          format: "png",
+          mime: "image/png",
+          width: 0,
+          height: 0,
+          valid: false,
+          browserRenderable: false,
+          errorReason: `Corrupt PNG IHDR chunk (type='${ihdrType}', dims=${w}x${h}).`
+        };
+      }
+      let pos = 8;
+      let hasIdat = false;
+      let hasIend = false;
+      let lastValidEnd = 8;
+      while (pos + 12 <= bytes.length) {
+        const chunkLen = view.getUint32(pos, false);
+        const chunkType = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+        const chunkEnd = pos + 12 + chunkLen;
+        if (chunkEnd > bytes.length) {
+          break;
+        }
+        if (chunkType === "IDAT")
+          hasIdat = true;
+        if (chunkType === "IEND") {
+          hasIend = true;
+          lastValidEnd = chunkEnd;
+          break;
+        }
+        lastValidEnd = chunkEnd;
+        pos = chunkEnd;
+      }
+      if (!hasIdat) {
+        return {
+          format: "png",
+          mime: "image/png",
+          width: w,
+          height: h,
+          valid: false,
+          browserRenderable: false,
+          errorReason: "PNG contains no readable IDAT image data chunk."
+        };
+      }
+      if (!hasIend) {
+        const salvaged = new Uint8Array(lastValidEnd + PNG_IEND_CHUNK.length);
+        salvaged.set(bytes.subarray(0, lastValidEnd), 0);
+        salvaged.set(PNG_IEND_CHUNK, lastValidEnd);
+        return {
+          format: "png",
+          mime: "image/png",
+          width: w,
+          height: h,
+          valid: true,
+          browserRenderable: true,
+          repairedBytes: salvaged,
+          repairNote: "PNG was truncated without an IEND chunk; appended canonical IEND terminator."
+        };
+      }
+      return {
+        format: "png",
+        mime: "image/png",
+        width: w,
+        height: h,
+        valid: true,
+        browserRenderable: true
+      };
+    }
+    if (bytes[0] === 255 && bytes[1] === 216) {
+      let off = 2;
+      let width = 0;
+      let height = 0;
+      let components = 3;
+      let progressive = false;
+      let hasSos = false;
+      let hasEoi = false;
+      while (off + 1 < bytes.length) {
+        if (bytes[off] !== 255) {
+          off++;
+          continue;
+        }
+        while (off < bytes.length && bytes[off] === 255)
+          off++;
+        if (off >= bytes.length)
+          break;
+        const marker = bytes[off++];
+        if (marker === 217) {
+          hasEoi = true;
+          break;
+        }
+        if (marker === 216 || marker === 1 || marker >= 208 && marker <= 215)
+          continue;
+        if (off + 2 > bytes.length)
+          break;
+        const segLen = view.getUint16(off, false);
+        if (marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207) {
+          if (marker === 194 || marker === 198 || marker === 202 || marker === 206) {
+            progressive = true;
+          }
+          if (off + 8 <= bytes.length) {
+            height = view.getUint16(off + 3, false);
+            width = view.getUint16(off + 5, false);
+            components = bytes[off + 7];
+          }
+        } else if (marker === 218) {
+          hasSos = true;
+          for (let k = bytes.length - 2;k >= off; k--) {
+            if (bytes[k] === 255 && bytes[k + 1] === 217) {
+              hasEoi = true;
+              break;
+            }
+          }
+          break;
+        }
+        if (segLen < 2)
+          break;
+        off += segLen;
+      }
+      if (width <= 0 || height <= 0 || !hasSos) {
+        return {
+          format: "jpeg",
+          mime: "image/jpeg",
+          width,
+          height,
+          valid: false,
+          browserRenderable: false,
+          errorReason: `Corrupt or incomplete JPEG stream (dims=${width}x${height}, hasSOS=${hasSos}).`
+        };
+      }
+      if (!hasEoi) {
+        const salvaged = new Uint8Array(bytes.length + 2);
+        salvaged.set(bytes, 0);
+        salvaged[bytes.length] = 255;
+        salvaged[bytes.length + 1] = 217;
+        return {
+          format: "jpeg",
+          mime: "image/jpeg",
+          width,
+          height,
+          valid: true,
+          browserRenderable: true,
+          jpegComponents: components,
+          jpegProgressive: progressive,
+          repairedBytes: salvaged,
+          repairNote: "Truncated JPEG was missing End-Of-Image (0xFFD9) marker; appended EOI marker."
+        };
+      }
+      return {
+        format: "jpeg",
+        mime: "image/jpeg",
+        width,
+        height,
+        valid: true,
+        browserRenderable: true,
+        jpegComponents: components,
+        jpegProgressive: progressive
+      };
+    }
+    if (bytes.length >= 10 && bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70) {
+      const w = view.getUint16(6, true);
+      const h = view.getUint16(8, true);
+      return {
+        format: "gif",
+        mime: "image/gif",
+        width: w,
+        height: h,
+        valid: w > 0 && h > 0,
+        browserRenderable: w > 0 && h > 0,
+        errorReason: w > 0 && h > 0 ? undefined : "Invalid GIF dimensions."
+      };
+    }
+    if (bytes.length >= 30 && bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80) {
+      let w = 0;
+      let h = 0;
+      const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      if (chunk === "VP8X" && bytes.length >= 30) {
+        w = 1 + (bytes[24] | bytes[25] << 8 | bytes[26] << 16);
+        h = 1 + (bytes[27] | bytes[28] << 8 | bytes[29] << 16);
+      } else if (chunk === "VP8 " && bytes.length >= 30) {
+        w = view.getUint16(26, true) & 16383;
+        h = view.getUint16(28, true) & 16383;
+      } else if (chunk === "VP8L" && bytes.length >= 25) {
+        const bits = view.getUint32(21, true);
+        w = (bits & 16383) + 1;
+        h = (bits >> 14 & 16383) + 1;
+      }
+      return {
+        format: "webp",
+        mime: "image/webp",
+        width: w || 300,
+        height: h || 200,
+        valid: true,
+        browserRenderable: true
+      };
+    }
+    if (bytes.length >= 26 && bytes[0] === 66 && bytes[1] === 77) {
+      const w = Math.abs(view.getInt32(18, true));
+      const h = Math.abs(view.getInt32(22, true));
+      return {
+        format: "bmp",
+        mime: "image/bmp",
+        width: w,
+        height: h,
+        valid: w > 0 && h > 0 && w < 50000 && h < 50000,
+        browserRenderable: w > 0 && h > 0,
+        errorReason: w > 0 && h > 0 ? undefined : "Invalid BMP dimensions."
+      };
+    }
+    if (bytes.length >= 44 && view.getUint32(0, true) === 1 && bytes[40] === 32 && bytes[41] === 69 && bytes[42] === 77 && bytes[43] === 70) {
+      const left = view.getInt32(8, true);
+      const top = view.getInt32(12, true);
+      const right = view.getInt32(16, true);
+      const bottom = view.getInt32(20, true);
+      const w = Math.max(1, Math.abs(right - left));
+      const h = Math.max(1, Math.abs(bottom - top));
+      return {
+        format: "emf",
+        mime: "image/x-emf",
+        width: w,
+        height: h,
+        valid: true,
+        browserRenderable: false
+      };
+    }
+    if (bytes.length >= 22 && bytes[0] === 215 && bytes[1] === 205 && bytes[2] === 198 && bytes[3] === 154 || bytes.length >= 18 && bytes[0] === 1 && bytes[1] === 0 && bytes[2] === 9 && bytes[3] === 0) {
+      return {
+        format: "wmf",
+        mime: "image/x-wmf",
+        width: 300,
+        height: 200,
+        valid: true,
+        browserRenderable: false
+      };
+    }
+    if (bytes[0] === 73 && bytes[1] === 73 && bytes[2] === 42 && bytes[3] === 0 || bytes[0] === 77 && bytes[1] === 77 && bytes[2] === 0 && bytes[3] === 42) {
+      return {
+        format: "tiff",
+        mime: "image/tiff",
+        width: 300,
+        height: 200,
+        valid: true,
+        browserRenderable: false
+      };
+    }
+    const headText = decodeUtf8(bytes.subarray(0, Math.min(512, bytes.length))).trimStart();
+    if (headText.startsWith("<svg") || headText.startsWith("<?xml") && headText.includes("<svg")) {
+      const wm = /\bwidth=["'](\d+(?:\.\d+)?)/i.exec(headText);
+      const hm = /\bheight=["'](\d+(?:\.\d+)?)/i.exec(headText);
+      const vbm = /\bviewBox=["'][\d.\s-]+?\s+[\d.\s-]+?\s+([\d.]+)\s+([\d.]+)/i.exec(headText);
+      const w = Math.round(parseFloat(wm?.[1] ?? vbm?.[1] ?? "300")) || 300;
+      const h = Math.round(parseFloat(hm?.[1] ?? vbm?.[2] ?? "200")) || 200;
+      return {
+        format: "svg",
+        mime: "image/svg+xml",
+        width: w,
+        height: h,
+        valid: true,
+        browserRenderable: true
+      };
+    }
+    return {
+      format: "unknown",
+      mime: "application/octet-stream",
+      width: 0,
+      height: 0,
+      valid: false,
+      browserRenderable: false,
+      errorReason: "Unrecognized or corrupted binary media header."
+    };
+  }
+
   // src/wml-repair.ts
   var ORDER_PPR = [
     "pStyle",
@@ -2786,56 +3130,9 @@ button.active {
     darkgreen: "006400"
   };
   function inspectImageDimensions(bytes) {
-    if (bytes.length < 16)
-      return null;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (bytes.length >= 24 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71) {
-      const w = view.getUint32(16, false);
-      const h = view.getUint32(20, false);
-      if (w > 0 && h > 0 && w < 50000 && h < 50000)
-        return { width: w, height: h };
-    }
-    if (bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70) {
-      const w = view.getUint16(6, true);
-      const h = view.getUint16(8, true);
-      if (w > 0 && h > 0)
-        return { width: w, height: h };
-    }
-    if (bytes.length >= 26 && bytes[0] === 66 && bytes[1] === 77) {
-      const w = Math.abs(view.getInt32(18, true));
-      const h = Math.abs(view.getInt32(22, true));
-      if (w > 0 && h > 0 && w < 50000 && h < 50000)
-        return { width: w, height: h };
-    }
-    if (bytes[0] === 255 && bytes[1] === 216) {
-      let off = 2;
-      while (off + 4 < bytes.length) {
-        if (bytes[off] !== 255)
-          break;
-        while (off < bytes.length && bytes[off] === 255)
-          off++;
-        if (off >= bytes.length)
-          break;
-        const marker = bytes[off++];
-        if (marker === 216 || marker === 217 || marker >= 208 && marker <= 215)
-          continue;
-        if (off + 2 > bytes.length)
-          break;
-        const segLen = view.getUint16(off, false);
-        if (marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207) {
-          if (off + 7 <= bytes.length) {
-            const h = view.getUint16(off + 3, false);
-            const w = view.getUint16(off + 5, false);
-            if (w > 0 && h > 0)
-              return { width: w, height: h };
-          }
-          break;
-        }
-        if (segLen < 2)
-          break;
-        off += segLen;
-      }
-    }
+    const info = inspectAndRepairMedia(bytes);
+    if (info.width > 0 && info.height > 0)
+      return { width: info.width, height: info.height };
     return null;
   }
   function normalizeBookmarkKey(s) {
@@ -2935,7 +3232,35 @@ button.active {
         pushDiag("error", "wml", `ECMA-376 Part 1 (${parent.name}/${prName})`, part, `<w:${prName}> was not the first child of <${parent.name}> (violates XSD sequence).`, `Moved <w:${prName}> to first child position of <${parent.name}>.`);
       }
     };
+    const mediaInfo = new Map;
+    const corruptMediaPaths = new Set;
+    for (const [partName, bytes] of entries.entries()) {
+      if (!/^word\/media\//i.test(partName))
+        continue;
+      const insp = inspectAndRepairMedia(bytes);
+      if (insp.repairedBytes) {
+        entries.set(partName, insp.repairedBytes);
+        pushDiag("error", "media", "Binary Image Forensics", partName, insp.repairNote, `Repaired binary image payload (${bytes.length} -> ${insp.repairedBytes.length} bytes).`);
+      }
+      if (!insp.valid) {
+        corruptMediaPaths.add(partName);
+        pushDiag("critical", "media", "Binary Image Forensics", partName, `Embedded media '${partName}' is corrupted or unreadable: ${insp.errorReason}`, "Marked media unreadable; referencing drawings will be safely replaced to prevent Word/PDF crashes.");
+      } else {
+        if (insp.format !== "unknown" && !extMatchesFormat(partName, insp.format)) {
+          const pn = "/" + partName;
+          if (opc.contentTypes.overrides.get(pn) !== insp.mime) {
+            opc.contentTypes.overrides.set(pn, insp.mime);
+            pushDiag("warning", "media", "ECMA-376 Part 2 §10.1.2 / Media MIME", partName, `File extension of '${partName}' disagrees with actual binary signature (${insp.format.toUpperCase()} / ${insp.mime}).`, `Added explicit [Content_Types].xml <Override PartName="${pn}" ContentType="${insp.mime}"/> and used sniffed MIME for rendering & PDF.`);
+          }
+        }
+        if (!insp.browserRenderable) {
+          pushDiag("info", "media", "OOXML Legacy Vector Media", partName, `Media '${partName}' is legacy ${insp.format.toUpperCase()} format (${insp.width}×${insp.height}); preserved losslessly in fixed .docx.`, "Rendered informative vector placeholder box in HTML/PDF where no raster fallback is present.");
+        }
+      }
+      mediaInfo.set(partName, insp);
+    }
     const validStyleIds = new Map;
+    const validStyleIdSet = new Set;
     const styleHeadingLevel = new Map;
     const stylesDoc = opc.xmlDocs.get("word/styles.xml");
     if (stylesDoc) {
@@ -2945,6 +3270,7 @@ button.active {
         const sid = getAttr(st, "w:styleId");
         if (sid) {
           validStyleIds.set(sid.toLowerCase(), sid);
+          validStyleIdSet.add(sid);
           styleById.set(sid, st);
           const nameEl = firstChild(st, "name");
           const sName = nameEl ? getAttr(nameEl, "w:val") ?? "" : "";
@@ -3100,8 +3426,12 @@ button.active {
       }
       numDoc.children = [...others, ...dedupAbstract, ...dedupNums];
     }
+    const coreMeta = { title: "", author: "", subject: "" };
     const coreDoc = opc.xmlDocs.get("docProps/core.xml");
     if (coreDoc) {
+      coreMeta.title = getTextContent(firstChild(coreDoc, "title") ?? makeElement("x")).trim();
+      coreMeta.author = getTextContent(firstChild(coreDoc, "creator") ?? makeElement("x")).trim();
+      coreMeta.subject = getTextContent(firstChild(coreDoc, "subject") ?? makeElement("x")).trim();
       for (const tag of ["created", "modified"]) {
         const el = firstChild(coreDoc, tag);
         if (el) {
@@ -3130,7 +3460,6 @@ button.active {
       const doc = opc.xmlDocs.get(partPath);
       if (!doc)
         return;
-      const items = childElements(doc, itemTag);
       const seenIds = new Set;
       const keptItems = [];
       for (const ch of doc.children) {
@@ -3196,10 +3525,26 @@ button.active {
         storyParts.push(partName);
       }
     }
-    const bookmarks = [];
-    const hyperlinks = [];
-    const crossRefs = [];
-    const headingAnchors = new Map;
+    let maxContentCxEmu = 5943600;
+    let maxContentCyEmu = 8229600;
+    const mainDocPre = opc.xmlDocs.get(opc.mainDocumentPath);
+    if (mainDocPre) {
+      const sp = findAll(mainDocPre, "sectPr").pop();
+      if (sp) {
+        const pgSz = firstChild(sp, "pgSz");
+        const pgMar = firstChild(sp, "pgMar");
+        const pw = parseInt(pgSz ? getAttr(pgSz, "w:w") ?? "12240" : "12240", 10) || 12240;
+        const ph = parseInt(pgSz ? getAttr(pgSz, "w:h") ?? "15840" : "15840", 10) || 15840;
+        const ml = parseInt(pgMar ? getAttr(pgMar, "w:left") ?? "1440" : "1440", 10) || 1440;
+        const mr = parseInt(pgMar ? getAttr(pgMar, "w:right") ?? "1440" : "1440", 10) || 1440;
+        const mt = parseInt(pgMar ? getAttr(pgMar, "w:top") ?? "1440" : "1440", 10) || 1440;
+        const mb = parseInt(pgMar ? getAttr(pgMar, "w:bottom") ?? "1440" : "1440", 10) || 1440;
+        const cw = Math.max(2880, pw - ml - mr) * 635;
+        const ch = Math.max(2880, ph - mt - mb) * 635;
+        maxContentCxEmu = cw;
+        maxContentCyEmu = ch;
+      }
+    }
     const getRelsForPart = (partPath) => {
       const rp = relsPathForPart(partPath);
       let list = opc.rels.get(rp);
@@ -3209,6 +3554,27 @@ button.active {
       }
       return list;
     };
+    const bookmarks = [];
+    const hyperlinks = [];
+    const crossRefs = [];
+    const headingAnchors = new Map;
+    const globalBmByName = new Map;
+    const globalBmByNorm = new Map;
+    const globalHeadings = [];
+    const globalHeadingsByNorm = new Map;
+    const globalCaptions = [];
+    const globalRenamedBmNames = new Map;
+    const globalUsedBmIds = new Set;
+    const globalParagraphOrder = new Map;
+    let nextGlobalBmId = 0;
+    const allocGlobalBmId = () => {
+      while (globalUsedBmIds.has(String(nextGlobalBmId)))
+        nextGlobalBmId++;
+      const s = String(nextGlobalBmId++);
+      globalUsedBmIds.add(s);
+      return s;
+    };
+    const seqCounters = new Map;
     const repairContainerBlocks = (container, part, isMainBody) => {
       if (isMainBody) {
         const sectPrIndices = [];
@@ -3218,7 +3584,6 @@ button.active {
           }
         });
         if (sectPrIndices.length > 0) {
-          const lastIdx = sectPrIndices[sectPrIndices.length - 1];
           if (sectPrIndices.length > 1) {
             for (let k = sectPrIndices.length - 2;k >= 0; k--) {
               const idx = sectPrIndices[k];
@@ -3276,12 +3641,13 @@ button.active {
           const tblW = firstChild(tblPr, "tblW");
           if (tblW) {
             const wVal = parseInt(getAttr(tblW, "w:w") ?? "0", 10);
-            if (Number.isNaN(wVal) || wVal < 0) {
-              tblW.attrs.set("w:w", "0");
-              tblW.attrs.set("w:type", "auto");
-              pushDiag("error", "wml", "ECMA-376 §17.4.64", part, "Negative or invalid <w:tblW> width.", "Reset <w:tblW> to auto.");
+            const wType = getAttr(tblW, "w:type");
+            if (Number.isNaN(wVal) || wVal < 0 || wType === "pct" && wVal > 5000) {
+              tblW.attrs.set("w:w", wType === "pct" ? "5000" : "0");
+              tblW.attrs.set("w:type", wType === "pct" ? "pct" : "auto");
+              pushDiag("error", "wml", "ECMA-376 §17.4.64", part, `Invalid <w:tblW w:w="${wVal}" w:type="${wType ?? ""}"/>.`, "Normalized table width.");
             }
-            if (!getAttr(tblW, "w:type")) {
+            if (!wType) {
               tblW.attrs.set("w:type", wVal === 0 ? "auto" : "dxa");
             }
           }
@@ -3289,6 +3655,43 @@ button.active {
         const rows = childElements(tbl, "tr");
         let maxCols = 0;
         rows.forEach((tr, rowIdx) => {
+          const rawCells = childElements(tr, "tc");
+          if (rawCells.length > 0 && rawCells.some((tc) => firstChild(firstChild(tc, "tcPr") ?? makeElement("x"), "hMerge"))) {
+            const mergedCells = [];
+            let convertedCount = 0;
+            for (const tc of rawCells) {
+              const tcPr = firstChild(tc, "tcPr");
+              const hm = tcPr ? firstChild(tcPr, "hMerge") : undefined;
+              if (hm) {
+                const hmVal = (getAttr(hm, "w:val") ?? "continue").toLowerCase();
+                tcPr.children = tcPr.children.filter((c) => c !== hm);
+                if (hmVal !== "restart" && mergedCells.length > 0) {
+                  const prevTc = mergedCells[mergedCells.length - 1];
+                  let prevPr = firstChild(prevTc, "tcPr");
+                  if (!prevPr) {
+                    prevPr = makeElement("w:tcPr");
+                    prevTc.children.unshift(prevPr);
+                  }
+                  let gs = firstChild(prevPr, "gridSpan");
+                  const prevSpan = gs ? parseInt(getAttr(gs, "w:val") ?? "1", 10) || 1 : 1;
+                  if (!gs) {
+                    gs = makeElement("w:gridSpan", { "w:val": String(prevSpan + 1) });
+                    prevPr.children.push(gs);
+                  } else {
+                    gs.attrs.set("w:val", String(prevSpan + 1));
+                  }
+                  convertedCount++;
+                  continue;
+                }
+              }
+              mergedCells.push(tc);
+            }
+            if (convertedCount > 0) {
+              const nonTc = tr.children.filter((c) => !(c.kind === "element" && localName(c.name) === "tc"));
+              tr.children = [...nonTc, ...mergedCells];
+              pushDiag("warning", "wml", "ECMA-376 §17.4.22 (w:hMerge)", part, `Row ${rowIdx + 1} used deprecated <w:hMerge> horizontal merges (${convertedCount} continuation cell(s)).`, "Converted legacy <w:hMerge> sequence to canonical <w:gridSpan>.");
+            }
+          }
           const cells = childElements(tr, "tc");
           if (cells.length === 0) {
             const emptyTc = makeElement("w:tc", {}, [makeElement("w:p")]);
@@ -3296,7 +3699,10 @@ button.active {
             cells.push(emptyTc);
             pushDiag("critical", "wml", "ECMA-376 §17.4.79", part, `Table row ${rowIdx + 1} contained zero <w:tc> cells (invalid OOXML).`, "Inserted valid empty <w:tc><w:p/></w:tc>.");
           }
-          let rowCols = 0;
+          const trPr = firstChild(tr, "trPr");
+          const gridBefore = Math.max(0, parseInt(getAttr(firstChild(trPr ?? makeElement("x"), "gridBefore") ?? makeElement("x"), "w:val") ?? "0", 10) || 0);
+          const gridAfter = Math.max(0, parseInt(getAttr(firstChild(trPr ?? makeElement("x"), "gridAfter") ?? makeElement("x"), "w:val") ?? "0", 10) || 0);
+          let rowCols = gridBefore + gridAfter;
           for (const tc of cells) {
             normalizePrPosition(tc, "tcPr", part);
             const tcPr = firstChild(tc, "tcPr");
@@ -3310,7 +3716,7 @@ button.active {
                   const fixed = Math.max(1, Math.min(63, Number.isNaN(sv) ? 1 : sv));
                   gs.attrs.set("w:val", String(fixed));
                   span = fixed;
-                  pushDiag("error", "wml", "ECMA-376 §17.4.17", part, `Invalid cell <w:gridSpan w:val="${getAttr(gs, "w:val")}"/>.`, `Clamped gridSpan to ${fixed}.`);
+                  pushDiag("error", "wml", "ECMA-376 §17.4.17", part, `Invalid cell <w:gridSpan w:val="${sv}"/>.`, `Clamped gridSpan to ${fixed}.`);
                 } else {
                   span = sv;
                 }
@@ -3326,10 +3732,11 @@ button.active {
               const tcW = firstChild(tcPr, "tcW");
               if (tcW) {
                 const wv = parseInt(getAttr(tcW, "w:w") ?? "0", 10);
-                if (Number.isNaN(wv) || wv < 0) {
-                  tcW.attrs.set("w:w", "2400");
-                  tcW.attrs.set("w:type", "dxa");
-                  pushDiag("error", "wml", "ECMA-376 §17.4.72", part, "Negative or invalid <w:tcW> cell width.", "Reset cell width to 2400 dxa.");
+                const wt = getAttr(tcW, "w:type");
+                if (Number.isNaN(wv) || wv < 0 || wt === "pct" && wv > 5000) {
+                  tcW.attrs.set("w:w", wt === "pct" ? "5000" : "2400");
+                  tcW.attrs.set("w:type", wt === "pct" ? "pct" : "dxa");
+                  pushDiag("error", "wml", "ECMA-376 §17.4.72", part, `Invalid <w:tcW w:w="${wv}" w:type="${wt ?? ""}"/> cell width.`, "Normalized cell width.");
                 }
               }
             }
@@ -3350,7 +3757,7 @@ button.active {
         let grid = firstChild(tbl, "tblGrid");
         if (!grid && maxCols > 0) {
           grid = makeElement("w:tblGrid");
-          const colW = Math.max(720, Math.floor(9360 / maxCols));
+          const colW = Math.max(480, Math.floor(9360 / maxCols));
           for (let c = 0;c < maxCols; c++) {
             grid.children.push(makeElement("w:gridCol", { "w:w": String(colW) }));
           }
@@ -3361,7 +3768,7 @@ button.active {
           const cols = childElements(grid, "gridCol");
           if (cols.length < maxCols) {
             const deficit = maxCols - cols.length;
-            const fallbackW = Math.max(720, Math.floor(9360 / maxCols));
+            const fallbackW = Math.max(480, Math.floor(9360 / maxCols));
             for (let i = 0;i < deficit; i++) {
               grid.children.push(makeElement("w:gridCol", { "w:w": String(fallbackW) }));
             }
@@ -3396,6 +3803,7 @@ button.active {
         }
       }
     };
+    let globalParaSeq = 0;
     for (const part of storyParts) {
       const doc = opc.xmlDocs.get(part);
       if (!doc)
@@ -3439,12 +3847,20 @@ button.active {
         }
       }
       const usedDocPrIds = new Set;
+      const usedPicIds = new Set;
       let nextDocPrId = 1;
+      let nextPicId = 1;
       const allocDocPrId = () => {
         while (usedDocPrIds.has(nextDocPrId))
           nextDocPrId++;
         usedDocPrIds.add(nextDocPrId);
         return nextDocPrId++;
+      };
+      const allocPicId = () => {
+        while (usedPicIds.has(nextPicId))
+          nextPicId++;
+        usedPicIds.add(nextPicId);
+        return nextPicId++;
       };
       const sanitizeDrawingsInNode = (parent) => {
         const nextChildren = [];
@@ -3455,29 +3871,64 @@ button.active {
           }
           if (localName(ch.name) === "drawing") {
             const blips = findAll(ch, "blip");
-            let brokenBlipRid = null;
+            let brokenReason = null;
+            let resolvedTargetPath = null;
             let resolvedMediaBytes = null;
             for (const blip of blips) {
               const embed = getAttr(blip, "r:embed");
               if (embed) {
                 const rel = relById.get(embed);
                 if (!rel) {
-                  brokenBlipRid = embed;
+                  brokenReason = `missing relationship '${embed}'`;
                 } else if (!rel.targetMode) {
                   const targetPath = resolveOpcTarget(relsPathForPart(part), rel.target);
                   const bytes = entries.get(targetPath);
                   if (!bytes) {
-                    brokenBlipRid = embed;
+                    brokenReason = `missing package file '${targetPath}'`;
+                  } else if (corruptMediaPaths.has(targetPath)) {
+                    brokenReason = `corrupt/unreadable binary image '${targetPath}'`;
                   } else {
+                    resolvedTargetPath = targetPath;
                     resolvedMediaBytes = bytes;
                   }
                 }
               }
             }
-            if (brokenBlipRid) {
-              pushDiag("critical", "media", "ECMA-376 §20.1.8.13 (a:blip)", part, `<w:drawing> embeds missing image relationship '${brokenBlipRid}'.`, "Removed broken <w:drawing> and inserted descriptive placeholder text run to prevent Word crash.");
-              nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Image unavailable: ${brokenBlipRid}]`)]));
+            if (brokenReason) {
+              pushDiag("critical", "media", "ECMA-376 §20.1.8.13 (a:blip)", part, `<w:drawing> references broken figure (${brokenReason}).`, "Replaced broken <w:drawing> with descriptive placeholder text to prevent Word/PDF crash.");
+              nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
               continue;
+            }
+            for (const anchor of findAll(ch, "anchor")) {
+              const requiredAnchorAttrs = [
+                ["distT", "0"],
+                ["distB", "0"],
+                ["distL", "114300"],
+                ["distR", "114300"],
+                ["simplePos", "0"],
+                ["relativeHeight", "251658240"],
+                ["behindDoc", "0"],
+                ["locked", "0"],
+                ["layoutInCell", "1"],
+                ["allowOverlap", "1"]
+              ];
+              const missingAttrs = [];
+              for (const [k, defVal] of requiredAnchorAttrs) {
+                if (!anchor.attrs.has(k)) {
+                  anchor.attrs.set(k, defVal);
+                  missingAttrs.push(`${k}="${defVal}"`);
+                }
+              }
+              if (missingAttrs.length > 0) {
+                pushDiag("critical", "media", "ECMA-376 §20.4.2.3 (wp:anchor)", part, `Floating figure <wp:anchor> was missing required ECMA-376 attribute(s): ${missingAttrs.join(", ")} (causes Word "unreadable content" error).`, "Populated canonical defaults for all missing <wp:anchor> attributes.");
+              }
+              for (const posOff of findAll(anchor, "posOffset")) {
+                const rawOff = parseInt(getTextContent(posOff).trim(), 10);
+                if (!Number.isNaN(rawOff) && (rawOff < -914400 || rawOff > maxContentCxEmu * 2)) {
+                  posOff.children = [makeText("0")];
+                  pushDiag("warning", "media", "ECMA-376 §20.4.2.12 (wp:posOffset)", part, `Floating figure <wp:posOffset> was far off-page (${rawOff} EMU).`, "Reset off-page coordinate to 0 EMU so figure is visible.");
+                }
+              }
             }
             for (const docPr of findAll(ch, "docPr")) {
               const rawId = getAttr(docPr, "id") ?? "";
@@ -3490,22 +3941,65 @@ button.active {
                 usedDocPrIds.add(numId);
               }
             }
+            const localPicIds = new Set;
+            for (const cNvPr of findAll(ch, "cNvPr")) {
+              const rawId = getAttr(cNvPr, "id") ?? "";
+              const numId = parseInt(rawId, 10);
+              if (!/^\d+$/.test(rawId) || numId < 0 || localPicIds.has(numId)) {
+                const assigned = allocPicId();
+                localPicIds.add(assigned);
+                cNvPr.attrs.set("id", String(assigned));
+                pushDiag("warning", "media", "ECMA-376 §20.2.2.3 (pic:cNvPr)", part, `Duplicate or invalid <pic:cNvPr id="${rawId}"/> inside <w:drawing>.`, `Reassigned unique id="${assigned}".`);
+              } else {
+                localPicIds.add(numId);
+              }
+            }
+            for (const srcRect of findAll(ch, "srcRect")) {
+              const l = parseInt(getAttr(srcRect, "l") ?? "0", 10) || 0;
+              const r = parseInt(getAttr(srcRect, "r") ?? "0", 10) || 0;
+              const t = parseInt(getAttr(srcRect, "t") ?? "0", 10) || 0;
+              const b = parseInt(getAttr(srcRect, "b") ?? "0", 10) || 0;
+              if (l < 0 || r < 0 || t < 0 || b < 0 || l + r >= 95000 || t + b >= 95000) {
+                srcRect.attrs.clear();
+                pushDiag("error", "media", "ECMA-376 §20.1.8.55 (a:srcRect)", part, `Invalid image crop rectangle <a:srcRect l="${l}" r="${r}" t="${t}" b="${b}"/> collapses figure to zero area.`, "Reset invalid crop rectangle to uncropped bounds.");
+              }
+            }
             for (const ext of findAll(ch, "extent")) {
-              const cx = parseInt(getAttr(ext, "cx") ?? "0", 10);
-              const cy = parseInt(getAttr(ext, "cy") ?? "0", 10);
+              let cx = parseInt(getAttr(ext, "cx") ?? "0", 10);
+              let cy = parseInt(getAttr(ext, "cy") ?? "0", 10);
+              const insp = resolvedTargetPath ? mediaInfo.get(resolvedTargetPath) : undefined;
+              const dims = insp && insp.width > 0 && insp.height > 0 ? { width: insp.width, height: insp.height } : resolvedMediaBytes ? inspectImageDimensions(resolvedMediaBytes) : null;
               if (Number.isNaN(cx) || cx <= 0 || Number.isNaN(cy) || cy <= 0) {
-                const dims = resolvedMediaBytes ? inspectImageDimensions(resolvedMediaBytes) : null;
-                let newCx = dims ? dims.width * 9525 : 2857500;
-                let newCy = dims ? dims.height * 9525 : 1905000;
-                const maxCx = 5486400;
-                if (newCx > maxCx) {
-                  const scale = maxCx / newCx;
-                  newCx = Math.round(newCx * scale);
-                  newCy = Math.round(newCy * scale);
+                cx = dims ? dims.width * 9525 : 2857500;
+                cy = dims ? dims.height * 9525 : 1905000;
+                if (cx > maxContentCxEmu) {
+                  const sc = maxContentCxEmu / cx;
+                  cx = Math.round(cx * sc);
+                  cy = Math.round(cy * sc);
                 }
-                ext.attrs.set("cx", String(newCx));
-                ext.attrs.set("cy", String(newCy));
-                pushDiag("error", "media", "ECMA-376 §20.4.2.7 (wp:extent)", part, `Drawing <wp:extent> had invalid dimensions (cx=${cx}, cy=${cy}).`, dims ? `Repaired extent from binary image header (${dims.width}×${dims.height}px -> cx=${newCx}, cy=${newCy} EMU).` : `Repaired extent to safe default (${newCx}×${newCy} EMU).`);
+                ext.attrs.set("cx", String(cx));
+                ext.attrs.set("cy", String(cy));
+                pushDiag("error", "media", "ECMA-376 §20.4.2.7 (wp:extent)", part, `Drawing <wp:extent> had invalid zero/negative dimensions.`, dims ? `Repaired extent from binary image header (${dims.width}×${dims.height}px -> cx=${cx}, cy=${cy} EMU).` : `Repaired extent to safe default (${cx}×${cy} EMU).`);
+              } else if (cx > maxContentCxEmu * 1.05 || cy > maxContentCyEmu * 1.05) {
+                const origCx = cx;
+                const origCy = cy;
+                const scale = Math.min(maxContentCxEmu / cx, maxContentCyEmu / cy);
+                cx = Math.max(91440, Math.round(cx * scale));
+                cy = Math.max(91440, Math.round(cy * scale));
+                ext.attrs.set("cx", String(cx));
+                ext.attrs.set("cy", String(cy));
+                pushDiag("warning", "media", "ECMA-376 §20.4.2.7 (wp:extent)", part, `Oversized figure <wp:extent cx="${origCx}" cy="${origCy}"/> exceeded printable page area (${maxContentCxEmu}×${maxContentCyEmu} EMU).`, `Scaled figure proportionally to fit page bounds (cx=${cx}, cy=${cy} EMU).`);
+              }
+              for (const xfrm of findAll(ch, "xfrm")) {
+                const aExt = firstChild(xfrm, "ext");
+                if (aExt) {
+                  const acx = parseInt(getAttr(aExt, "cx") ?? "0", 10);
+                  const acy = parseInt(getAttr(aExt, "cy") ?? "0", 10);
+                  if (acx <= 0 || acy <= 0 || acx > maxContentCxEmu * 1.05 || acy > maxContentCyEmu * 1.05) {
+                    aExt.attrs.set("cx", String(cx));
+                    aExt.attrs.set("cy", String(cy));
+                  }
+                }
               }
             }
             nextChildren.push(ch);
@@ -3519,9 +4013,13 @@ button.active {
       sanitizeDrawingsInNode(doc);
       for (const vImg of findAll(doc, "imagedata")) {
         const rid = getAttr(vImg, "r:id");
-        if (rid && !relById.has(rid)) {
-          vImg.attrs.delete("r:id");
-          pushDiag("error", "media", "ECMA-376 Part 4 (v:imagedata)", part, `Legacy VML <v:imagedata r:id="${rid}"/> references a missing image relationship.`, "Stripped dangling r:id from VML imagedata.");
+        if (rid) {
+          const rel = relById.get(rid);
+          const targetPath = rel && !rel.targetMode ? resolveOpcTarget(relsPathForPart(part), rel.target) : null;
+          if (!rel || targetPath && (!entries.has(targetPath) || corruptMediaPaths.has(targetPath))) {
+            vImg.attrs.delete("r:id");
+            pushDiag("error", "media", "ECMA-376 Part 4 (v:imagedata)", part, `Legacy VML <v:imagedata r:id="${rid}"/> references a missing or corrupt image.`, "Stripped broken r:id from VML imagedata.");
+          }
         }
       }
       let nextRevId = 1000;
@@ -3535,6 +4033,7 @@ button.active {
       }
       const allParagraphs = findAll(doc, "p");
       for (const p of allParagraphs) {
+        globalParagraphOrder.set(p, globalParaSeq++);
         p.children = p.children.flatMap((ch) => {
           if (ch.kind === "text") {
             if (ch.value.trim().length === 0)
@@ -3549,9 +4048,9 @@ button.active {
         if (pPr) {
           enforceOrder(pPr, ORDER_PPR, part, "ECMA-376 CT_PPr");
           const pStyle = firstChild(pPr, "pStyle");
-          if (pStyle && validStyleIds.size > 0) {
+          if (pStyle && validStyleIdSet.size > 0) {
             const val = getAttr(pStyle, "w:val") ?? "";
-            if (val && !Array.from(validStyleIds.values()).includes(val)) {
+            if (val && !validStyleIdSet.has(val)) {
               const ci = validStyleIds.get(val.toLowerCase());
               if (ci) {
                 pStyle.attrs.set("w:val", ci);
@@ -3643,7 +4142,7 @@ button.active {
                 pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Invalid run color value '${val}'.`, 'Normalized w:color to "auto".');
               } else if (norm !== val) {
                 color.attrs.set("w:val", norm);
-                pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Non-canonical run color '${val}' (e.g. '#' prefix or CSS name).`, `Normalized w:color to '${norm}'.`);
+                pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Non-canonical run color '${val}'.`, `Normalized w:color to '${norm}'.`);
               }
             }
           }
@@ -3731,18 +4230,8 @@ button.active {
         parentNode.children.push(makeElement("w:commentRangeEnd", { "w:id": cid }));
         pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Unclosed <w:commentRangeStart w:id="${cid}"/>.`, `Inserted matching <w:commentRangeEnd w:id="${cid}"/>.`);
       }
-      const usedBmIds = new Set;
-      const usedBmNames = new Map;
-      const renamedBmNames = new Map;
+      const usedBmNamesLocal = new Map;
       const openBookmarks = new Map;
-      let nextBmIdNum = 0;
-      const allocBmId = () => {
-        while (usedBmIds.has(String(nextBmIdNum)))
-          nextBmIdNum++;
-        const s = String(nextBmIdNum++);
-        usedBmIds.add(s);
-        return s;
-      };
       const repairBookmarksWalk = (node) => {
         const next = [];
         for (const ch of node.children) {
@@ -3757,28 +4246,28 @@ button.active {
               }
               const cleanName = bmName.replace(/[^\w.-]/g, "_").slice(0, 40);
               if (cleanName !== bmName) {
-                renamedBmNames.set(bmName, cleanName);
+                globalRenamedBmNames.set(bmName, cleanName);
                 pushDiag("warning", "crossref", "ECMA-376 §17.13.6.2", part, `Bookmark name '${bmName}' contained invalid characters or exceeded 40 chars.`, `Normalized bookmark name to '${cleanName}'.`);
                 bmName = cleanName;
               }
               const lowerName = bmName.toLowerCase();
-              if (usedBmNames.has(lowerName) && bmName !== "_GoBack") {
-                const count = usedBmNames.get(lowerName) + 1;
-                usedBmNames.set(lowerName, count);
+              if (usedBmNamesLocal.has(lowerName) && bmName !== "_GoBack") {
+                const count = usedBmNamesLocal.get(lowerName) + 1;
+                usedBmNamesLocal.set(lowerName, count);
                 const dedupName = `${bmName.slice(0, 36)}_${count}`;
                 pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate bookmark name '${bmName}'.`, `Renamed duplicate bookmark to '${dedupName}'.`);
                 bmName = dedupName;
               } else {
-                usedBmNames.set(lowerName, 1);
+                usedBmNamesLocal.set(lowerName, 1);
               }
               ch.attrs.set("w:name", bmName);
               let newId = rawId;
-              if (!/^\d+$/.test(rawId) || usedBmIds.has(rawId)) {
-                newId = allocBmId();
+              if (!/^\d+$/.test(rawId) || globalUsedBmIds.has(rawId)) {
+                newId = allocGlobalBmId();
                 pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate or invalid bookmark w:id="${rawId}" on '${bmName}'.`, `Reassigned unique bookmark w:id="${newId}".`);
                 ch.attrs.set("w:id", newId);
               } else {
-                usedBmIds.add(newId);
+                globalUsedBmIds.add(newId);
               }
               openBookmarks.set(rawId || newId, { newId, name: bmName, parent: node, startEl: ch });
               next.push(ch);
@@ -3807,10 +4296,10 @@ button.active {
         info.parent.children.push(makeElement("w:bookmarkEnd", { "w:id": info.newId }));
         pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Unclosed <w:bookmarkStart w:id="${info.newId}" w:name="${info.name}"/> missing matching <w:bookmarkEnd>.`, `Inserted closing <w:bookmarkEnd w:id="${info.newId}"/>.`);
       }
-      const bmByName = new Map;
-      const bmByNorm = new Map;
-      const headingsByNorm = new Map;
       const allPsNow = findAll(doc, "p");
+      for (const p of allPsNow) {
+        evaluateSeqFieldsInParagraph(p, seqCounters, part, pushDiag);
+      }
       allPsNow.forEach((p, pIdx) => {
         const pPr = firstChild(p, "pPr");
         const pStyleId = pPr ? getAttr(firstChild(pPr, "pStyle") ?? makeElement("x"), "w:val") : undefined;
@@ -3841,80 +4330,146 @@ button.active {
             id,
             name,
             part,
-            paragraphIndex: pIdx,
+            paragraphIndex: globalParagraphOrder.get(p) ?? pIdx,
             text: spanned,
             isHeading: !!hLevel,
             headingLevel: hLevel
           };
           bookmarks.push(info);
-          bmByName.set(name, info);
-          bmByName.set(name.toLowerCase(), info);
-          bmByNorm.set(normalizeBookmarkKey(name), info);
+          globalBmByName.set(name, info);
+          globalBmByName.set(name.toLowerCase(), info);
+          globalBmByNorm.set(normalizeBookmarkKey(name), info);
         }
         if (hLevel && fullParaText) {
-          if (firstBmName) {
+          if (firstBmName)
             headingAnchors.set(p, firstBmName);
-          }
-          headingsByNorm.set(normalizeBookmarkKey(fullParaText), {
+          const hEntry = { p, part, text: fullParaText, level: hLevel, bmName: firstBmName };
+          globalHeadings.push(hEntry);
+          globalHeadingsByNorm.set(normalizeBookmarkKey(fullParaText), hEntry);
+        }
+        const capMatch = /^(Figure|Fig\.?|Table|Tbl\.?|Equation|Eq\.?|Chart|Listing)\s+(\d+(?:\.\d+)*)\b/i.exec(fullParaText);
+        if (capMatch) {
+          const rawKind = capMatch[1].toLowerCase();
+          const kind = rawKind.startsWith("fig") ? "figure" : rawKind.startsWith("tab") || rawKind.startsWith("tbl") ? "table" : rawKind.startsWith("eq") ? "equation" : rawKind;
+          const number = capMatch[2];
+          globalCaptions.push({
+            kind,
+            number,
+            fullText: fullParaText,
+            labelKey: `${kind}${number.replace(/\./g, "")}`,
             p,
-            text: fullParaText,
-            level: hLevel,
+            part,
             bmName: firstBmName
           });
         }
       });
-      const resolveBookmarkTarget = (rawTarget) => {
-        const t = renamedBmNames.get(rawTarget) ?? rawTarget;
-        const exact = bmByName.get(t);
-        if (exact)
-          return { info: exact, repairedName: t !== rawTarget ? t : undefined };
-        const ci = bmByName.get(t.toLowerCase());
-        if (ci)
-          return { info: ci, repairedName: ci.name };
-        const norm = normalizeBookmarkKey(t);
-        const normHit = bmByNorm.get(norm);
-        if (normHit)
-          return { info: normHit, repairedName: normHit.name };
-        const stripped = norm.replace(/^(sec|section|ch|chapter|ref|heading|h|bm|toc)/, "");
-        for (const [hNorm, hObj] of headingsByNorm.entries()) {
-          if (hNorm === norm || stripped.length >= 3 && (hNorm.includes(stripped) || stripped.includes(hNorm))) {
-            if (hObj.bmName && bmByName.has(hObj.bmName)) {
-              return { info: bmByName.get(hObj.bmName), repairedName: hObj.bmName };
-            }
-            const newId = allocBmId();
-            const newName = t.replace(/[^\w.-]/g, "_").slice(0, 40) || `bm_${newId}`;
-            const startEl = makeElement("w:bookmarkStart", { "w:id": newId, "w:name": newName });
-            const endEl = makeElement("w:bookmarkEnd", { "w:id": newId });
-            const insertPos = hObj.p.children.length > 0 && hObj.p.children[0].kind === "element" && localName(hObj.p.children[0].name) === "pPr" ? 1 : 0;
-            hObj.p.children.splice(insertPos, 0, startEl);
-            hObj.p.children.push(endEl);
-            hObj.bmName = newName;
-            headingAnchors.set(hObj.p, newName);
-            const created = {
-              id: newId,
-              name: newName,
-              part,
-              paragraphIndex: -1,
-              text: hObj.text,
-              isHeading: true,
-              headingLevel: hObj.level
-            };
-            bookmarks.push(created);
-            bmByName.set(newName, created);
-            bmByName.set(newName.toLowerCase(), created);
-            bmByNorm.set(normalizeBookmarkKey(newName), created);
-            return { info: created, repairedName: newName, createdOnHeading: true };
-          }
-        }
-        if (norm.length >= 3) {
-          for (const [k, info] of bmByNorm.entries()) {
-            if (k.includes(norm) || norm.includes(k)) {
-              return { info, repairedName: info.name };
-            }
-          }
-        }
-        return { info: null };
+    }
+    const attachBookmarkToParagraph = (p, part, desiredName, text, isHeading, headingLevel) => {
+      const newId = allocGlobalBmId();
+      const newName = desiredName.replace(/[^\w.-]/g, "_").slice(0, 40) || `bm_${newId}`;
+      const startEl = makeElement("w:bookmarkStart", { "w:id": newId, "w:name": newName });
+      const endEl = makeElement("w:bookmarkEnd", { "w:id": newId });
+      const insertPos = p.children.length > 0 && p.children[0].kind === "element" && localName(p.children[0].name) === "pPr" ? 1 : 0;
+      p.children.splice(insertPos, 0, startEl);
+      p.children.push(endEl);
+      if (isHeading)
+        headingAnchors.set(p, newName);
+      const created = {
+        id: newId,
+        name: newName,
+        part,
+        paragraphIndex: globalParagraphOrder.get(p) ?? -1,
+        text,
+        isHeading,
+        headingLevel
       };
+      bookmarks.push(created);
+      globalBmByName.set(newName, created);
+      globalBmByName.set(newName.toLowerCase(), created);
+      globalBmByNorm.set(normalizeBookmarkKey(newName), created);
+      return created;
+    };
+    const resolveReferenceTarget = (rawTarget, hintText = "") => {
+      const t = globalRenamedBmNames.get(rawTarget) ?? rawTarget;
+      const exact = globalBmByName.get(t);
+      if (exact)
+        return { info: exact, repairedName: t !== rawTarget ? t : undefined };
+      const ci = globalBmByName.get(t.toLowerCase());
+      if (ci)
+        return { info: ci, repairedName: ci.name };
+      const norm = normalizeBookmarkKey(t);
+      const normHit = globalBmByNorm.get(norm);
+      if (normHit)
+        return { info: normHit, repairedName: normHit.name };
+      const hintNoErr = hintText.replace(/Error![^\n.]*\.?/gi, "").trim();
+      const isCaptionLabel = /^(Figure|Fig\.?|Table|Tbl\.?|Equation|Eq\.?|Chart|Listing)\s+\d+/i.test(hintNoErr);
+      const cleanHint = isCaptionLabel ? hintNoErr : hintNoErr.replace(/(\t|\s{2,})\d+$/, "").trim();
+      const hintNorm = normalizeBookmarkKey(cleanHint);
+      const capQueries = [t, cleanHint].filter(Boolean);
+      for (const q of capQueries) {
+        const m = /(Figure|Fig\.?|Table|Tbl\.?|Equation|Eq\.?|Chart|Listing)[\s_-]*(\d+(?:\.\d+)*)/i.exec(q);
+        if (m) {
+          const rk = m[1].toLowerCase();
+          const kind = rk.startsWith("fig") ? "figure" : rk.startsWith("tab") || rk.startsWith("tbl") ? "table" : rk.startsWith("eq") ? "equation" : rk;
+          const num = m[2];
+          const hit = globalCaptions.find((c) => c.kind === kind && c.number === num);
+          if (hit) {
+            if (hit.bmName && globalBmByName.has(hit.bmName)) {
+              return { info: globalBmByName.get(hit.bmName), repairedName: hit.bmName };
+            }
+            const bmName = t.startsWith("_Ref") ? t : `${kind}_${num.replace(/\./g, "_")}`;
+            const created = attachBookmarkToParagraph(hit.p, hit.part, bmName, hit.fullText, false);
+            hit.bmName = created.name;
+            return { info: created, repairedName: created.name, createdOnTarget: `caption '${hit.fullText.slice(0, 50)}'` };
+          }
+        }
+      }
+      const stripped = norm.replace(/^(sec|section|ch|chapter|ref|heading|h|bm|toc)/, "");
+      for (const hObj of globalHeadings) {
+        const hNorm = normalizeBookmarkKey(hObj.text);
+        const matchByTarget = hNorm === norm || stripped.length >= 3 && (hNorm.includes(stripped) || stripped.includes(hNorm));
+        const matchByHint = hintNorm.length >= 3 && (hNorm === hintNorm || hNorm.includes(hintNorm) || hintNorm.includes(hNorm));
+        if (matchByTarget || matchByHint) {
+          if (hObj.bmName && globalBmByName.has(hObj.bmName)) {
+            return { info: globalBmByName.get(hObj.bmName), repairedName: hObj.bmName };
+          }
+          const bmName = t || `h_${hObj.level}_${hNorm.slice(0, 24)}`;
+          const created = attachBookmarkToParagraph(hObj.p, hObj.part, bmName, hObj.text, true, hObj.level);
+          hObj.bmName = created.name;
+          return { info: created, repairedName: created.name, createdOnTarget: `heading '${hObj.text}'` };
+        }
+      }
+      if (hintNorm.length >= 4) {
+        for (const cap of globalCaptions) {
+          const cNorm = normalizeBookmarkKey(cap.fullText);
+          if (cNorm.includes(hintNorm) || hintNorm.includes(cNorm)) {
+            if (cap.bmName && globalBmByName.has(cap.bmName)) {
+              return { info: globalBmByName.get(cap.bmName), repairedName: cap.bmName };
+            }
+            const created = attachBookmarkToParagraph(cap.p, cap.part, t || cap.labelKey, cap.fullText, false);
+            cap.bmName = created.name;
+            return { info: created, repairedName: created.name, createdOnTarget: `caption '${cap.fullText.slice(0, 50)}'` };
+          }
+        }
+      }
+      if (norm.length >= 3 && !/^_?(ref|toc)\d+$/i.test(t)) {
+        for (const [k, info] of globalBmByNorm.entries()) {
+          if (k.includes(norm) || norm.includes(k)) {
+            return { info, repairedName: info.name };
+          }
+        }
+      }
+      return { info: null };
+    };
+    for (const part of storyParts) {
+      const doc = opc.xmlDocs.get(part);
+      if (!doc)
+        continue;
+      const partRels = getRelsForPart(part);
+      const relById = new Map;
+      for (const r of partRels)
+        relById.set(r.id, r);
+      const targetContainer = part === opc.mainDocumentPath ? firstChild(doc, "body") : doc;
       const repairHyperlinksWalk = (node) => {
         const next = [];
         for (const ch of node.children) {
@@ -3925,10 +4480,19 @@ button.active {
           if (localName(ch.name) === "hyperlink") {
             const rid = getAttr(ch, "r:id");
             const anchor = getAttr(ch, "w:anchor");
-            const displayText = getParagraphVisibleText(ch).trim();
+            let displayText = getParagraphVisibleText(ch).trim();
             if (rid) {
               const rel = relById.get(rid);
               if (rel) {
+                if (rel.type !== REL_TYPES.hyperlink && !/\/hyperlink$/i.test(rel.type)) {
+                  rel.type = REL_TYPES.hyperlink;
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Relationship '${rid}' referenced by <w:hyperlink> had wrong Type '${rel.type}'.`, "Corrected relationship Type to OOXML hyperlink URI.");
+                }
+                if (!displayText && findAll(ch, "drawing").length === 0) {
+                  displayText = rel.target;
+                  ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
+                  pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> had empty visible text.`, `Populated display text from Target '${displayText}'.`);
+                }
                 hyperlinks.push({
                   part,
                   kind: "external",
@@ -3943,7 +4507,7 @@ button.active {
               }
               if (anchor) {
                 ch.attrs.delete("r:id");
-                const res = resolveBookmarkTarget(anchor);
+                const res = resolveReferenceTarget(anchor, displayText);
                 if (res.info) {
                   if (res.repairedName)
                     ch.attrs.set("w:anchor", res.repairedName);
@@ -3971,15 +4535,19 @@ button.active {
               continue;
             }
             if (anchor) {
-              const res = resolveBookmarkTarget(anchor);
+              const res = resolveReferenceTarget(anchor, displayText);
               if (res.info) {
+                if (!displayText && findAll(ch, "drawing").length === 0) {
+                  displayText = res.info.text || res.info.name;
+                  ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
+                }
                 if (res.repairedName && res.repairedName !== anchor) {
                   ch.attrs.set("w:anchor", res.repairedName);
-                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Internal hyperlink w:anchor="${anchor}" did not match any bookmark.`, res.createdOnHeading ? `Matched heading '${res.info.text}' and inserted bookmark '${res.repairedName}'.` : `Rebound w:anchor from '${anchor}' to matching bookmark '${res.repairedName}'.`);
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Internal hyperlink w:anchor="${anchor}" did not match any existing bookmark.`, res.createdOnTarget ? `Matched ${res.createdOnTarget} and inserted bookmark '${res.repairedName}'.` : `Rebound w:anchor from '${anchor}' to matching bookmark '${res.repairedName}'.`);
                   hyperlinks.push({ part, kind: "internal", anchor: res.repairedName, target: `#${res.repairedName}`, displayText, status: "repaired", note: `Matched '${anchor}' -> '${res.repairedName}'` });
-                } else if (res.createdOnHeading) {
-                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Internal hyperlink w:anchor="${anchor}" targeted heading '${res.info.text}' which had no bookmark.`, `Inserted bookmark '${res.info.name}' on target heading so cross-reference resolves live.`);
-                  hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "repaired", note: "Created missing bookmark on target heading" });
+                } else if (res.createdOnTarget) {
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Internal hyperlink w:anchor="${anchor}" targeted ${res.createdOnTarget} which had no bookmark.`, `Inserted bookmark '${res.info.name}' on target so cross-reference resolves live.`);
+                  hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "repaired", note: `Created bookmark on ${res.createdOnTarget}` });
                 } else {
                   hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "valid" });
                 }
@@ -4014,105 +4582,120 @@ button.active {
         node.children = next;
       };
       repairHyperlinksWalk(targetContainer);
-      for (const p of allPsNow) {
-        const fieldStack = [];
-        const cleanedChildren = [];
-        for (let i = 0;i < p.children.length; i++) {
-          const ch = p.children[i];
-          if (ch.kind === "element" && localName(ch.name) === "r") {
-            const fc = firstChild(ch, "fldChar");
-            if (fc) {
-              const ftype = getAttr(fc, "w:fldCharType");
-              if (ftype === "begin") {
-                fieldStack.push({ beginIdx: cleanedChildren.length, separateIdx: -1, instrRuns: [], resultRuns: [] });
-                cleanedChildren.push(ch);
-                continue;
-              } else if (ftype === "separate") {
-                if (fieldStack.length === 0) {
-                  pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="separate"/> without opening begin.', "Removed orphaned separate field marker.");
+      const allPsPassC = findAll(doc, "p");
+      for (const p of allPsPassC) {
+        const pOrder = globalParagraphOrder.get(p) ?? 0;
+        const repairFieldsInContainer = (container) => {
+          const fieldStack = [];
+          const cleanedChildren = [];
+          for (let i = 0;i < container.children.length; i++) {
+            const ch = container.children[i];
+            if (ch.kind === "element" && localName(ch.name) === "hyperlink") {
+              repairFieldsInContainer(ch);
+              cleanedChildren.push(ch);
+              continue;
+            }
+            if (ch.kind === "element" && localName(ch.name) === "r") {
+              const fc = firstChild(ch, "fldChar");
+              if (fc) {
+                const ftype = getAttr(fc, "w:fldCharType");
+                if (ftype === "begin") {
+                  if (fieldStack.length > 0)
+                    fieldStack[fieldStack.length - 1].hasNestedField = true;
+                  fieldStack.push({ beginIdx: cleanedChildren.length, separateIdx: -1, instrRuns: [], resultRuns: [], hasNestedField: false });
+                  cleanedChildren.push(ch);
+                  continue;
+                } else if (ftype === "separate") {
+                  if (fieldStack.length === 0) {
+                    pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="separate"/> without opening begin.', "Removed orphaned separate field marker.");
+                    continue;
+                  }
+                  fieldStack[fieldStack.length - 1].separateIdx = cleanedChildren.length;
+                  cleanedChildren.push(ch);
+                  continue;
+                } else if (ftype === "end") {
+                  if (fieldStack.length === 0) {
+                    pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="end"/> without opening begin.', "Removed orphaned end field marker.");
+                    continue;
+                  }
+                  const completed = fieldStack.pop();
+                  cleanedChildren.push(ch);
+                  evaluateAndRepairField(completed, cleanedChildren, part, pOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag);
                   continue;
                 }
-                fieldStack[fieldStack.length - 1].separateIdx = cleanedChildren.length;
-                cleanedChildren.push(ch);
-                continue;
-              } else if (ftype === "end") {
-                if (fieldStack.length === 0) {
-                  pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="end"/> without opening begin.', "Removed orphaned end field marker.");
-                  continue;
+              }
+              if (fieldStack.length > 0) {
+                const top = fieldStack[fieldStack.length - 1];
+                if (top.separateIdx < 0)
+                  top.instrRuns.push(ch);
+                else
+                  top.resultRuns.push(ch);
+              }
+            }
+            cleanedChildren.push(ch);
+          }
+          while (fieldStack.length > 0) {
+            const unclosed = fieldStack.pop();
+            if (unclosed.separateIdx < 0) {
+              unclosed.separateIdx = cleanedChildren.length;
+              cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+            }
+            cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
+            pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, 'Unclosed complex field (<w:fldChar w:fldCharType="begin"/> missing closing end).', "Inserted missing field separate/end markers and evaluated field value.");
+            evaluateAndRepairField(unclosed, cleanedChildren, part, pOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag);
+          }
+          container.children = cleanedChildren;
+          for (const fs of childElements(container, "fldSimple")) {
+            const instr = (getAttr(fs, "w:instr") ?? "").trim();
+            const parsed = parseFieldInstruction(instr);
+            const origDisplay = getParagraphVisibleText(fs).trim();
+            if (parsed && (parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF")) {
+              const res = resolveReferenceTarget(parsed.target, origDisplay);
+              if (res.info) {
+                let status = "valid";
+                let resolvedText = origDisplay;
+                if (res.repairedName && res.repairedName !== parsed.target) {
+                  const newInstr = instr.replace(parsed.target, res.repairedName);
+                  fs.attrs.set("w:instr", newInstr);
+                  status = "repaired";
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted missing bookmark '${parsed.target}'.`, `Rebound field to bookmark '${res.repairedName}'.`);
+                } else if (res.createdOnTarget) {
+                  status = "repaired";
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted deleted bookmark '${parsed.target}'.`, `Auto-inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`);
                 }
-                const completed = fieldStack.pop();
-                cleanedChildren.push(ch);
-                evaluateAndRepairField(completed, cleanedChildren, part, resolveBookmarkTarget, partRels, relById, hyperlinks, crossRefs, pushDiag);
-                continue;
+                if (parsed.kind === "REF" && (!origDisplay || /Error!/i.test(origDisplay))) {
+                  resolvedText = computeRefDisplayText(parsed, res.info, pOrder);
+                  replaceSimpleFieldText(fs, resolvedText);
+                  status = "repaired";
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple REF field '${instr}' had broken/stale cached text '${origDisplay}'.`, `Updated cached cross-reference text to '${resolvedText}'.`);
+                }
+                crossRefs.push({
+                  part,
+                  fieldType: parsed.kind,
+                  instruction: getAttr(fs, "w:instr") ?? instr,
+                  targetBookmark: res.info.name,
+                  originalDisplay: origDisplay,
+                  resolvedDisplay: resolvedText,
+                  status
+                });
+              } else {
+                crossRefs.push({
+                  part,
+                  fieldType: parsed.kind,
+                  instruction: instr,
+                  targetBookmark: parsed.target,
+                  originalDisplay: origDisplay,
+                  resolvedDisplay: origDisplay || `[Unresolved: ${parsed.target}]`,
+                  status: "unresolved"
+                });
               }
             }
-            if (fieldStack.length > 0) {
-              const top = fieldStack[fieldStack.length - 1];
-              if (top.separateIdx < 0)
-                top.instrRuns.push(ch);
-              else
-                top.resultRuns.push(ch);
-            }
           }
-          cleanedChildren.push(ch);
-        }
-        while (fieldStack.length > 0) {
-          const unclosed = fieldStack.pop();
-          if (unclosed.separateIdx < 0) {
-            unclosed.separateIdx = cleanedChildren.length;
-            cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
-          }
-          cleanedChildren.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
-          pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, 'Unclosed complex field (<w:fldChar w:fldCharType="begin"/> missing closing end).', "Inserted missing field separate/end markers and evaluated field value.");
-          evaluateAndRepairField(unclosed, cleanedChildren, part, resolveBookmarkTarget, partRels, relById, hyperlinks, crossRefs, pushDiag);
-        }
-        p.children = cleanedChildren;
-        for (const fs of childElements(p, "fldSimple")) {
-          const instr = (getAttr(fs, "w:instr") ?? "").trim();
-          const parsed = parseFieldInstruction(instr);
-          const origDisplay = getParagraphVisibleText(fs).trim();
-          if (parsed && (parsed.kind === "REF" || parsed.kind === "PAGEREF")) {
-            const res = resolveBookmarkTarget(parsed.target);
-            if (res.info) {
-              let status = "valid";
-              let resolvedText = origDisplay;
-              if (res.repairedName && res.repairedName !== parsed.target) {
-                const newInstr = instr.replace(parsed.target, res.repairedName);
-                fs.attrs.set("w:instr", newInstr);
-                status = "repaired";
-                pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted missing bookmark '${parsed.target}'.`, `Rebound field to bookmark '${res.repairedName}'.`);
-              }
-              if (parsed.kind === "REF" && (!origDisplay || /Error!/i.test(origDisplay))) {
-                resolvedText = res.info.text || res.info.name;
-                replaceSimpleFieldText(fs, resolvedText);
-                status = "repaired";
-                pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple REF field '${instr}' had broken/stale cached text '${origDisplay}'.`, `Updated cached cross-reference text to '${resolvedText}'.`);
-              }
-              crossRefs.push({
-                part,
-                fieldType: parsed.kind,
-                instruction: getAttr(fs, "w:instr") ?? instr,
-                targetBookmark: res.info.name,
-                originalDisplay: origDisplay,
-                resolvedDisplay: resolvedText,
-                status
-              });
-            } else {
-              crossRefs.push({
-                part,
-                fieldType: parsed.kind,
-                instruction: instr,
-                targetBookmark: parsed.target,
-                originalDisplay: origDisplay,
-                resolvedDisplay: origDisplay || `[Unresolved: ${parsed.target}]`,
-                status: "unresolved"
-              });
-            }
-          }
-        }
+        };
+        repairFieldsInContainer(p);
       }
     }
-    return { bookmarks, hyperlinks, crossRefs, headingAnchors };
+    return { bookmarks, hyperlinks, crossRefs, headingAnchors, mediaInfo };
   }
   function parseFieldInstruction(raw) {
     const trimmed = raw.trim();
@@ -4151,18 +4734,96 @@ button.active {
     const kind = tokens[0].toUpperCase();
     const flags = [];
     let target = "";
+    let anchor;
     for (let k = 1;k < tokens.length; k++) {
       const t = tokens[k];
       if (t.startsWith("\\")) {
-        flags.push(t.toLowerCase());
-        if (t.toLowerCase() === "\\l" && k + 1 < tokens.length) {
-          target = tokens[++k];
+        const fl = t.toLowerCase();
+        flags.push(fl);
+        if (fl === "\\l" && k + 1 < tokens.length) {
+          anchor = tokens[++k];
+          if (!target)
+            target = anchor;
+        } else if ((fl === "\\t" || fl === "\\o" || fl === "\\*") && k + 1 < tokens.length) {
+          k++;
         }
       } else if (!target) {
         target = t;
       }
     }
-    return { kind, target, flags, raw: trimmed };
+    return { kind, target, anchor, flags, raw: trimmed };
+  }
+  function computeRefDisplayText(parsed, target, callerParaOrder) {
+    const base = target.text || target.name;
+    if (parsed.flags.includes("\\p")) {
+      if (target.paragraphIndex >= 0 && callerParaOrder >= 0 && target.paragraphIndex !== callerParaOrder) {
+        return target.paragraphIndex < callerParaOrder ? "above" : "below";
+      }
+    }
+    return base;
+  }
+  function evaluateSeqFieldsInParagraph(p, seqCounters, part, pushDiag) {
+    for (const fs of childElements(p, "fldSimple")) {
+      const instr = (getAttr(fs, "w:instr") ?? "").trim();
+      const parsed = parseFieldInstruction(instr);
+      if (parsed?.kind === "SEQ" && parsed.target) {
+        const key = parsed.target.toLowerCase();
+        const nextVal = (seqCounters.get(key) ?? 0) + 1;
+        seqCounters.set(key, nextVal);
+        const curText = getParagraphVisibleText(fs).trim();
+        if (!curText || /Error!/i.test(curText) || curText !== String(nextVal)) {
+          replaceSimpleFieldText(fs, String(nextVal));
+          if (curText && curText !== String(nextVal)) {
+            pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
+          }
+        }
+      }
+    }
+    let inSeq = false;
+    let seqInstr = "";
+    let inResult = false;
+    let resultRuns = [];
+    for (const ch of p.children) {
+      if (ch.kind !== "element" || localName(ch.name) !== "r")
+        continue;
+      const fc = firstChild(ch, "fldChar");
+      if (fc) {
+        const ft = getAttr(fc, "w:fldCharType");
+        if (ft === "begin") {
+          inSeq = true;
+          seqInstr = "";
+          inResult = false;
+          resultRuns = [];
+        } else if (ft === "separate" && inSeq) {
+          inResult = true;
+        } else if (ft === "end" && inSeq) {
+          const parsed = parseFieldInstruction(seqInstr);
+          if (parsed?.kind === "SEQ" && parsed.target) {
+            const key = parsed.target.toLowerCase();
+            const nextVal = (seqCounters.get(key) ?? 0) + 1;
+            seqCounters.set(key, nextVal);
+            const curText = resultRuns.map((r) => getParagraphVisibleText(r)).join("").trim();
+            if (resultRuns.length > 0 && (!curText || /Error!/i.test(curText) || curText !== String(nextVal))) {
+              const tEl = findAll(resultRuns[0], "t")[0];
+              if (tEl)
+                tEl.children = [makeText(String(nextVal))];
+              if (curText && curText !== String(nextVal)) {
+                pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
+              }
+            }
+          }
+          inSeq = false;
+          inResult = false;
+        }
+        continue;
+      }
+      if (inSeq && !inResult) {
+        for (const it of findAll(ch, "instrText"))
+          seqInstr += getTextContent(it);
+      } else if (inSeq && inResult) {
+        resultRuns.push(ch);
+      }
+    }
   }
   function getParagraphVisibleText(el) {
     let out = "";
@@ -4222,7 +4883,21 @@ button.active {
     ]);
     fs.children = [newRun];
   }
-  function evaluateAndRepairField(field, parentChildren, part, resolveBookmarkTarget, _partRels, _relById, hyperlinks, crossRefs, pushDiag) {
+  function rewriteInstrRuns(instrRuns, newInstr) {
+    if (instrRuns.length === 0)
+      return;
+    const firstIt = findAll(instrRuns[0], "instrText")[0];
+    if (firstIt) {
+      firstIt.children = [makeText(` ${newInstr.trim()} `)];
+      firstIt.attrs.set("xml:space", "preserve");
+    }
+    for (let k = 1;k < instrRuns.length; k++) {
+      for (const it of findAll(instrRuns[k], "instrText")) {
+        it.children = [];
+      }
+    }
+  }
+  function evaluateAndRepairField(field, parentChildren, part, callerParaOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag) {
     let instrRaw = "";
     for (const r of field.instrRuns) {
       for (const it of findAll(r, "instrText")) {
@@ -4238,52 +4913,50 @@ button.active {
         origDisplay += getTextContent(t);
     }
     origDisplay = origDisplay.trim();
-    if (parsed.kind === "REF" || parsed.kind === "PAGEREF") {
-      const res = resolveBookmarkTarget(parsed.target);
+    const replaceResultRuns = (newText) => {
+      if (field.hasNestedField)
+        return;
+      const sepIdx = field.separateIdx;
+      const endIdx = parentChildren.length - 1;
+      const sampleRpr = field.resultRuns[0] ? firstChild(field.resultRuns[0], "rPr") : undefined;
+      const replacementRun = makeElement("w:r", {}, [
+        ...sampleRpr ? [sampleRpr] : [],
+        makeElement("w:t", { "xml:space": "preserve" }, [makeText(newText)])
+      ]);
+      if (sepIdx >= 0 && endIdx > sepIdx) {
+        parentChildren.splice(sepIdx + 1, endIdx - sepIdx - 1, replacementRun);
+      }
+    };
+    if (parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") {
+      const res = resolveReferenceTarget(parsed.target, origDisplay);
       if (res.info) {
         let status = "valid";
         let updatedDisplay = origDisplay;
         if (res.repairedName && res.repairedName !== parsed.target) {
           const newInstr = instrRaw.replace(parsed.target, res.repairedName);
-          if (field.instrRuns.length > 0) {
-            const firstIt = findAll(field.instrRuns[0], "instrText")[0];
-            if (firstIt) {
-              firstIt.children = [makeText(` ${newInstr.trim()} `)];
-              firstIt.attrs.set("xml:space", "preserve");
-            }
-            for (let k = 1;k < field.instrRuns.length; k++) {
-              for (const it of findAll(field.instrRuns[k], "instrText")) {
-                it.children = [];
-              }
-            }
-          }
+          rewriteInstrRuns(field.instrRuns, newInstr);
           status = "repaired";
-          pushDiag("error", "crossref", "ECMA-376 §17.16.5.51 (REF/PAGEREF)", part, `Complex field '${parsed.raw}' referenced missing bookmark '${parsed.target}'.`, res.createdOnHeading ? `Created bookmark '${res.repairedName}' on matching heading '${res.info.text}' and updated field.` : `Rebound field target from '${parsed.target}' to bookmark '${res.repairedName}'.`);
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.51 (REF/PAGEREF)", part, `Complex field '${parsed.raw}' referenced missing bookmark '${parsed.target}'.`, res.createdOnTarget ? `Created bookmark '${res.repairedName}' on matching ${res.createdOnTarget} and updated field.` : `Rebound field target from '${parsed.target}' to bookmark '${res.repairedName}'.`);
+        } else if (res.createdOnTarget) {
+          status = "repaired";
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.51 (REF/PAGEREF)", part, `Complex field '${parsed.raw}' targeted deleted bookmark '${parsed.target}'.`, `Auto-inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget} so cross-reference resolves live.`);
         }
-        if (parsed.kind === "REF" && (!origDisplay || /Error!/i.test(origDisplay))) {
-          updatedDisplay = res.info.text || res.info.name;
-          status = "repaired";
-          const sepIdx = field.separateIdx;
-          const endIdx = parentChildren.length - 1;
-          const sampleRpr = field.resultRuns[0] ? firstChild(field.resultRuns[0], "rPr") : undefined;
-          const replacementRun = makeElement("w:r", {}, [
-            ...sampleRpr ? [sampleRpr] : [],
-            makeElement("w:t", { "xml:space": "preserve" }, [makeText(updatedDisplay)])
-          ]);
-          if (sepIdx >= 0 && endIdx > sepIdx) {
-            parentChildren.splice(sepIdx + 1, endIdx - sepIdx - 1, replacementRun);
+        if (parsed.kind === "REF") {
+          const expected = computeRefDisplayText(parsed, res.info, callerParaOrder);
+          const isNumberOnlySwitch = parsed.flags.includes("\\r") || parsed.flags.includes("\\n") || parsed.flags.includes("\\w");
+          const isBroken = !origDisplay || /Error!/i.test(origDisplay);
+          const isStale = !isNumberOnlySwitch && !parsed.flags.includes("\\p") && origDisplay && expected && origDisplay !== expected && !expected.startsWith(origDisplay);
+          if (isBroken || isStale) {
+            updatedDisplay = expected;
+            status = "repaired";
+            replaceResultRuns(updatedDisplay);
+            pushDiag(isBroken ? "error" : "warning", "crossref", "ECMA-376 §17.16.5.51 (REF)", part, isBroken ? `Cross-reference field '${parsed.raw}' had broken/error display text '${origDisplay || "<empty>"}'.` : `Cross-reference field '${parsed.raw}' had stale out-of-sync cached text '${origDisplay}' (target is now '${expected}').`, `Updated cached cross-reference display text to '${updatedDisplay}'.`, origDisplay || "<empty>", updatedDisplay);
           }
-          pushDiag("error", "crossref", "ECMA-376 §17.16.5.51 (REF)", part, `Cross-reference field '${parsed.raw}' had stale/error display text '${origDisplay || "<empty>"}'.`, `Repaired cached display text to '${updatedDisplay}'.`, origDisplay || "<empty>", updatedDisplay);
-        } else if (parsed.kind === "PAGEREF" && /Error!/i.test(origDisplay)) {
+        } else if (parsed.kind === "PAGEREF" && (!origDisplay || /Error!/i.test(origDisplay))) {
           updatedDisplay = "1";
           status = "repaired";
-          const sepIdx = field.separateIdx;
-          const endIdx = parentChildren.length - 1;
-          const replacementRun = makeElement("w:r", {}, [makeElement("w:t", {}, [makeText("1")])]);
-          if (sepIdx >= 0 && endIdx > sepIdx) {
-            parentChildren.splice(sepIdx + 1, endIdx - sepIdx - 1, replacementRun);
-          }
-          pushDiag("error", "crossref", "ECMA-376 §17.16.5.45 (PAGEREF)", part, `PAGEREF field '${parsed.raw}' had error text '${origDisplay}'.`, `Resolved target bookmark '${res.info.name}' and cleared stale error text (live page number computed during layout).`);
+          replaceResultRuns("1");
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.45 (PAGEREF)", part, `PAGEREF field '${parsed.raw}' had error/empty text '${origDisplay || "<empty>"}'.`, `Resolved target bookmark '${res.info.name}' and cleared stale error text (live page number computed during two-pass layout).`);
         }
         crossRefs.push({
           part,
@@ -4295,7 +4968,7 @@ button.active {
           status
         });
       } else {
-        pushDiag("warning", "crossref", "ECMA-376 §17.16.5.51", part, `Cross-reference field '${parsed.raw}' targets bookmark '${parsed.target}' which does not exist anywhere in the document.`, "Logged unresolved cross-reference and preserved field structure.", undefined, undefined, false);
+        pushDiag("warning", "crossref", "ECMA-376 §17.16.5.51", part, `Cross-reference field '${parsed.raw}' targets bookmark '${parsed.target}' which could not be matched to any bookmark, heading, or caption.`, "Logged unresolved cross-reference and preserved field structure.", undefined, undefined, false);
         crossRefs.push({
           part,
           fieldType: parsed.kind,
@@ -4307,27 +4980,60 @@ button.active {
         });
       }
     } else if (parsed.kind === "HYPERLINK") {
-      const isInternal = parsed.flags.includes("\\l");
-      if (isInternal) {
-        const res = resolveBookmarkTarget(parsed.target);
-        hyperlinks.push({
-          part,
-          kind: "field-internal",
-          anchor: res.info?.name ?? parsed.target,
-          target: `#${res.info?.name ?? parsed.target}`,
-          displayText: origDisplay || parsed.target,
-          status: res.info ? res.repairedName ? "repaired" : "valid" : "unwrapped"
-        });
-      } else {
+      const isInternalOnly = parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor);
+      if (isInternalOnly) {
+        const bmTarget = parsed.anchor ?? parsed.target;
+        const res = resolveReferenceTarget(bmTarget, origDisplay);
+        if (res.info) {
+          let status = "valid";
+          if (res.repairedName && res.repairedName !== bmTarget) {
+            rewriteInstrRuns(field.instrRuns, instrRaw.replace(bmTarget, res.repairedName));
+            status = "repaired";
+            pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted missing bookmark '${bmTarget}'.`, `Rebound field to bookmark '${res.repairedName}'.`);
+          } else if (res.createdOnTarget) {
+            status = "repaired";
+            pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted deleted bookmark '${bmTarget}'.`, `Inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`);
+          }
+          hyperlinks.push({
+            part,
+            kind: "field-internal",
+            anchor: res.info.name,
+            target: `#${res.info.name}`,
+            displayText: origDisplay || res.info.text,
+            status
+          });
+        } else {
+          hyperlinks.push({
+            part,
+            kind: "field-internal",
+            anchor: bmTarget,
+            target: `#${bmTarget}`,
+            displayText: origDisplay || bmTarget,
+            status: "unwrapped",
+            note: "Target bookmark not found"
+          });
+        }
+      } else if (parsed.target) {
         const sanitized = sanitizeExternalUri(parsed.target);
+        const finalUrl = sanitized.uri + (parsed.anchor && parsed.anchor !== parsed.target ? `#${parsed.anchor}` : "");
+        if (sanitized.changed) {
+          rewriteInstrRuns(field.instrRuns, instrRaw.replace(parsed.target, sanitized.uri));
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK)", part, `HYPERLINK field contained malformed URL '${parsed.target}'.`, `Repaired URL in field instruction to '${sanitized.uri}'.`, parsed.target, sanitized.uri);
+        }
         hyperlinks.push({
           part,
           kind: "field-external",
-          target: sanitized.uri,
-          displayText: origDisplay || sanitized.uri,
+          target: finalUrl,
+          displayText: origDisplay || finalUrl,
           status: sanitized.changed ? "repaired" : "valid"
         });
       }
+    } else if (parsed.kind === "TITLE" && coreMeta.title && (!origDisplay || /Error!/i.test(origDisplay))) {
+      replaceResultRuns(coreMeta.title);
+    } else if (parsed.kind === "AUTHOR" && coreMeta.author && (!origDisplay || /Error!/i.test(origDisplay))) {
+      replaceResultRuns(coreMeta.author);
+    } else if (parsed.kind === "SUBJECT" && coreMeta.subject && (!origDisplay || /Error!/i.test(origDisplay))) {
+      replaceResultRuns(coreMeta.subject);
     }
   }
 
@@ -4739,7 +5445,7 @@ button.active {
     walk(mathEl);
     return parts.join("").trim();
   }
-  function buildDocModel(opc, entries, bookmarksList, headingAnchors) {
+  function buildDocModel(opc, entries, bookmarksList, headingAnchors, mediaInfo = new Map) {
     const metadata = {
       title: "",
       author: "",
@@ -4993,13 +5699,53 @@ button.active {
       }
       const inlines = [];
       const activeComments = new Set;
-      let fieldState = null;
+      const fieldStack = [];
+      const currentField = () => fieldStack[fieldStack.length - 1];
+      const activeFieldLink = () => {
+        for (let k = fieldStack.length - 1;k >= 0; k--) {
+          if (fieldStack[k].link)
+            return fieldStack[k].link;
+        }
+        return;
+      };
+      const pushImageFromRel = (rid, widthPtIn, heightPtIn, alt, link) => {
+        const rel = relById.get(rid);
+        if (!rel || rel.targetMode)
+          return;
+        const targetPath = resolveOpcTarget(partRelsPath, rel.target);
+        const bytes = entries.get(targetPath);
+        if (!bytes)
+          return;
+        const insp = mediaInfo.get(targetPath);
+        if (insp && !insp.valid)
+          return;
+        let widthPt = widthPtIn;
+        let heightPt = heightPtIn;
+        if (widthPt <= 0 || heightPt <= 0) {
+          const dims = insp && insp.width > 0 && insp.height > 0 ? { width: insp.width, height: insp.height } : inspectImageDimensions(bytes);
+          widthPt = dims ? dims.width * 0.75 : 180;
+          heightPt = dims ? dims.height * 0.75 : 120;
+        }
+        inlines.push({
+          kind: "image",
+          mediaPath: targetPath,
+          mime: insp?.mime ?? mimeFromPath(targetPath),
+          format: insp?.format ?? "unknown",
+          browserRenderable: insp ? insp.browserRenderable : true,
+          jpegComponents: insp?.jpegComponents,
+          bytes,
+          widthPt,
+          heightPt,
+          alt,
+          link
+        });
+      };
       const processRun = (r, inheritedLink) => {
         const rPr = firstChild(r, "rPr");
         const rStyleId = rPr ? getAttr(firstChild(rPr, "rStyle") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") : undefined;
         let runStyle = resolveCharStyle(style.runDefaults, rStyleId);
         runStyle = applyRunProps(runStyle, rPr);
-        const effectiveLink = inheritedLink ?? fieldState?.link;
+        const effectiveLink = inheritedLink ?? activeFieldLink();
         if (effectiveLink && runStyle.color === style.runDefaults.color) {
           runStyle = { ...runStyle, color: "#1D4ED8", underline: runStyle.underline ?? "single" };
         }
@@ -5010,37 +5756,42 @@ button.active {
           if (ln === "fldChar") {
             const ft = getAttr(ch, "w:fldCharType");
             if (ft === "begin") {
-              fieldState = { phase: "instr", instr: "" };
-            } else if (ft === "separate" && fieldState) {
-              fieldState.phase = "result";
-              const parsed = parseFieldInstruction(fieldState.instr);
+              fieldStack.push({ phase: "instr", instr: "" });
+            } else if (ft === "separate" && fieldStack.length > 0) {
+              const top = fieldStack[fieldStack.length - 1];
+              top.phase = "result";
+              const parsed = parseFieldInstruction(top.instr);
               if (parsed) {
-                fieldState.fieldKind = parsed.kind;
-                fieldState.fieldTarget = parsed.target;
+                top.fieldKind = parsed.kind;
+                top.fieldTarget = parsed.target;
                 if (parsed.kind === "HYPERLINK") {
-                  if (parsed.flags.includes("\\l")) {
-                    fieldState.link = { kind: "internal", anchor: parsed.target, fieldKind: "HYPERLINK" };
+                  if (parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor)) {
+                    top.link = { kind: "internal", anchor: parsed.anchor ?? parsed.target, fieldKind: "HYPERLINK" };
                   } else if (parsed.target) {
-                    fieldState.link = { kind: "external", url: parsed.target, fieldKind: "HYPERLINK" };
+                    const fullUrl = parsed.target + (parsed.anchor && parsed.anchor !== parsed.target ? `#${parsed.anchor}` : "");
+                    top.link = { kind: "external", url: fullUrl, fieldKind: "HYPERLINK" };
                   }
-                } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF") && parsed.target) {
-                  fieldState.link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
+                } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") && parsed.target) {
+                  top.link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
                 }
               }
-            } else if (ft === "end") {
-              fieldState = null;
+            } else if (ft === "end" && fieldStack.length > 0) {
+              fieldStack.pop();
             }
             continue;
           }
           if (ln === "instrText") {
-            if (fieldState && fieldState.phase === "instr") {
-              fieldState.instr += getTextContent(ch);
+            const top = currentField();
+            if (top && top.phase === "instr") {
+              top.instr += getTextContent(ch);
             }
             continue;
           }
-          if (fieldState && fieldState.phase === "instr") {
+          const topField = currentField();
+          if (topField && topField.phase === "instr") {
             continue;
           }
+          const runLink = inheritedLink ?? activeFieldLink();
           if (ln === "t") {
             let txt = getTextContent(ch);
             if (runStyle.caps)
@@ -5050,15 +5801,15 @@ button.active {
                 kind: "text",
                 text: txt,
                 style: runStyle,
-                link: effectiveLink,
-                fieldInstr: fieldState ? fieldState.instr.trim() : undefined,
-                fieldKind: fieldState?.fieldKind,
-                fieldTarget: fieldState?.fieldTarget,
+                link: runLink,
+                fieldInstr: topField ? topField.instr.trim() : undefined,
+                fieldKind: topField?.fieldKind,
+                fieldTarget: topField?.fieldTarget,
                 commentIds: activeComments.size > 0 ? Array.from(activeComments) : undefined
               });
             }
           } else if (ln === "tab") {
-            inlines.push({ kind: "tab", style: runStyle, link: effectiveLink });
+            inlines.push({ kind: "tab", style: runStyle, link: runLink });
           } else if (ln === "br" || ln === "cr") {
             const btype = (getAttr(ch, "w:type") ?? "textWrapping").toLowerCase();
             if (btype === "page")
@@ -5068,9 +5819,9 @@ button.active {
             else
               inlines.push({ kind: "break", breakType: "line" });
           } else if (ln === "noBreakHyphen") {
-            inlines.push({ kind: "text", text: "‑", style: runStyle, link: effectiveLink });
+            inlines.push({ kind: "text", text: "‑", style: runStyle, link: runLink });
           } else if (ln === "softHyphen") {
-            inlines.push({ kind: "text", text: "­", style: runStyle, link: effectiveLink });
+            inlines.push({ kind: "text", text: "­", style: runStyle, link: runLink });
           } else if (ln === "footnoteReference") {
             const fid = getAttr(ch, "w:id") ?? "";
             if (fid && fid !== "-1" && fid !== "0") {
@@ -5089,39 +5840,34 @@ button.active {
             const cid = getAttr(ch, "w:id") ?? "";
             if (cid)
               inlines.push({ kind: "commentRef", id: cid });
+          } else if (ln === "pict") {
+            const imgData = findAll(ch, "imagedata")[0];
+            const rid = imgData ? getAttr(imgData, "r:id") : undefined;
+            if (rid) {
+              const shape = findAll(ch, "shape")[0];
+              const cssStyle = shape ? getAttr(shape, "style") ?? "" : "";
+              const wm = /width\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
+              const hm = /height\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
+              const toPt = (m) => {
+                if (!m)
+                  return 0;
+                const v = parseFloat(m[1]);
+                const u = m[2].toLowerCase();
+                return u === "in" ? v * 72 : u === "px" ? v * 0.75 : u === "cm" ? v * 28.346 : v;
+              };
+              const alt = (imgData ? getAttr(imgData, "o:title") : undefined) ?? "VML Figure";
+              pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
+            }
           } else if (ln === "drawing") {
             const blip = findAll(ch, "blip")[0];
             const embed = blip ? getAttr(blip, "r:embed") : undefined;
             if (embed) {
-              const rel = relById.get(embed);
-              if (rel && !rel.targetMode) {
-                const targetPath = resolveOpcTarget(partRelsPath, rel.target);
-                const bytes = entries.get(targetPath);
-                if (bytes) {
-                  const ext = findAll(ch, "extent")[0];
-                  const cx = parseInt(ext ? getAttr(ext, "cx") ?? "0" : "0", 10);
-                  const cy = parseInt(ext ? getAttr(ext, "cy") ?? "0" : "0", 10);
-                  let widthPt = cx > 0 ? cx / 12700 : 0;
-                  let heightPt = cy > 0 ? cy / 12700 : 0;
-                  if (widthPt <= 0 || heightPt <= 0) {
-                    const dims = inspectImageDimensions(bytes);
-                    widthPt = dims ? dims.width * 0.75 : 180;
-                    heightPt = dims ? dims.height * 0.75 : 120;
-                  }
-                  const docPr = findAll(ch, "docPr")[0];
-                  const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? targetPath;
-                  inlines.push({
-                    kind: "image",
-                    mediaPath: targetPath,
-                    mime: mimeFromPath(targetPath),
-                    bytes,
-                    widthPt,
-                    heightPt,
-                    alt,
-                    link: effectiveLink
-                  });
-                }
-              }
+              const ext = findAll(ch, "extent")[0];
+              const cx = parseInt(ext ? getAttr(ext, "cx") ?? "0" : "0", 10);
+              const cy = parseInt(ext ? getAttr(ext, "cy") ?? "0" : "0", 10);
+              const docPr = findAll(ch, "docPr")[0];
+              const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
+              pushImageFromRel(embed, cx > 0 ? cx / 12700 : 0, cy > 0 ? cy / 12700 : 0, alt, runLink);
             } else {
               const txbx = findAll(ch, "txbxContent")[0];
               if (txbx) {
@@ -5131,7 +5877,7 @@ button.active {
                     kind: "text",
                     text: boxText,
                     style: { ...runStyle, shading: runStyle.shading ?? "#F8FAFC" },
-                    link: effectiveLink
+                    link: runLink
                   });
                 }
               }
@@ -5165,15 +5911,14 @@ button.active {
             let link = inheritedLink;
             if (parsed) {
               if (parsed.kind === "HYPERLINK") {
-                link = parsed.flags.includes("\\l") ? { kind: "internal", anchor: parsed.target, fieldKind: "HYPERLINK" } : { kind: "external", url: parsed.target, fieldKind: "HYPERLINK" };
-              } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF") && parsed.target) {
+                link = parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor) ? { kind: "internal", anchor: parsed.anchor ?? parsed.target, fieldKind: "HYPERLINK" } : { kind: "external", url: parsed.target, fieldKind: "HYPERLINK" };
+              } else if ((parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") && parsed.target) {
                 link = { kind: "internal", anchor: parsed.target, fieldKind: parsed.kind };
               }
             }
-            const prevField = fieldState;
-            fieldState = { phase: "result", instr, link, fieldKind: parsed?.kind, fieldTarget: parsed?.target };
+            fieldStack.push({ phase: "result", instr, link, fieldKind: parsed?.kind, fieldTarget: parsed?.target });
             walkParaChildren(ch, link);
-            fieldState = prevField;
+            fieldStack.pop();
           } else if (ln === "bookmarkStart") {
             const id = getAttr(ch, "w:id") ?? "";
             const name = getAttr(ch, "w:name") ?? "";
@@ -5204,10 +5949,13 @@ button.active {
           } else if (ln === "AlternateContent") {
             const choice = firstChild(ch, "Choice");
             const fallback = firstChild(ch, "Fallback");
-            if (fallback)
-              walkParaChildren(fallback, inheritedLink);
-            else if (choice)
+            if (choice && (findAll(choice, "drawing").length > 0 || findAll(choice, "r").length > 0)) {
               walkParaChildren(choice, inheritedLink);
+            } else if (fallback) {
+              walkParaChildren(fallback, inheritedLink);
+            } else if (choice) {
+              walkParaChildren(choice, inheritedLink);
+            }
           }
         }
       };
@@ -5268,8 +6016,39 @@ button.active {
       for (const tr of trEls) {
         const trPr = firstChild(tr, "trPr");
         const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
+        const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
+        const gridBefore = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map, children: [] }, "gridBefore") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "0", 10) || 0);
+        const gridAfter = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map, children: [] }, "gridAfter") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "0", 10) || 0);
         const rowCells = [];
         let colIdx = 0;
+        const makeSpacerCell = (span, startCol) => {
+          let w = 0;
+          for (let k = 0;k < span; k++)
+            w += colWidthsPt[startCol + k] ?? 60;
+          return {
+            colSpan: span,
+            rowSpan: 1,
+            skipped: false,
+            widthPt: w,
+            bgColor: null,
+            borders: {
+              top: { style: "none", widthPt: 0, color: "transparent" },
+              bottom: { style: "none", widthPt: 0, color: "transparent" },
+              left: { style: "none", widthPt: 0, color: "transparent" },
+              right: { style: "none", widthPt: 0, color: "transparent" }
+            },
+            vAlign: "top",
+            padTopPt: 0,
+            padBottomPt: 0,
+            padLeftPt: 0,
+            padRightPt: 0,
+            blocks: []
+          };
+        };
+        if (gridBefore > 0) {
+          rowCells.push(makeSpacerCell(gridBefore, colIdx));
+          colIdx += gridBefore;
+        }
         for (const tc of childElements(tr, "tc")) {
           const tcPr = firstChild(tc, "tcPr");
           const gs = tcPr ? firstChild(tcPr, "gridSpan") : undefined;
@@ -5281,10 +6060,19 @@ button.active {
             widthPt += colWidthsPt[colIdx + k] ?? 90;
           }
           const tcW = tcPr ? firstChild(tcPr, "tcW") : undefined;
-          if (tcW && getAttr(tcW, "w:type") !== "pct" && getAttr(tcW, "w:type") !== "auto") {
-            const explicit = twipsToPt(getAttr(tcW, "w:w"), 0);
-            if (explicit > 0)
-              widthPt = explicit;
+          if (tcW) {
+            const tcWType = getAttr(tcW, "w:type");
+            if (tcWType === "pct") {
+              const pctVal = parseFloat(getAttr(tcW, "w:w") ?? "0");
+              if (pctVal > 0 && pctVal <= 5000) {
+                const refTotal = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
+                widthPt = pctVal / 5000 * refTotal;
+              }
+            } else if (tcWType !== "auto") {
+              const explicit = twipsToPt(getAttr(tcW, "w:w"), 0);
+              if (explicit > 0)
+                widthPt = explicit;
+            }
           }
           const shd = tcPr ? firstChild(tcPr, "shd") : undefined;
           const bgColor = shd ? parseColorVal(getAttr(shd, "w:fill")) : null;
@@ -5332,7 +6120,11 @@ button.active {
           rowCells.push(cell);
           colIdx += colSpan;
         }
-        rows.push({ isHeader, cells: rowCells });
+        if (gridAfter > 0) {
+          rowCells.push(makeSpacerCell(gridAfter, colIdx));
+          colIdx += gridAfter;
+        }
+        rows.push({ isHeader, cantSplit, cells: rowCells });
       }
       const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
       return { kind: "table", colWidthsPt, totalWidthPt, align, borders: tblBorders, rows };
@@ -5923,22 +6715,28 @@ button.active {
     return Number.isFinite(n) ? n.toFixed(2) : "0";
   }
   async function preparePdfImage(bytes, mime, name) {
-    if (bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216) {
-      const dims = inspectImageDimensions(bytes);
-      if (!dims)
-        return null;
+    const insp = inspectAndRepairMedia(bytes);
+    if (!insp.valid)
+      return null;
+    const effectiveBytes = insp.repairedBytes ?? bytes;
+    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0) {
+      const cs = insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
       return {
         name,
-        width: dims.width,
-        height: dims.height,
+        width: insp.width,
+        height: insp.height,
         isJpeg: true,
-        data: bytes,
+        colorSpace: cs,
+        data: effectiveBytes,
         compressed: false
       };
     }
+    if (!insp.browserRenderable) {
+      return null;
+    }
     if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
       try {
-        const blob = new Blob([bytes], { type: mime });
+        const blob = new Blob([effectiveBytes], { type: insp.mime || mime });
         const url = URL.createObjectURL(blob);
         try {
           const img = await new Promise((resolve, reject) => {
@@ -5978,6 +6776,7 @@ button.active {
                 width: w,
                 height: h,
                 isJpeg: false,
+                colorSpace: "/DeviceRGB",
                 data: compRgb ?? rgb,
                 compressed: !!compRgb,
                 alphaData: hasTransparency ? compAlpha : undefined,
@@ -5990,10 +6789,9 @@ button.active {
         }
       } catch {}
     }
-    const dims = inspectImageDimensions(bytes);
-    if (dims) {
-      const w = Math.min(dims.width, 64);
-      const h = Math.min(dims.height, 64);
+    if (insp.width > 0 && insp.height > 0) {
+      const w = Math.min(insp.width, 64);
+      const h = Math.min(insp.height, 64);
       const rgb = new Uint8Array(w * h * 3);
       for (let i = 0;i < w * h; i++) {
         rgb[i * 3] = 226;
@@ -6006,6 +6804,7 @@ button.active {
         width: w,
         height: h,
         isJpeg: false,
+        colorSpace: "/DeviceRGB",
         data: comp ?? rgb,
         compressed: !!comp
       };
@@ -6040,6 +6839,18 @@ button.active {
             imgName: res.name,
             imgW: inl.widthPt,
             imgH: inl.heightPt,
+            link: inl.link
+          });
+        } else {
+          const w = Math.min(440, Math.max(120, inl.widthPt));
+          const h = Math.min(200, Math.max(40, inl.heightPt));
+          atoms.push({
+            kind: "placeholder",
+            widthPt: w,
+            heightPt: h,
+            imgW: w,
+            imgH: h,
+            placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
             link: inl.link
           });
         }
@@ -6158,7 +6969,7 @@ button.active {
         continue;
       }
       const availW = Math.max(24, isFirst ? firstLineMaxW : contLineMaxW);
-      if (atom.kind === "image" && atom.imgW && atom.imgH && atom.imgW > availW) {
+      if ((atom.kind === "image" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
         const scale = availW / atom.imgW;
         atom.imgW = availW;
         atom.imgH = atom.imgH * scale;
@@ -6190,7 +7001,7 @@ button.active {
         continue;
       cur.push(atom);
       curW += atom.widthPt;
-      if (atom.kind === "image") {
+      if (atom.kind === "image" || atom.kind === "placeholder") {
         maxImgH = Math.max(maxImgH, atom.heightPt);
       } else {
         maxF = Math.max(maxF, atom.heightPt);
@@ -6283,6 +7094,13 @@ button.active {
           return model.metadata.author;
         if (fieldKind === "SUBJECT" && model.metadata.subject)
           return model.metadata.subject;
+        if (fieldKind === "STYLEREF" && fieldTarget && model.outline.length > 0 && (!fallback || /Error!/i.test(fallback))) {
+          const hm = /(\d)/.exec(fieldTarget);
+          const lvl = hm ? parseInt(hm[1], 10) : 1;
+          const match = model.outline.find((o) => o.level === lvl) ?? model.outline[0];
+          if (match)
+            return match.text;
+        }
         if (fieldKind === "PAGEREF" && fieldTarget) {
           const pg = knownBookmarkPages.get(fieldTarget);
           if (pg)
@@ -6332,6 +7150,18 @@ button.active {
           }
           if (atom.anchorSelfId && allowPageBreakRecord) {
             recordAnchor(atom.anchorSelfId, x, topY);
+          }
+          if (atom.kind === "placeholder" && atom.imgW && atom.imgH) {
+            const boxBottomY = page.heightPt - (topY + atom.imgH);
+            page.ops.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
+            const label = atom.placeholderLabel ?? "[Figure]";
+            const lfs = 8.5;
+            const lw = measureTextPt(label, "F1", lfs);
+            const lx = x + Math.max(4, (atom.imgW - lw) / 2);
+            const ly = boxBottomY + atom.imgH / 2 - lfs * 0.35;
+            page.ops.push(`BT /F1 ${fmt(lfs)} Tf 0.28 0.34 0.42 rg ${fmt(lx)} ${fmt(ly)} Td ${pdfLiteralString(label)} Tj ET`);
+            x += atom.widthPt;
+            continue;
           }
           if (atom.kind === "image" && atom.imgName && atom.imgW && atom.imgH) {
             const imgBottomPdfY = page.heightPt - (topY + atom.imgH);
@@ -6492,6 +7322,34 @@ button.active {
           cursorY = localY;
         return localY;
       };
+      const measureTableHeight = (tbl, availW) => {
+        const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [availW];
+        const totalW = colWidths.reduce((a, b) => a + b, 0);
+        if (totalW > availW && totalW > 0) {
+          const sc = availW / totalW;
+          for (let i = 0;i < colWidths.length; i++)
+            colWidths[i] *= sc;
+        }
+        let h = 10;
+        for (const row of tbl.rows) {
+          let maxH = 16;
+          let cIdx = 0;
+          for (const cell of row.cells) {
+            let cw = 0;
+            for (let k = 0;k < cell.colSpan; k++)
+              cw += colWidths[cIdx + k] ?? 48;
+            if (!cell.skipped && cell.rowSpan === 1) {
+              const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+              const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
+              if (ch > maxH)
+                maxH = ch;
+            }
+            cIdx += cell.colSpan;
+          }
+          h += maxH;
+        }
+        return h;
+      };
       const measureCellHeight = (blocks, cellInnerW) => {
         let h = 0;
         for (const blk of blocks) {
@@ -6502,12 +7360,12 @@ button.active {
             const lines = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
             h += st.spaceBeforePt + lines.reduce((s, l) => s + l.heightPt, 0) + st.spaceAfterPt;
           } else {
-            h += blk.rows.length * 22 + 8;
+            h += measureTableHeight(blk, cellInnerW);
           }
         }
         return Math.max(14, h);
       };
-      const layoutTable = (tbl, sec, areaLeft, areaWidth) => {
+      const layoutTable = (tbl, sec, areaLeft, areaWidth, allowPageBreak = true, boxStartY) => {
         const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [areaWidth];
         let totalW = colWidths.reduce((a, b) => a + b, 0);
         if (totalW > areaWidth && totalW > 0) {
@@ -6525,6 +7383,7 @@ button.active {
         for (let i = 0;i < colWidths.length; i++)
           colXs.push(colXs[i] + colWidths[i]);
         const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
+        const maxSinglePageH = Math.max(80, pageBottomLimit - sec.marginTopPt);
         const tb = tbl.borders;
         const defaultBorder = { style: "single", widthPt: 0.5, color: "#CBD5E1" };
         const rowHeights = tbl.rows.map((row) => {
@@ -6535,7 +7394,7 @@ button.active {
             for (let k = 0;k < cell.colSpan; k++)
               cw += colWidths[cIdx + k] ?? 60;
             if (!cell.skipped && cell.rowSpan === 1) {
-              const innerW = Math.max(16, cw - cell.padLeftPt - cell.padRightPt);
+              const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
               const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
               if (ch > maxH)
                 maxH = ch;
@@ -6545,10 +7404,12 @@ button.active {
           return maxH;
         });
         const headerRows = tbl.rows.map((r, i) => ({ r, i })).filter((x) => x.r.isHeader);
-        const renderRow = (rIdx) => {
+        const headerTotalH = headerRows.reduce((s, h) => s + rowHeights[h.i], 0);
+        let localY = allowPageBreak ? cursorY : boxStartY ?? cursorY;
+        const renderRowSlice = (rIdx, pageEndRowIdx) => {
           const row = tbl.rows[rIdx];
           const rh = rowHeights[rIdx];
-          const rowTopY = cursorY;
+          const rowTopY = localY;
           const isFirstRow = rIdx === 0;
           const isLastRow = rIdx === tbl.rows.length - 1;
           let cIdx = 0;
@@ -6560,10 +7421,15 @@ button.active {
             const x2 = x1 + cw;
             const isFirstCol = cIdx === 0;
             const isLastCol = cIdx + cell.colSpan >= colWidths.length;
+            const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBorder;
+            const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBorder;
+            const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
+            const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
             if (!cell.skipped) {
               let spanH = rh;
-              for (let s = 1;s < cell.rowSpan && rIdx + s < rowHeights.length; s++) {
-                spanH += rowHeights[rIdx + s];
+              const maxSpanRow = Math.min(tbl.rows.length - 1, Math.min(rIdx + cell.rowSpan - 1, pageEndRowIdx));
+              for (let s = rIdx + 1;s <= maxSpanRow; s++) {
+                spanH += rowHeights[s];
               }
               const pdfTop = curPage.heightPt - rowTopY;
               const pdfBot = pdfTop - spanH;
@@ -6571,39 +7437,169 @@ button.active {
                 const [r, g, b] = hexToRgb01(cell.bgColor);
                 curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
               }
-              const topB = cell.borders.top ?? (isFirstRow ? tb.top : tb.insideH) ?? defaultBorder;
-              const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? defaultBorder;
-              const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
-              const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
               drawBorderLine(curPage.ops, x1, pdfTop, x2, pdfTop, topB);
               drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
               drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
               drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
               let cellY = rowTopY + cell.padTopPt;
-              const innerW = Math.max(16, cw - cell.padLeftPt - cell.padRightPt);
+              const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
               for (const blk of cell.blocks) {
                 if (blk.kind === "paragraph") {
                   cellY = layoutParagraphInBox(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
+                } else {
+                  cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
                 }
+              }
+            } else {
+              const pdfTop = curPage.heightPt - rowTopY;
+              const pdfBot = pdfTop - rh;
+              drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
+              drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
+              if (rIdx === pageEndRowIdx || isLastRow) {
+                drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
               }
             }
             cIdx += cell.colSpan;
           }
-          cursorY = rowTopY + rh;
+          localY = rowTopY + rh;
+          if (allowPageBreak)
+            cursorY = localY;
         };
-        cursorY += 4;
-        for (let rIdx = 0;rIdx < tbl.rows.length; rIdx++) {
+        const renderGiantRowSplit = (rIdx) => {
+          const row = tbl.rows[rIdx];
+          const cellEntries = [];
+          let cIdx = 0;
+          for (const cell of row.cells) {
+            const x1 = colXs[cIdx] ?? tableLeft;
+            let cw = 0;
+            for (let k = 0;k < cell.colSpan; k++)
+              cw += colWidths[cIdx + k] ?? 60;
+            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            const entriesList = [];
+            if (!cell.skipped) {
+              for (const blk of cell.blocks) {
+                if (blk.kind === "paragraph") {
+                  const st = blk.style;
+                  const atoms = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+                  const aw = Math.max(14, innerW - st.indentLeftPt - st.indentRightPt);
+                  const wrapped = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
+                  for (const wl of wrapped) {
+                    entriesList.push({ line: wl, para: blk, indentLeft: st.indentLeftPt, areaW: aw });
+                  }
+                }
+              }
+            }
+            cellEntries.push({
+              x1,
+              cw,
+              cell,
+              isFirstCol: cIdx === 0,
+              isLastCol: cIdx + cell.colSpan >= colWidths.length,
+              lines: entriesList,
+              cursor: 0
+            });
+            cIdx += cell.colSpan;
+          }
+          let firstSlice = true;
+          while (cellEntries.some((ce) => ce.cursor < ce.lines.length) || firstSlice) {
+            if (!firstSlice) {
+              startPageForSection(sec);
+              localY = cursorY;
+              for (const hr of headerRows) {
+                if (hr.i < rIdx)
+                  renderRowSlice(hr.i, hr.i);
+              }
+            }
+            const sliceTopY = localY;
+            const availH = Math.max(36, pageBottomLimit - sliceTopY);
+            let sliceMaxH = 18;
+            const counts = cellEntries.map((ce) => {
+              let h = ce.cell.padTopPt + ce.cell.padBottomPt;
+              let n = 0;
+              while (ce.cursor + n < ce.lines.length) {
+                const lh = ce.lines[ce.cursor + n].line.heightPt;
+                if (n > 0 && h + lh > availH)
+                  break;
+                h += lh;
+                n++;
+              }
+              if (h > sliceMaxH)
+                sliceMaxH = h;
+              return n;
+            });
+            const pdfTop = curPage.heightPt - sliceTopY;
+            const pdfBot = pdfTop - sliceMaxH;
+            cellEntries.forEach((ce, idx) => {
+              const topB = ce.cell.borders.top ?? tb.insideH ?? defaultBorder;
+              const botB = ce.cell.borders.bottom ?? tb.insideH ?? defaultBorder;
+              const leftB = ce.cell.borders.left ?? (ce.isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
+              const rightB = ce.cell.borders.right ?? (ce.isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
+              if (ce.cell.bgColor) {
+                const [r, g, b] = hexToRgb01(ce.cell.bgColor);
+                curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re f Q`);
+              }
+              drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1 + ce.cw, pdfTop, topB);
+              drawBorderLine(curPage.ops, ce.x1, pdfBot, ce.x1 + ce.cw, pdfBot, botB);
+              drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1, pdfBot, leftB);
+              drawBorderLine(curPage.ops, ce.x1 + ce.cw, pdfTop, ce.x1 + ce.cw, pdfBot, rightB);
+              let cy = sliceTopY + ce.cell.padTopPt;
+              const take = counts[idx];
+              for (let k = 0;k < take; k++) {
+                const item = ce.lines[ce.cursor + k];
+                emitWrappedLine(curPage, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true);
+                cy += item.line.heightPt;
+              }
+              ce.cursor += take;
+            });
+            localY = sliceTopY + sliceMaxH;
+            cursorY = localY;
+            firstSlice = false;
+          }
+        };
+        localY += 4;
+        if (allowPageBreak)
+          cursorY = localY;
+        let rIdx = 0;
+        while (rIdx < tbl.rows.length) {
           const rh = rowHeights[rIdx];
-          if (cursorY + rh > pageBottomLimit && cursorY > sec.marginTopPt + 2) {
+          if (allowPageBreak && rh > maxSinglePageH - headerTotalH && !tbl.rows[rIdx].isHeader) {
+            if (localY + 60 > pageBottomLimit && localY > sec.marginTopPt + 2) {
+              startPageForSection(sec);
+              localY = cursorY;
+              for (const hr of headerRows) {
+                if (hr.i < rIdx)
+                  renderRowSlice(hr.i, hr.i);
+              }
+            }
+            renderGiantRowSplit(rIdx);
+            rIdx++;
+            continue;
+          }
+          if (allowPageBreak && localY + rh > pageBottomLimit && localY > sec.marginTopPt + 2) {
             startPageForSection(sec);
+            localY = cursorY;
             for (const hr of headerRows) {
               if (hr.i < rIdx)
-                renderRow(hr.i);
+                renderRowSlice(hr.i, hr.i);
             }
           }
-          renderRow(rIdx);
+          let pageEndRow = rIdx;
+          if (allowPageBreak) {
+            let simY = localY + rh;
+            while (pageEndRow + 1 < tbl.rows.length && simY + rowHeights[pageEndRow + 1] <= pageBottomLimit) {
+              pageEndRow++;
+              simY += rowHeights[pageEndRow];
+            }
+          } else {
+            pageEndRow = tbl.rows.length - 1;
+          }
+          renderRowSlice(rIdx, pageEndRow);
+          rIdx++;
         }
-        cursorY += 6;
+        localY += 6;
+        if (allowPageBreak)
+          cursorY = localY;
+        return localY;
       };
       for (let sIdx = 0;sIdx < model.sections.length; sIdx++) {
         const sec = model.sections[sIdx];
@@ -6803,7 +7799,8 @@ endstream`);
       const imId = allocObj();
       imgObjIds.set(res.name, imId);
       const filter = res.isJpeg ? "/Filter /DCTDecode " : res.compressed ? "/Filter /FlateDecode " : "";
-      setObjStream(imId, `<< /Type /XObject /Subtype /Image /Width ${res.width} /Height ${res.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 ${filter}${smaskRef}/Length ${res.data.length} >>`, res.data);
+      const decodeStr = res.colorSpace === "/DeviceCMYK" ? "/Decode [1 0 1 0 1 0 1 0] " : "";
+      setObjStream(imId, `<< /Type /XObject /Subtype /Image /Width ${res.width} /Height ${res.height} /ColorSpace ${res.colorSpace} /BitsPerComponent 8 ${decodeStr}${filter}${smaskRef}/Length ${res.data.length} >>`, res.data);
     }
     const pageObjIds = pass2.pages.map(() => allocObj());
     let externalLinkCount = 0;
@@ -7116,8 +8113,13 @@ ${xrefOffset}
         case "math":
           return `<span class="doc-math" title="Office Math (OMML)">${escHtml(inl.text)}</span>`;
         case "image": {
-          const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
-          const imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+          let imgTag;
+          if (!inl.browserRenderable) {
+            imgTag = `<span class="doc-img-placeholder" style="width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
+          } else {
+            const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
+            imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+          }
           if (inl.link?.kind === "external" && inl.link.url) {
             return `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer">${imgTag}</a>`;
           }
@@ -7132,6 +8134,12 @@ ${xrefOffset}
             displayText = String(ctx.bookmarkPages.get(inl.fieldTarget));
           } else if (inl.fieldKind === "NUMPAGES" && ctx.totalPages) {
             displayText = String(ctx.totalPages);
+          } else if (inl.fieldKind === "STYLEREF" && inl.fieldTarget && model.outline.length > 0 && (!displayText || /Error!/i.test(displayText))) {
+            const hm = /(\d)/.exec(inl.fieldTarget);
+            const lvl = hm ? parseInt(hm[1], 10) : 1;
+            const match = model.outline.find((o) => o.level === lvl) ?? model.outline[0];
+            if (match)
+              displayText = match.text;
           }
           const classes = ["doc-run"];
           if (inl.style.vanish)
@@ -7181,8 +8189,16 @@ ${xrefOffset}
       const sectBreakHtml = p.sectionBreakAfter ? `<div class="fm-sect-break" role="separator"><span>Section Break (${escHtml(p.sectionBreakAfter)})</span></div>` : "";
       return `${pageBreakHtml}<${tag}${anchorAttr} class="doc-p${st.headingLevel ? ` doc-h${st.headingLevel}` : ""}" style="${cssParts.join(";")}">${listHtml}${bodyHtml}${endMark}</${tag}>${sectBreakHtml}`;
     };
-    const renderTable = (tbl) => {
-      const tblCss = ["border-collapse:collapse", "margin:6pt 0", "max-width:100%"];
+    const renderTable = (tbl, availWidthPt = 468) => {
+      const isWide = tbl.totalWidthPt > availWidthPt || tbl.colWidthsPt.length >= 6;
+      const widthScale = tbl.totalWidthPt > availWidthPt && tbl.totalWidthPt > 0 ? availWidthPt / tbl.totalWidthPt : 1;
+      const tblCss = [
+        "border-collapse:collapse",
+        "margin:6pt 0",
+        "width:100%",
+        "max-width:100%",
+        isWide ? "table-layout:fixed" : "table-layout:auto"
+      ];
       if (tbl.align === "center")
         tblCss.push("margin-left:auto;margin-right:auto");
       else if (tbl.align === "right")
@@ -7200,14 +8216,18 @@ ${xrefOffset}
           const botB = cell.borders.bottom ?? (isLastRow ? tb.bottom : tb.insideH) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
           const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
           const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
+          const scaledW = cell.widthPt * widthScale;
+          const widthPct = tbl.totalWidthPt > 0 ? (cell.widthPt / tbl.totalWidthPt * 100).toFixed(2) : "";
           const cellCss = [
-            `width:${cell.widthPt.toFixed(1)}pt`,
+            isWide && widthPct ? `width:${widthPct}%` : `width:${scaledW.toFixed(1)}pt`,
             `vertical-align:${cell.vAlign === "center" ? "middle" : cell.vAlign}`,
             `padding:${cell.padTopPt.toFixed(1)}pt ${cell.padRightPt.toFixed(1)}pt ${cell.padBottomPt.toFixed(1)}pt ${cell.padLeftPt.toFixed(1)}pt`,
             `border-top:${borderToCss(topB)}`,
             `border-bottom:${borderToCss(botB)}`,
             `border-left:${borderToCss(leftB)}`,
-            `border-right:${borderToCss(rightB)}`
+            `border-right:${borderToCss(rightB)}`,
+            "overflow-wrap:anywhere",
+            "word-break:break-word"
           ];
           if (cell.bgColor)
             cellCss.push(`background-color:${cell.bgColor}`);
@@ -7217,19 +8237,20 @@ ${xrefOffset}
             attrs.push(`colspan="${cell.colSpan}"`);
           if (cell.rowSpan > 1)
             attrs.push(`rowspan="${cell.rowSpan}"`);
-          const innerHtml = cell.blocks.map((b, bIdx) => renderBlock(b, bIdx === cell.blocks.length - 1)).join("");
+          const innerHtml = cell.blocks.map((b, bIdx) => renderBlock(b, bIdx === cell.blocks.length - 1, Math.max(40, scaledW - cell.padLeftPt - cell.padRightPt))).join("");
           return `<${tag} class="doc-td" ${attrs.join(" ")} style="${cellCss.join(";")}">${innerHtml}</${tag}>`;
         }).join("");
         return `<tr class="doc-tr">${cellsHtml}<td class="fm-row-mark" aria-hidden="true">¤</td></tr>`;
       }).join("");
       return `<table class="doc-table" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
     };
-    const renderBlock = (block, isLastInCell = false) => {
+    const renderBlock = (block, isLastInCell = false, availWidthPt = 468) => {
       if (block.kind === "paragraph")
         return renderParagraph(block, isLastInCell);
-      return renderTable(block);
+      return renderTable(block, availWidthPt);
     };
     const renderSection = (sec, sIdx) => {
+      const contentW = Math.max(120, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
       const pageCss = [
         `--page-w:${sec.widthPt.toFixed(1)}pt`,
         `--page-min-h:${sec.heightPt.toFixed(1)}pt`,
@@ -7238,9 +8259,9 @@ ${xrefOffset}
         `--pad-b:${sec.marginBottomPt.toFixed(1)}pt`,
         `--pad-l:${sec.marginLeftPt.toFixed(1)}pt`
       ].join(";");
-      const headerHtml = sec.headerBlocks.length > 0 ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b)).join("")}</header>` : "";
-      const bodyHtml = sec.blocks.map((b) => renderBlock(b)).join("");
-      const footerHtml = sec.footerBlocks.length > 0 ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b)).join("")}</footer>` : "";
+      const headerHtml = sec.headerBlocks.length > 0 ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</header>` : "";
+      const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, contentW)).join("");
+      const footerHtml = sec.footerBlocks.length > 0 ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</footer>` : "";
       return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCss}">${headerHtml}<div class="doc-body">${bodyHtml}</div>${footerHtml}</section>`;
     };
     let html = `<div class="doc-root">`;
@@ -7299,6 +8320,8 @@ ${xrefOffset}
   .doc-commented { background: rgba(254, 243, 199, 0.55); border-bottom: 1px dashed #D97706; }
   .doc-math { font-family: "Cambria Math", Georgia, serif; font-style: italic; background: #F8FAFC; padding: 1px 4px; border-radius: 3px; }
   .doc-table { width: 100%; }
+  .doc-img-placeholder { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1.5px dashed #94A3B8; background: #F8FAFC; color: #475569; border-radius: 6px; padding: 8px 12px; font-size: 9pt; text-align: center; vertical-align: middle; max-width: 100%; }
+  .doc-img-placeholder strong { font-size: 9.5pt; color: #1E3A5F; }
   .doc-notes-title { font-weight: 700; font-size: 11pt; color: #334155; border-bottom: 1px solid #CBD5E1; padding-bottom: 4pt; margin-bottom: 8pt; }
   .doc-note-item { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6pt; font-size: 9.5pt; }
   .doc-note-body { flex: 1; }
@@ -7349,7 +8372,7 @@ ${xrefOffset}
     }
     const opc = repairOpcPackage(entries, diagnostics);
     const wml = repairWordprocessingML(opc, entries, diagnostics);
-    const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors);
+    const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
     const pdfResult = await generateNativePdf(model);
     const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
     if (mainDoc && pdfResult.bookmarkPages.size > 0) {
@@ -7364,11 +8387,18 @@ ${xrefOffset}
           }
         }
       }
-      for (const p of findAll(mainDoc, "p")) {
+      const stampPagerefsInContainer = (container) => {
         let activePagerefTarget = null;
         let inResult = false;
-        for (const ch of p.children) {
-          if (ch.kind !== "element" || localName(ch.name) !== "r")
+        for (const ch of container.children) {
+          if (ch.kind !== "element")
+            continue;
+          const ln = localName(ch.name);
+          if (ln === "hyperlink") {
+            stampPagerefsInContainer(ch);
+            continue;
+          }
+          if (ln !== "r")
             continue;
           const fc = findAll(ch, "fldChar")[0];
           if (fc) {
@@ -7398,6 +8428,9 @@ ${xrefOffset}
             }
           }
         }
+      };
+      for (const p of findAll(mainDoc, "p")) {
+        stampPagerefsInContainer(p);
       }
     }
     const repairedXml = new Map;

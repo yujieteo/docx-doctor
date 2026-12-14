@@ -431,6 +431,8 @@ button.active {
 .doc-commented { background: rgba(254, 243, 199, 0.55); border-bottom: 1px dashed #d97706; }
 .doc-math { font-family: Georgia, serif; font-style: italic; background: #f8fafc; padding: 1px 4px; border-radius: 3px; }
 .doc-table { width: 100%; }
+.doc-img-placeholder { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1.5px dashed #94a3b8; background: #f8fafc; color: #475569; border-radius: 6px; padding: 8px 12px; font-size: 9pt; text-align: center; vertical-align: middle; max-width: 100%; }
+.doc-img-placeholder strong { font-size: 9.5pt; color: #1e3a5f; }
 .doc-notes-title { font-weight: 700; font-size: 11pt; color: #334155; border-bottom: 1px solid #cbd5e1; padding-bottom: 4pt; margin-bottom: 8pt; }
 .doc-note-item { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6pt; font-size: 9.5pt; }
 .doc-note-body { flex: 1; }

@@ -28,7 +28,7 @@ export async function diagnoseAndRepairDocx(
   const wml = repairWordprocessingML(opc, entries, diagnostics);
 
   // Stage 5: Build resolved Document Model & Native Vector PDF (two-pass computes exact page numbers!)
-  const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors);
+  const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
   const pdfResult = await generateNativePdf(model);
 
   // Stamp computed PAGEREF page numbers back into the repaired document.xml before final ZIP pack!
@@ -45,12 +45,18 @@ export async function diagnoseAndRepairDocx(
         }
       }
     }
-    // Also update complex PAGEREF fields
-    for (const p of findAll(mainDoc, "p")) {
+    // Also update complex PAGEREF fields (including nested inside <w:hyperlink> in TOCs!)
+    const stampPagerefsInContainer = (container: import("./xml").XmlElement) => {
       let activePagerefTarget: string | null = null;
       let inResult = false;
-      for (const ch of p.children) {
-        if (ch.kind !== "element" || localName(ch.name) !== "r") continue;
+      for (const ch of container.children) {
+        if (ch.kind !== "element") continue;
+        const ln = localName(ch.name);
+        if (ln === "hyperlink") {
+          stampPagerefsInContainer(ch);
+          continue;
+        }
+        if (ln !== "r") continue;
         const fc = findAll(ch, "fldChar")[0];
         if (fc) {
           const ft = getAttr(fc, "w:fldCharType");
@@ -78,6 +84,9 @@ export async function diagnoseAndRepairDocx(
           }
         }
       }
+    };
+    for (const p of findAll(mainDoc, "p")) {
+      stampPagerefsInContainer(p);
     }
   }
 

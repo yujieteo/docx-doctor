@@ -154,8 +154,13 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
         return `<span class="doc-math" title="Office Math (OMML)">${escHtml(inl.text)}</span>`;
 
       case "image": {
-        const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
-        const imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+        let imgTag: string;
+        if (!inl.browserRenderable) {
+          imgTag = `<span class="doc-img-placeholder" style="width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
+        } else {
+          const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
+          imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+        }
         if (inl.link?.kind === "external" && inl.link.url) {
           return `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer">${imgTag}</a>`;
         }
@@ -167,11 +172,16 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
 
       case "text": {
         let displayText = inl.text;
-        // Inject exact computed page number for PAGEREF / NUMPAGES if available
+        // Inject exact computed page number for PAGEREF / NUMPAGES / STYLEREF if available
         if (inl.fieldKind === "PAGEREF" && inl.fieldTarget && ctx.bookmarkPages?.has(inl.fieldTarget)) {
           displayText = String(ctx.bookmarkPages.get(inl.fieldTarget)!);
         } else if (inl.fieldKind === "NUMPAGES" && ctx.totalPages) {
           displayText = String(ctx.totalPages);
+        } else if (inl.fieldKind === "STYLEREF" && inl.fieldTarget && model.outline.length > 0 && (!displayText || /Error!/i.test(displayText))) {
+          const hm = /(\d)/.exec(inl.fieldTarget);
+          const lvl = hm ? parseInt(hm[1], 10) : 1;
+          const match = model.outline.find((o) => o.level === lvl) ?? model.outline[0];
+          if (match) displayText = match.text;
         }
 
         const classes: string[] = ["doc-run"];
@@ -233,8 +243,16 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
     return `${pageBreakHtml}<${tag}${anchorAttr} class="doc-p${st.headingLevel ? ` doc-h${st.headingLevel}` : ""}" style="${cssParts.join(";")}">${listHtml}${bodyHtml}${endMark}</${tag}>${sectBreakHtml}`;
   };
 
-  const renderTable = (tbl: TableBlock): string => {
-    const tblCss: string[] = ["border-collapse:collapse", "margin:6pt 0", "max-width:100%"];
+  const renderTable = (tbl: TableBlock, availWidthPt = 468): string => {
+    const isWide = tbl.totalWidthPt > availWidthPt || tbl.colWidthsPt.length >= 6;
+    const widthScale = tbl.totalWidthPt > availWidthPt && tbl.totalWidthPt > 0 ? availWidthPt / tbl.totalWidthPt : 1;
+    const tblCss: string[] = [
+      "border-collapse:collapse",
+      "margin:6pt 0",
+      "width:100%",
+      "max-width:100%",
+      isWide ? "table-layout:fixed" : "table-layout:auto",
+    ];
     if (tbl.align === "center") tblCss.push("margin-left:auto;margin-right:auto");
     else if (tbl.align === "right") tblCss.push("margin-left:auto");
     const tb = tbl.borders;
@@ -253,14 +271,18 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
             const leftB = cell.borders.left ?? (isFirstCol ? tb.left : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
             const rightB = cell.borders.right ?? (isLastCol ? tb.right : tb.insideV) ?? { style: "single", widthPt: 0.5, color: "#D1D5DB" };
 
+            const scaledW = cell.widthPt * widthScale;
+            const widthPct = tbl.totalWidthPt > 0 ? ((cell.widthPt / tbl.totalWidthPt) * 100).toFixed(2) : "";
             const cellCss: string[] = [
-              `width:${cell.widthPt.toFixed(1)}pt`,
+              isWide && widthPct ? `width:${widthPct}%` : `width:${scaledW.toFixed(1)}pt`,
               `vertical-align:${cell.vAlign === "center" ? "middle" : cell.vAlign}`,
               `padding:${cell.padTopPt.toFixed(1)}pt ${cell.padRightPt.toFixed(1)}pt ${cell.padBottomPt.toFixed(1)}pt ${cell.padLeftPt.toFixed(1)}pt`,
               `border-top:${borderToCss(topB)}`,
               `border-bottom:${borderToCss(botB)}`,
               `border-left:${borderToCss(leftB)}`,
               `border-right:${borderToCss(rightB)}`,
+              "overflow-wrap:anywhere",
+              "word-break:break-word",
             ];
             if (cell.bgColor) cellCss.push(`background-color:${cell.bgColor}`);
 
@@ -270,7 +292,7 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
             if (cell.rowSpan > 1) attrs.push(`rowspan="${cell.rowSpan}"`);
 
             const innerHtml = cell.blocks
-              .map((b, bIdx) => renderBlock(b, bIdx === cell.blocks.length - 1))
+              .map((b, bIdx) => renderBlock(b, bIdx === cell.blocks.length - 1, Math.max(40, scaledW - cell.padLeftPt - cell.padRightPt)))
               .join("");
 
             return `<${tag} class="doc-td" ${attrs.join(" ")} style="${cellCss.join(";")}">${innerHtml}</${tag}>`;
@@ -283,12 +305,13 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
     return `<table class="doc-table" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
   };
 
-  const renderBlock = (block: DocBlock, isLastInCell = false): string => {
+  const renderBlock = (block: DocBlock, isLastInCell = false, availWidthPt = 468): string => {
     if (block.kind === "paragraph") return renderParagraph(block, isLastInCell);
-    return renderTable(block);
+    return renderTable(block, availWidthPt);
   };
 
   const renderSection = (sec: DocSection, sIdx: number): string => {
+    const contentW = Math.max(120, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
     const pageCss = [
       `--page-w:${sec.widthPt.toFixed(1)}pt`,
       `--page-min-h:${sec.heightPt.toFixed(1)}pt`,
@@ -300,12 +323,12 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
 
     const headerHtml =
       sec.headerBlocks.length > 0
-        ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b)).join("")}</header>`
+        ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</header>`
         : "";
-    const bodyHtml = sec.blocks.map((b) => renderBlock(b)).join("");
+    const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, contentW)).join("");
     const footerHtml =
       sec.footerBlocks.length > 0
-        ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b)).join("")}</footer>`
+        ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</footer>`
         : "";
 
     return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCss}">${headerHtml}<div class="doc-body">${bodyHtml}</div>${footerHtml}</section>`;
@@ -371,6 +394,8 @@ export function buildStandaloneDocumentHtml(title: string, renderedHtml: string)
   .doc-commented { background: rgba(254, 243, 199, 0.55); border-bottom: 1px dashed #D97706; }
   .doc-math { font-family: "Cambria Math", Georgia, serif; font-style: italic; background: #F8FAFC; padding: 1px 4px; border-radius: 3px; }
   .doc-table { width: 100%; }
+  .doc-img-placeholder { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1.5px dashed #94A3B8; background: #F8FAFC; color: #475569; border-radius: 6px; padding: 8px 12px; font-size: 9pt; text-align: center; vertical-align: middle; max-width: 100%; }
+  .doc-img-placeholder strong { font-size: 9.5pt; color: #1E3A5F; }
   .doc-notes-title { font-weight: 700; font-size: 11pt; color: #334155; border-bottom: 1px solid #CBD5E1; padding-bottom: 4pt; margin-bottom: 8pt; }
   .doc-note-item { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6pt; font-size: 9.5pt; }
   .doc-note-body { flex: 1; }
