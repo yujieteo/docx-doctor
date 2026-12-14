@@ -42,19 +42,18 @@ function boxBordersCss(b: BoxBorders): string {
   return rules.join(";");
 }
 
+const DEFAULT_FONT_STR = "Calibri, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+
 function runStyleToCss(st: ResolvedRunStyle): string {
-  const parts: string[] = [
-    `font-family:${st.fontFamily}`,
-    `font-size:${st.fontSizePt.toFixed(1)}pt`,
-    `color:${st.color}`,
-  ];
+  const parts: string[] = [];
+  if (st.fontFamily !== DEFAULT_FONT_STR) parts.push(`font-family:${st.fontFamily}`);
+  if (st.fontSizePt !== 11) parts.push(`font-size:${Math.round(st.fontSizePt * 10) / 10}pt`);
+  if (st.color !== "#111827") parts.push(`color:${st.color}`);
   if (st.bold) parts.push("font-weight:700");
   if (st.italic) parts.push("font-style:italic");
-  const decors: string[] = [];
-  if (st.underline) decors.push("underline");
-  if (st.strike || st.dstrike) decors.push("line-through");
-  if (decors.length > 0) {
-    parts.push(`text-decoration:${decors.join(" ")}`);
+  if (st.underline || st.strike || st.dstrike) {
+    const decors = st.underline && (st.strike || st.dstrike) ? "underline line-through" : st.underline ? "underline" : "line-through";
+    parts.push(`text-decoration:${decors}`);
     if (st.underline === "double") parts.push("text-decoration-style:double");
     else if (st.underline === "dotted") parts.push("text-decoration-style:dotted");
     else if (st.underline === "dashed") parts.push("text-decoration-style:dashed");
@@ -69,28 +68,39 @@ function runStyleToCss(st: ResolvedRunStyle): string {
 }
 
 function renderTextWithFormattingMarks(text: string): string {
-  // Replace spaces and NBSPs with zero-copy-corruption formatting mark spans
+  const len = text.length;
   let out = "";
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === " ") {
+  let segStart = 0;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 32) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += '<span class="fm-sp"> </span>';
-    } else if (ch === "\u00a0") {
+      segStart = i + 1;
+    } else if (c === 160) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += '<span class="fm-nbsp">&nbsp;</span>';
-    } else if (ch === "&") {
+      segStart = i + 1;
+    } else if (c === 38) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += "&amp;";
-    } else if (ch === "<") {
+      segStart = i + 1;
+    } else if (c === 60) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += "&lt;";
-    } else if (ch === ">") {
+      segStart = i + 1;
+    } else if (c === 62) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += "&gt;";
-    } else if (ch === '"') {
+      segStart = i + 1;
+    } else if (c === 34) {
+      if (i > segStart) out += text.slice(segStart, i);
       out += "&quot;";
-    } else {
-      out += ch;
+      segStart = i + 1;
     }
-    i++;
   }
+  if (segStart === 0) return text;
+  if (segStart < len) out += text.slice(segStart);
   return out;
 }
 
@@ -184,20 +194,23 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
           if (match) displayText = match.text;
         }
 
-        const classes: string[] = ["doc-run"];
-        if (inl.style.vanish) classes.push("doc-vanish");
-        if (inl.fieldInstr) classes.push("doc-field");
-        if (inl.commentIds && inl.commentIds.length > 0) classes.push("doc-commented");
-
         const css = runStyleToCss(inl.style);
         const contentHtml = renderTextWithFormattingMarks(displayText);
-        const fieldCodeHtml = inl.fieldInstr
-          ? `<span class="fm-field-code">{ ${escHtml(inl.fieldInstr)} }</span>`
-          : "";
-
-        let span = `<span class="${classes.join(" ")}" style="${css}"${
-          inl.fieldInstr ? ` data-field-instr="${escHtml(inl.fieldInstr)}" title="Field: { ${escHtml(inl.fieldInstr)} }"` : ""
-        }>${fieldCodeHtml}<span class="doc-field-val">${contentHtml}</span></span>`;
+        let span: string;
+        if (inl.fieldInstr || inl.style.vanish || (inl.commentIds && inl.commentIds.length > 0)) {
+          const classes: string[] = ["doc-run"];
+          if (inl.style.vanish) classes.push("doc-vanish");
+          if (inl.fieldInstr) classes.push("doc-field");
+          if (inl.commentIds && inl.commentIds.length > 0) classes.push("doc-commented");
+          const fieldCodeHtml = inl.fieldInstr ? `<span class="fm-field-code">{ ${escHtml(inl.fieldInstr)} }</span>` : "";
+          span = `<span class="${classes.join(" ")}"${css ? ` style="${css}"` : ""}${
+            inl.fieldInstr ? ` data-field-instr="${escHtml(inl.fieldInstr)}" title="Field: { ${escHtml(inl.fieldInstr)} }"` : ""
+          }>${fieldCodeHtml}${inl.fieldInstr ? `<span class="doc-field-val">${contentHtml}</span>` : contentHtml}</span>`;
+        } else if (css) {
+          span = `<span style="${css}">${contentHtml}</span>`;
+        } else {
+          span = contentHtml;
+        }
 
         if (inl.link?.kind === "external" && inl.link.url) {
           span = `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer" title="${escHtml(inl.link.url)}">${span}</a>`;
@@ -421,8 +434,8 @@ export function buildStandaloneDocumentHtml(title: string, renderedHtml: string)
   .show-fields .doc-field { background: #EFF6FF; border-radius: 3px; padding: 0 2px; }
   .show-fields .fm-field-code { display: inline; font-family: ui-monospace, monospace; font-size: 0.85em; color: #1D4ED8; }
   .show-fields .doc-field-val { display: none; }
-  :target { animation: flashTarget 1.4s ease; }
-  @keyframes flashTarget { 0% { background: #FEF08A; } 100% { background: transparent; } }
+  :target { animation: flashTarget 280ms cubic-bezier(0.23, 1, 0.32, 1); }
+  @keyframes flashTarget { 0% { background: rgba(13, 116, 206, 0.16); } 100% { background: transparent; } }
 </style>
 </head>
 <body>

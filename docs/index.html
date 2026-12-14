@@ -5,44 +5,128 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>docx-doctor — Forensic OOXML (.docx) Repair, Renderer &amp; Vector PDF Exporter</title>
 <style>
-:root {
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-alt: #f1f5f9;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --ink: #0f172a;
-  --ink-muted: #475569;
-  --ink-soft: #64748b;
-  --accent: #1d4ed8;
-  --accent-hover: #1e40af;
-  --teal: #0f766e;
-  --crit: #b91c1c;
-  --crit-bg: #fef2f2;
-  --err: #c2410c;
-  --err-bg: #fff7ed;
-  --warn: #a16207;
-  --warn-bg: #fefce8;
-  --ok: #15803d;
-  --ok-bg: #f0fdf4;
-  --info: #1d4ed8;
-  --info-bg: #eff6ff;
-  --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+/* Design tokens and interaction rules from teoyujie.org & emilkowal.ski (light only).
+   Mechanical invariants verified by test/style.test.ts:
+   1. Light-only (no prefers-color-scheme).
+   2. Strong ease-out only: var(--ease-out) = cubic-bezier(0.23, 1, 0.32, 1); never ease-in or bare ease-out.
+   3. Every UI transition and animation <= 300 ms.
+   4. Every :hover rule lives inside @media (hover: hover) and (pointer: fine).
+   5. Press feedback: scale(0.97) on :active over 150 ms var(--ease-out); reduced motion drops transform (--press: 1).
+   6. Keyboard :focus-visible shows layered --focus-ring immediately (no transition). */
+
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial");
+  size-adjust: 107.12%;
+  ascent-override: 90.44%;
+  descent-override: 22.52%;
+  line-gap-override: 0%;
 }
 
-* { box-sizing: border-box; }
+:root {
+  --bg: #fdfdfc;
+  --chip: #f9f9f8;
+  --line: #e9e9e7;
+  --select: #e2e1de;
+  --underline: #bcbbb5;
+  --underline-hover: #8d8d86;
+  --muted: #63635e;
+  --ink: #21201c;
+  --hover: #f5f4f4;
+  --card: #ffffff;
+  --card-edge: rgba(0, 0, 0, 0.08);
+  --shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
 
-html, body {
+  --gray1: #fcfcfc;
+  --gray2: #f8f8f8;
+  --gray3: #f3f3f3;
+  --gray4: #ededed;
+  --gray7: #dbdbdb;
+
+  /* Radix step 11 series colours (same scale & step as teoyujie.org; never adjacent grass + orange) */
+  --blue: #0d74ce;
+  --orange: #cc4e00;
+  --violet: #6550b9;
+  --grass: #2a7e3b;
+  --crimson: #cb1d63;
+  --cyan: #107d98;
+
+  --sans: "Inter", "Inter Fallback", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+  --text: 0.9375rem;
+  --small: 0.8125rem;
+  --code: 0.78125rem;
+  --leading: 1.5;
+  --leading-prose: 1.65;
+  --radius: 6px;
+  --press: 0.97;
+  --press-duration: 150ms;
+  --fade-duration: 150ms;
+  --tap: 44px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  --focus-ring:
+    0 0 0 1px rgba(0, 0, 0, 0.06),
+    0 1px 0 0 rgba(0, 0, 0, 0.08),
+    0 2px 2px 0 rgba(0, 0, 0, 0.04),
+    0 3px 3px 0 rgba(0, 0, 0, 0.02),
+    0 4px 4px 0 rgba(0, 0, 0, 0.01),
+    0 0 0 2px rgba(0, 0, 0, 0.15);
+}
+
+* {
+  box-sizing: border-box;
+  outline-color: var(--muted);
+}
+
+::selection {
+  background: var(--select);
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  height: 100%;
+}
+
+body {
   margin: 0;
-  padding: 0;
   height: 100%;
   background: var(--bg);
   color: var(--ink);
-  font-family: var(--sans);
-  font-size: 14px;
-  line-height: 1.5;
+  font: 400 var(--text)/var(--leading) var(--sans);
+  font-feature-settings: "liga" 1, "calt" 1, "cv01", "ss03";
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1, h2, h3 {
+  margin: 0;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+  text-decoration: underline 0.08em var(--underline);
+  text-underline-position: from-font;
+  touch-action: manipulation;
+}
+
+a:active {
+  text-decoration-color: var(--underline-hover);
+}
+
+button, [role="button"] {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 #app {
@@ -51,10 +135,66 @@ html, body {
   flex-direction: column;
 }
 
+/* Sonner-inspired tactile button with Kowalski press & focus ring */
+.button, button {
+  margin: 0;
+  padding: 6px 11px;
+  min-height: 32px;
+  background: var(--gray1);
+  border: 1px solid var(--gray4);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font: 500 var(--small)/1.35 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  transition:
+    transform var(--press-duration) var(--ease-out),
+    background-color var(--fade-duration) var(--ease-out),
+    border-color var(--fade-duration) var(--ease-out),
+    color var(--fade-duration) var(--ease-out);
+}
+
+button:not(:disabled):active {
+  transform: scale(var(--press));
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: var(--focus-ring);
+}
+
+button[data-active="true"] {
+  background: var(--gray3);
+  border-color: var(--gray7);
+  color: var(--ink);
+}
+
+button.primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #ffffff;
+}
+
+button.accent {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+}
+
+/* Top Navigation Bar */
 .topbar {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 20px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 10px 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -72,196 +212,159 @@ html, body {
 }
 
 .brand h1 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
 }
 
 .brand .tag {
-  font-size: 12px;
-  color: var(--ink-soft);
+  font-size: var(--small);
+  color: var(--muted);
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-
-button, .btn {
-  font-family: var(--sans);
-  font-size: 13px;
-  font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 6px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--ink);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
-  transition: background 0.12s, border-color 0.12s, color 0.12s;
+  align-items: center;
 }
 
-button:hover:not(:disabled) {
-  background: var(--surface-alt);
-}
-
-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-button.primary {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
-}
-
-button.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-
-button.teal {
-  background: var(--teal);
-  color: #fff;
-  border-color: var(--teal);
-}
-
-button.teal:hover:not(:disabled) {
-  background: #115e59;
-}
-
-button.active {
-  background: #eff6ff;
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
+/* Landing / Drop Screen (quiet single-column teoyujie.org rhythm) */
 .drop-screen {
   flex: 1;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 36px 20px;
+  padding: 64px 24px 72px;
 }
 
 .drop-card {
-  max-width: 680px;
+  max-width: 692px;
   width: 100%;
-  background: var(--surface);
-  border: 2px dashed var(--border-strong);
+  background: var(--card);
   border-radius: 12px;
-  padding: 40px 32px;
-  text-align: center;
-  transition: border-color 0.15s, background 0.15s;
+  box-shadow: inset 0 0 0 1px var(--card-edge);
+  padding: 36px 32px 32px;
+  transition:
+    background-color var(--fade-duration) var(--ease-out),
+    box-shadow var(--fade-duration) var(--ease-out);
 }
 
 .drop-card.dragover {
-  border-color: var(--accent);
-  background: #eff6ff;
+  background: var(--chip);
+  box-shadow: inset 0 0 0 1.5px var(--blue);
 }
 
 .drop-card h2 {
-  margin: 0 0 8px;
-  font-size: 20px;
-  letter-spacing: -0.02em;
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-bottom: 10px;
 }
 
-.drop-card p {
-  margin: 0 auto 20px;
-  max-width: 520px;
-  color: var(--ink-muted);
-  font-size: 13.5px;
+.drop-card > p {
+  color: var(--muted);
+  font-size: var(--text);
+  line-height: var(--leading-prose);
+  margin-bottom: 22px;
 }
 
 .drop-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
-  gap: 10px;
-  margin-bottom: 24px;
+  gap: 8px;
+  margin-bottom: 28px;
+}
+
+.drop-actions button {
+  min-height: 36px;
+  padding: 7px 14px;
 }
 
 .pipeline-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 10px;
-  text-align: left;
-  border-top: 1px solid var(--border);
-  padding-top: 20px;
-}
-
-.pipeline-item {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+  border-top: 1px solid var(--line);
+  padding-top: 22px;
 }
 
 .pipeline-item strong {
   display: block;
-  font-size: 12px;
+  font-size: var(--small);
+  font-weight: 600;
   color: var(--ink);
-  margin-bottom: 2px;
+  margin-bottom: 3px;
 }
 
 .pipeline-item span {
-  font-size: 11.5px;
-  color: var(--ink-soft);
+  display: block;
+  font-size: var(--small);
+  line-height: 1.48;
+  color: var(--muted);
 }
 
-/* Workspace after file loaded */
+/* Summary Strip & Tab Bar */
 .summary-bar {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 20px;
+  background: var(--chip);
+  border-bottom: 1px solid var(--line);
+  padding: 9px 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 
 .file-meta {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .file-name {
-  font-weight: 600;
+  font-weight: 500;
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: var(--code);
+  color: var(--ink);
 }
 
+.elapsed-meta {
+  font-family: var(--mono);
+  font-size: var(--code);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Quiet semantic badges (colour only where it carries meaning) */
 .pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 500;
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--muted);
 }
 
-.pill-ok { background: var(--ok-bg); color: var(--ok); border: 1px solid #bbf7d0; }
-.pill-crit { background: var(--crit-bg); color: var(--crit); border: 1px solid #fecaca; }
-.pill-err { background: var(--err-bg); color: var(--err); border: 1px solid #fed7aa; }
-.pill-warn { background: var(--warn-bg); color: var(--warn); border: 1px solid #fef08a; }
-.pill-info { background: var(--info-bg); color: var(--info); border: 1px solid #bfdbfe; }
-.pill-neutral { background: var(--surface-alt); color: var(--ink-muted); border: 1px solid var(--border); }
+.pill-ok { color: var(--grass); background: rgba(42, 126, 59, 0.06); box-shadow: inset 0 0 0 1px rgba(42, 126, 59, 0.22); }
+.pill-crit { color: var(--crimson); background: rgba(203, 29, 99, 0.06); box-shadow: inset 0 0 0 1px rgba(203, 29, 99, 0.22); }
+.pill-err { color: var(--orange); background: rgba(204, 78, 0, 0.06); box-shadow: inset 0 0 0 1px rgba(204, 78, 0, 0.22); }
+.pill-warn { color: var(--muted); background: var(--gray3); box-shadow: inset 0 0 0 1px var(--gray7); }
+.pill-info { color: var(--blue); background: rgba(13, 116, 206, 0.06); box-shadow: inset 0 0 0 1px rgba(13, 116, 206, 0.22); }
+.pill-neutral { color: var(--muted); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
 
 .tabs-bar {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 0 20px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -271,7 +374,7 @@ button.active {
 
 .tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
 }
 
 .tab-btn {
@@ -279,27 +382,32 @@ button.active {
   border-bottom: 2px solid transparent;
   border-radius: 0;
   background: transparent;
-  padding: 10px 14px;
-  font-weight: 600;
-  color: var(--ink-muted);
+  padding: 10px 12px;
+  min-height: 40px;
+  font-weight: 500;
+  color: var(--muted);
 }
 
-.tab-btn:hover {
+.tab-btn[data-active="true"] {
   background: transparent;
+  border-color: var(--ink);
   color: var(--ink);
-}
-
-.tab-btn.active {
-  background: transparent;
-  border-color: var(--accent);
-  color: var(--accent);
 }
 
 .preview-controls {
   display: flex;
   gap: 6px;
   align-items: center;
-  padding: 6px 0;
+  padding: 5px 0;
+}
+
+.zoom-readout {
+  font-family: var(--mono);
+  font-size: var(--code);
+  color: var(--muted);
+  min-width: 40px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .workspace {
@@ -308,7 +416,7 @@ button.active {
   min-height: 0;
 }
 
-/* Preview Layout */
+/* Preview Shell */
 .preview-shell {
   flex: 1;
   display: flex;
@@ -316,63 +424,66 @@ button.active {
 }
 
 .outline-sidebar {
-  width: 240px;
+  width: 248px;
   flex-shrink: 0;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
-  padding: 14px;
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+  padding: 16px 14px;
   overflow-y: auto;
   max-height: calc(100vh - 140px);
   position: sticky;
-  top: 108px;
+  top: 106px;
 }
 
 .sidebar-heading {
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 0.6875rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--ink-soft);
+  color: var(--muted);
   margin: 0 0 8px;
 }
 
 .outline-list {
   list-style: none;
-  margin: 0 0 18px;
+  margin: 0 0 20px;
   padding: 0;
 }
 
 .outline-item a {
   display: flex;
   justify-content: space-between;
-  gap: 6px;
-  padding: 4px 6px;
-  border-radius: 5px;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: var(--radius);
   text-decoration: none;
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: var(--small);
+  line-height: 1.38;
+  transition: transform var(--press-duration) var(--ease-out);
 }
 
-.outline-item a:hover {
-  background: var(--surface-alt);
-  color: var(--accent);
+.outline-item a:active {
+  transform: scale(var(--press));
 }
 
 .outline-page {
-  color: var(--ink-soft);
+  color: var(--muted);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .preview-canvas {
   flex: 1;
   overflow: auto;
-  padding: 24px;
-  background: #e2e8f0;
+  padding: 28px 24px 48px;
+  background: var(--gray3);
 }
 
-/* Rendered Document Styles */
+/* Rendered Document Sheet */
 .doc-root {
   display: flex;
   flex-direction: column;
@@ -385,11 +496,14 @@ button.active {
   width: var(--page-w, 612pt);
   max-width: 100%;
   min-height: var(--page-min-h, 792pt);
-  background: #ffffff;
+  background: var(--card);
   padding: var(--pad-t, 72pt) var(--pad-r, 72pt) var(--pad-b, 72pt) var(--pad-l, 72pt);
-  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.12);
-  border: 1px solid #cbd5e1;
+  box-shadow: var(--shadow), inset 0 0 0 1px var(--card-edge);
+  border-radius: 2px;
   position: relative;
+  font-family: Calibri, "Inter", "Inter Fallback", Arial, sans-serif;
+  font-size: 11pt;
+  color: #111827;
 }
 
 .doc-notes-sheet, .doc-comments-sheet {
@@ -398,14 +512,14 @@ button.active {
 }
 
 .doc-header {
-  border-bottom: 1px dashed #e2e8f0;
+  border-bottom: 1px dashed var(--line);
   padding-bottom: 6pt;
   margin-bottom: 12pt;
   opacity: 0.85;
 }
 
 .doc-footer {
-  border-top: 1px dashed #e2e8f0;
+  border-top: 1px dashed var(--line);
   padding-top: 6pt;
   margin-top: 16pt;
   opacity: 0.85;
@@ -421,49 +535,133 @@ button.active {
   padding-right: 4pt;
 }
 
-.doc-link { color: #1d4ed8; text-decoration: underline; cursor: pointer; }
-.doc-link-int { color: #0f766e; }
-.doc-fn-ref, .doc-fn-back { color: #1d4ed8; text-decoration: none; font-weight: 600; }
+.doc-link {
+  color: var(--blue);
+  text-decoration: underline 0.08em rgba(13, 116, 206, 0.45);
+  text-underline-position: from-font;
+  cursor: pointer;
+}
+
+.doc-link-int {
+  color: var(--violet);
+  text-decoration-color: rgba(101, 80, 185, 0.45);
+}
+
+.doc-fn-ref, .doc-fn-back {
+  color: var(--blue);
+  text-decoration: none;
+  font-weight: 600;
+}
+
 .doc-cm-badge {
   display: inline-block;
   font-size: 10px;
-  background: #fef3c7;
-  color: #92400e;
-  border: 1px solid #f59e0b;
+  background: rgba(204, 78, 0, 0.08);
+  color: var(--orange);
+  box-shadow: inset 0 0 0 1px rgba(204, 78, 0, 0.25);
   border-radius: 4px;
   padding: 0 4px;
   margin-left: 3px;
   text-decoration: none;
 }
-.doc-commented { background: rgba(254, 243, 199, 0.55); border-bottom: 1px dashed #d97706; }
-.doc-math { font-family: Georgia, serif; font-style: italic; background: #f8fafc; padding: 1px 4px; border-radius: 3px; }
-.doc-table { width: 100%; }
-.doc-img-placeholder { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1.5px dashed #94a3b8; background: #f8fafc; color: #475569; border-radius: 6px; padding: 8px 12px; font-size: 9pt; text-align: center; vertical-align: middle; max-width: 100%; }
-.doc-img-placeholder strong { font-size: 9.5pt; color: #1e3a5f; }
-.doc-notes-title { font-weight: 700; font-size: 11pt; color: #334155; border-bottom: 1px solid #cbd5e1; padding-bottom: 4pt; margin-bottom: 8pt; }
-.doc-note-item { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6pt; font-size: 9.5pt; }
-.doc-note-body { flex: 1; }
-.doc-comment-card { background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 10pt; }
-.doc-comment-meta { display: flex; justify-content: space-between; font-size: 9pt; color: #78350f; margin-bottom: 3px; }
 
-/* Formatting Marks Overlay */
+.doc-commented {
+  background: rgba(204, 78, 0, 0.08);
+  border-bottom: 1px dashed rgba(204, 78, 0, 0.45);
+}
+
+.doc-math {
+  font-family: Georgia, serif;
+  font-style: italic;
+  background: var(--chip);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.doc-table {
+  width: 100%;
+}
+
+.doc-img-placeholder {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: 1px dashed var(--underline);
+  background: var(--chip);
+  color: var(--muted);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  font-size: 9pt;
+  text-align: center;
+  vertical-align: middle;
+  max-width: 100%;
+}
+
+.doc-img-placeholder strong {
+  font-size: 9.5pt;
+  color: var(--ink);
+}
+
+.doc-notes-title {
+  font-weight: 600;
+  font-size: 10.5pt;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4pt;
+  margin-bottom: 8pt;
+}
+
+.doc-note-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  margin-bottom: 6pt;
+  font-size: 9.5pt;
+}
+
+.doc-note-body { flex: 1; }
+
+.doc-comment-card {
+  background: var(--chip);
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 10pt;
+}
+
+.doc-comment-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9pt;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+/* Formatting Marks Overlay (colour-coded with teoyujie.org blue & violet) */
 .fm-pilcrow, .fm-cell-mark, .fm-row-mark, .fm-br, .fm-bm-start, .fm-bm-end,
-.fm-page-break, .fm-col-break, .fm-sect-break, .fm-field-code { display: none; }
+.fm-page-break, .fm-col-break, .fm-sect-break, .fm-field-code {
+  display: none;
+}
+
 .doc-vanish { display: none; }
 .fm-tab { display: inline-block; width: 24pt; }
 
 .show-fm .fm-pilcrow, .show-fm .fm-cell-mark, .show-fm .fm-br {
   display: inline;
-  color: #2563eb;
+  color: var(--blue);
   opacity: 0.72;
   font-weight: 400;
   font-style: normal;
   user-select: none;
   margin-left: 1px;
 }
+
 .show-fm .fm-row-mark {
   display: table-cell;
-  color: #2563eb;
+  color: var(--blue);
   opacity: 0.65;
   font-size: 10pt;
   padding-left: 4px;
@@ -471,107 +669,208 @@ button.active {
   border: none !important;
   user-select: none;
 }
+
 .show-fm .fm-sp { position: relative; display: inline; }
-.show-fm .fm-sp::before { content: "·"; position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; color: #2563eb; opacity: 0.6; pointer-events: none; line-height: 1; }
+.show-fm .fm-sp::before {
+  content: "·";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+  color: var(--blue);
+  opacity: 0.56;
+  pointer-events: none;
+  line-height: 1;
+}
+
 .show-fm .fm-nbsp { position: relative; display: inline; }
-.show-fm .fm-nbsp::before { content: "°"; position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; color: #2563eb; opacity: 0.8; pointer-events: none; line-height: 1; }
-.show-fm .fm-tab { position: relative; display: inline-block; width: 24pt; height: 1em; vertical-align: baseline; }
-.show-fm .fm-tab::before { content: "→"; position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; color: #2563eb; opacity: 0.72; pointer-events: none; line-height: 1; }
-.show-fm .fm-bm-start, .show-fm .fm-bm-end { display: inline; color: #0d9488; font-weight: 700; user-select: none; }
+.show-fm .fm-nbsp::before {
+  content: "°";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+  color: var(--blue);
+  opacity: 0.78;
+  pointer-events: none;
+  line-height: 1;
+}
+
+.show-fm .fm-tab {
+  position: relative;
+  display: inline-block;
+  width: 24pt;
+  height: 1em;
+  vertical-align: baseline;
+}
+.show-fm .fm-tab::before {
+  content: "→";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+  color: var(--blue);
+  opacity: 0.7;
+  pointer-events: none;
+  line-height: 1;
+}
+
+.show-fm .fm-bm-start, .show-fm .fm-bm-end {
+  display: inline;
+  color: var(--violet);
+  font-weight: 600;
+  user-select: none;
+}
+
 .show-fm .fm-page-break, .show-fm .fm-col-break, .show-fm .fm-sect-break {
   display: flex;
   align-items: center;
   gap: 8px;
   margin: 10pt 0;
-  color: #2563eb;
+  color: var(--blue);
   font-size: 8.5pt;
   font-family: var(--mono);
   user-select: none;
 }
-.show-fm .fm-page-break::before, .show-fm .fm-page-break::after,
-.show-fm .fm-col-break::before, .show-fm .fm-col-break::after { content: ""; flex: 1; border-top: 1px dotted #3b82f6; }
-.show-fm .fm-sect-break::before, .show-fm .fm-sect-break::after { content: ""; flex: 1; border-top: 3px double #2563eb; }
-.show-fm .doc-vanish { display: inline; border-bottom: 1px dotted #64748b; opacity: 0.75; }
 
-.show-fields .doc-field { background: #eff6ff; border-radius: 3px; padding: 0 3px; }
-.show-fields .fm-field-code { display: inline; font-family: var(--mono); font-size: 0.85em; color: #1d4ed8; }
-.show-fields .doc-field-val { display: none; }
+.show-fm .fm-page-break::before, .show-fm .fm-page-break::after,
+.show-fm .fm-col-break::before, .show-fm .fm-col-break::after {
+  content: "";
+  flex: 1;
+  border-top: 1px dotted rgba(13, 116, 206, 0.5);
+}
+
+.show-fm .fm-sect-break::before, .show-fm .fm-sect-break::after {
+  content: "";
+  flex: 1;
+  border-top: 3px double rgba(13, 116, 206, 0.6);
+}
+
+.show-fm .doc-vanish {
+  display: inline;
+  border-bottom: 1px dotted var(--muted);
+  opacity: 0.72;
+}
+
+.show-fields .doc-field {
+  background: rgba(101, 80, 185, 0.08);
+  border-radius: 3px;
+  padding: 0 3px;
+}
+
+.show-fields .fm-field-code {
+  display: inline;
+  font-family: var(--mono);
+  font-size: 0.85em;
+  color: var(--violet);
+}
+
+.show-fields .doc-field-val {
+  display: none;
+}
 
 .flash-target {
-  animation: flashBg 1.5s ease;
+  animation: flashBg 280ms var(--ease-out);
 }
+
 @keyframes flashBg {
-  0% { background-color: #fef08a; }
+  0% { background-color: rgba(13, 116, 206, 0.16); }
   100% { background-color: transparent; }
 }
 
-/* Diagnostics, Audit & XML Panels */
+/* Diagnostics, Links & XML Inspector Panels */
 .panel-container {
   flex: 1;
-  padding: 20px;
-  max-width: 1280px;
+  padding: 20px 24px 48px;
+  max-width: 1240px;
   width: 100%;
   margin: 0 auto;
+}
+
+.panel-heading {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  margin: 0 0 10px;
+  color: var(--ink);
 }
 
 .filter-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 14px;
   align-items: center;
+}
+
+.filter-label {
+  font-family: var(--mono);
+  font-size: var(--code);
+  color: var(--muted);
 }
 
 .diag-table {
   width: 100%;
   border-collapse: collapse;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
   border-radius: 8px;
   overflow: hidden;
-  font-size: 13px;
+  font-size: var(--small);
 }
 
 .diag-table th, .diag-table td {
   padding: 9px 12px;
   text-align: left;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--line);
   vertical-align: top;
 }
 
 .diag-table th {
-  background: var(--surface-alt);
-  font-size: 11.5px;
+  background: var(--chip);
+  font-size: 0.72rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--ink-muted);
+  color: var(--muted);
 }
 
-.mono { font-family: var(--mono); font-size: 12px; }
-.snippet {
-  margin-top: 4px;
+.mono {
   font-family: var(--mono);
-  font-size: 11px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  padding: 4px 6px;
+  font-size: var(--code);
+  font-variant-numeric: tabular-nums;
+}
+
+.snippet {
+  margin-top: 5px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  background: var(--chip);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 4px 7px;
   border-radius: 4px;
   overflow-x: auto;
   max-width: 440px;
   white-space: pre-wrap;
   word-break: break-all;
+  color: var(--ink);
 }
 
 .xml-grid {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 264px 1fr;
   gap: 16px;
   min-height: 520px;
 }
 
 .part-list {
-  background: var(--surface);
-  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
   border-radius: 8px;
   overflow-y: auto;
   max-height: calc(100vh - 200px);
@@ -584,17 +883,17 @@ button.active {
   width: 100%;
   text-align: left;
   border: none;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--line);
   border-radius: 0;
   padding: 8px 10px;
   font-family: var(--mono);
-  font-size: 12px;
-  background: var(--surface);
+  font-size: var(--code);
+  background: var(--card);
+  color: var(--ink);
 }
 
-.part-item.active {
-  background: #eff6ff;
-  color: var(--accent);
+.part-item[data-active="true"] {
+  background: var(--gray3);
   font-weight: 600;
 }
 
@@ -605,8 +904,8 @@ button.active {
 }
 
 .xml-pane {
-  background: var(--surface);
-  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
   border-radius: 8px;
   display: flex;
   flex-direction: column;
@@ -615,12 +914,13 @@ button.active {
 
 .xml-pane-head {
   padding: 8px 12px;
-  background: var(--surface-alt);
-  border-bottom: 1px solid var(--border);
-  font-weight: 600;
-  font-size: 12px;
+  background: var(--chip);
+  border-bottom: 1px solid var(--line);
+  font-weight: 500;
+  font-size: var(--small);
   display: flex;
   justify-content: space-between;
+  color: var(--ink);
 }
 
 .xml-pane pre {
@@ -629,15 +929,97 @@ button.active {
   overflow: auto;
   max-height: calc(100vh - 260px);
   font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.45;
+  font-size: 0.72rem;
+  line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
+/* Sonner-style quiet toast */
+.toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  background: var(--card);
+  color: var(--ink);
+  font-size: var(--small);
+  font-weight: 500;
+  padding: 10px 14px;
+  border-radius: 8px;
+  box-shadow: var(--shadow), inset 0 0 0 1px var(--card-edge);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: toastIn 180ms var(--ease-out);
+}
+
+.toast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--grass);
+  flex-shrink: 0;
+}
+
+@keyframes toastIn {
+  0% { opacity: 0; transform: translateY(6px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+/* All :hover rules strictly gated for fine pointers (no sticky tap hovers on touch!) */
+@media (hover: hover) and (pointer: fine) {
+  a:hover {
+    text-decoration-color: var(--underline-hover);
+  }
+  .doc-link:hover {
+    text-decoration-color: var(--blue);
+  }
+  .doc-link-int:hover {
+    text-decoration-color: var(--violet);
+  }
+  button:not(:disabled):not([data-active="true"]):not(.primary):not(.accent):not(.tab-btn):hover {
+    background: var(--gray2);
+    border-color: var(--gray7);
+  }
+  button.primary:not(:disabled):hover {
+    background: #33322d;
+    border-color: #33322d;
+  }
+  button.accent:not(:disabled):hover {
+    background: #0b64b3;
+    border-color: #0b64b3;
+  }
+  .tab-btn:not([data-active="true"]):hover {
+    color: var(--ink);
+    background: transparent;
+  }
+  .outline-item a:hover {
+    background: var(--hover);
+  }
+  .part-item:not([data-active="true"]):hover {
+    background: var(--hover);
+  }
+}
+
+/* Reduced motion: drop transforms while keeping opacity & colour feedback */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --press: 1;
+  }
+  .toast {
+    animation-name: toastFadeOnly;
+  }
+  @keyframes toastFadeOnly {
+    0% { opacity: 0; }
+    100% { opacity: 1; }
+  }
+}
+
 @media (max-width: 900px) {
   .outline-sidebar { display: none; }
-  .xml-grid, .xml-diff-panes { grid-template-columns: 1fr; }
+  .xml-grid, .xml-diff-panes, .pipeline-list { grid-template-columns: 1fr; }
+  .topbar, .summary-bar, .tabs-bar { padding-left: 16px; padding-right: 16px; }
 }
 
 </style>
@@ -709,31 +1091,67 @@ button.active {
     laquo: "&#171;",
     raquo: "&#187;"
   };
-  function makeElement(name, attrs, children) {
-    const map = new Map;
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        map.set(k, v);
-      }
-    }
-    return { kind: "element", name, attrs: map, children: children ? [...children] : [] };
+  var ASCII_LUT = new Uint8Array(128);
+  ASCII_LUT[9] = 1;
+  ASCII_LUT[10] = 1;
+  ASCII_LUT[13] = 1;
+  ASCII_LUT[32] = 1;
+  for (let c = 65;c <= 90; c++)
+    ASCII_LUT[c] = 6;
+  for (let c = 97;c <= 122; c++)
+    ASCII_LUT[c] = 6;
+  ASCII_LUT[95] = 6;
+  ASCII_LUT[58] = 6;
+  for (let c = 48;c <= 57; c++)
+    ASCII_LUT[c] = 4;
+  ASCII_LUT[45] = 4;
+  ASCII_LUT[46] = 4;
+  function isWsCode(c) {
+    return c < 128 ? (ASCII_LUT[c] & 1) !== 0 : false;
   }
-  function makeText(value) {
-    return { kind: "text", value };
+  function isNameStartCode(c) {
+    return c < 128 ? (ASCII_LUT[c] & 2) !== 0 : c >= 192;
   }
+  function isNameCode(c) {
+    return c < 128 ? (ASCII_LUT[c] & 4) !== 0 : c >= 192;
+  }
+  var ILLEGAL_XML_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/;
+  var CHAR_REF_RE = /&#(x[0-9a-fA-F]+|[0-9]+);/g;
+  var NAMED_ENTITY_RE = /&([a-zA-Z]+);/g;
+  var BARE_AMP_RE = /&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)/g;
+  var XML_ENTITY_UNESC_RE = /&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z_][\w.-]*);/g;
+  var ESC_TEXT_TEST = /[&<>]/;
+  var ESC_ATTR_TEST = /[&<>"]/;
   function localName(qname) {
     const idx = qname.indexOf(":");
     return idx >= 0 ? qname.slice(idx + 1) : qname;
   }
-  function prefixOf(qname) {
-    const idx = qname.indexOf(":");
-    return idx >= 0 ? qname.slice(0, idx) : "";
+  function makeElement(name, attrs, children) {
+    const map = new Map;
+    if (attrs) {
+      for (const k in attrs) {
+        map.set(k, attrs[k]);
+      }
+    }
+    const colon = name.indexOf(":");
+    return {
+      kind: "element",
+      name,
+      ln: colon >= 0 ? name.slice(colon + 1) : name,
+      attrs: map,
+      children: children ? [...children] : []
+    };
+  }
+  function makeText(value) {
+    return { kind: "text", value };
   }
   function childElements(el, matchName) {
     const out = [];
-    for (const ch of el.children) {
+    const chs = el.children;
+    for (let i = 0;i < chs.length; i++) {
+      const ch = chs[i];
       if (ch.kind === "element") {
-        if (!matchName || ch.name === matchName || localName(ch.name) === matchName) {
+        if (!matchName || ch.ln === matchName || ch.name === matchName) {
           out.push(ch);
         }
       }
@@ -741,8 +1159,10 @@ button.active {
     return out;
   }
   function firstChild(el, matchName) {
-    for (const ch of el.children) {
-      if (ch.kind === "element" && (ch.name === matchName || localName(ch.name) === matchName)) {
+    const chs = el.children;
+    for (let i = 0;i < chs.length; i++) {
+      const ch = chs[i];
+      if (ch.kind === "element" && (ch.ln === matchName || ch.name === matchName)) {
         return ch;
       }
     }
@@ -751,12 +1171,15 @@ button.active {
   function findAll(root, matchName) {
     const out = [];
     const walk = (node) => {
-      for (const ch of node.children) {
+      const chs = node.children;
+      for (let i = 0;i < chs.length; i++) {
+        const ch = chs[i];
         if (ch.kind === "element") {
-          if (ch.name === matchName || localName(ch.name) === matchName) {
+          if (ch.ln === matchName || ch.name === matchName) {
             out.push(ch);
           }
-          walk(ch);
+          if (ch.children.length > 0)
+            walk(ch);
         }
       }
     };
@@ -764,22 +1187,35 @@ button.active {
     return out;
   }
   function getAttr(el, name) {
-    if (el.attrs.has(name))
-      return el.attrs.get(name);
-    const ln = localName(name);
-    for (const [k, v] of el.attrs) {
-      if (localName(k) === ln)
+    const attrs = el.attrs;
+    if (attrs.size === 0)
+      return;
+    const direct = attrs.get(name);
+    if (direct !== undefined)
+      return direct;
+    const colon = name.indexOf(":");
+    const ln = colon >= 0 ? name.slice(colon + 1) : name;
+    for (const [k, v] of attrs) {
+      const kc = k.indexOf(":");
+      if ((kc >= 0 ? k.slice(kc + 1) : k) === ln)
         return v;
     }
     return;
   }
   function getTextContent(el) {
+    const chs = el.children;
+    if (chs.length === 0)
+      return "";
+    if (chs.length === 1 && chs[0].kind === "text")
+      return chs[0].value;
     let out = "";
     const walk = (n) => {
-      for (const ch of n.children) {
+      const list = n.children;
+      for (let i = 0;i < list.length; i++) {
+        const ch = list[i];
         if (ch.kind === "text")
           out += ch.value;
-        else
+        else if (ch.children.length > 0)
           walk(ch);
       }
     };
@@ -799,9 +1235,9 @@ button.active {
     return { text: new TextDecoder("utf-8", { fatal: false }).decode(bytes) };
   }
   function isIllegalXmlChar(cp) {
-    if (cp === 9 || cp === 10 || cp === 13)
-      return false;
     if (cp >= 32 && cp <= 55295)
+      return false;
+    if (cp === 9 || cp === 10 || cp === 13)
       return false;
     if (cp >= 57344 && cp <= 65533)
       return false;
@@ -810,7 +1246,9 @@ button.active {
     return true;
   }
   function unescapeXmlEntities(raw) {
-    return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z_][\w.-]*);/g, (full, body) => {
+    if (raw.indexOf("&") < 0)
+      return raw;
+    return raw.replace(XML_ENTITY_UNESC_RE, (full, body) => {
       if (body === "amp")
         return "&";
       if (body === "lt")
@@ -821,48 +1259,50 @@ button.active {
         return '"';
       if (body === "apos")
         return "'";
-      if (body.startsWith("#x") || body.startsWith("#X")) {
-        const cp = parseInt(body.slice(2), 16);
+      const c0 = body.charCodeAt(0);
+      if (c0 === 35) {
+        const c1 = body.charCodeAt(1);
+        const cp = c1 === 120 || c1 === 88 ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
         if (!Number.isNaN(cp) && !isIllegalXmlChar(cp))
           return String.fromCodePoint(cp);
         return "";
       }
-      if (body.startsWith("#")) {
-        const cp = parseInt(body.slice(1), 10);
-        if (!Number.isNaN(cp) && !isIllegalXmlChar(cp))
-          return String.fromCodePoint(cp);
-        return "";
-      }
-      if (HTML_ENTITIES[body]) {
-        const cp = parseInt(HTML_ENTITIES[body].slice(2, -1), 10);
+      const htmlEnt = HTML_ENTITIES[body];
+      if (htmlEnt) {
+        const cp = parseInt(htmlEnt.slice(2, -1), 10);
         return String.fromCodePoint(cp);
       }
       return full;
     });
   }
   function escapeXmlText(s) {
+    if (!ESC_TEXT_TEST.test(s))
+      return s;
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
   function escapeXmlAttr(s) {
+    if (!ESC_ATTR_TEST.test(s))
+      return s;
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
   function serializeXml(root, includeDecl = true) {
-    const parts = [];
-    if (includeDecl) {
-      parts.push(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-`);
-    }
+    const parts = includeDecl ? [`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+`] : [];
     const emit = (el) => {
       parts.push("<", el.name);
-      for (const [k, v] of el.attrs) {
-        parts.push(" ", k, '="', escapeXmlAttr(v), '"');
+      if (el.attrs.size > 0) {
+        for (const [k, v] of el.attrs) {
+          parts.push(" ", k, '="', escapeXmlAttr(v), '"');
+        }
       }
-      if (el.children.length === 0) {
+      const chs = el.children;
+      if (chs.length === 0) {
         parts.push("/>");
         return;
       }
       parts.push(">");
-      for (const ch of el.children) {
+      for (let i = 0;i < chs.length; i++) {
+        const ch = chs[i];
         if (ch.kind === "text") {
           parts.push(escapeXmlText(ch.value));
         } else {
@@ -874,16 +1314,12 @@ button.active {
     emit(root);
     return parts.join("");
   }
-  function isNameStartChar(ch) {
-    const c = ch.charCodeAt(0);
-    return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 58 || c >= 192;
-  }
-  function isNameChar(ch) {
-    const c = ch.charCodeAt(0);
-    return isNameStartChar(ch) || c >= 48 && c <= 57 || c === 45 || c === 46;
-  }
   function parseAndRepairXml(input, partName, diagnostics) {
-    let diagIdx = diagnostics.filter((d) => d.layer === "xml").length;
+    let diagIdx = 0;
+    for (let i = 0;i < diagnostics.length; i++) {
+      if (diagnostics[i].layer === "xml")
+        diagIdx++;
+    }
     let hadIssues = false;
     const pushDiag = (severity, rule, message, fixApplied, beforeSnippet, afterSnippet) => {
       hadIssues = true;
@@ -910,66 +1346,77 @@ button.active {
         pushDiag("info", "XML 1.0 §4.3.3", `Non-canonical XML byte encoding detected (${dec.encodingNote}).`, "Normalized part encoding to UTF-8 without BOM.");
       }
     }
-    let illegalCount = 0;
-    let cleanedChars = "";
-    for (let i = 0;i < raw.length; i++) {
-      const code = raw.charCodeAt(i);
-      if (code >= 55296 && code <= 56319) {
-        const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
-        if (next >= 56320 && next <= 57343) {
-          cleanedChars += raw[i] + raw[i + 1];
-          i++;
-        } else {
+    if (ILLEGAL_XML_RE.test(raw)) {
+      let illegalCount = 0;
+      const chunks = [];
+      let segStart = 0;
+      const n = raw.length;
+      for (let i = 0;i < n; i++) {
+        const code = raw.charCodeAt(i);
+        if (code >= 55296 && code <= 56319) {
+          const next = i + 1 < n ? raw.charCodeAt(i + 1) : 0;
+          if (next >= 56320 && next <= 57343) {
+            i++;
+            continue;
+          }
+          if (i > segStart)
+            chunks.push(raw.slice(segStart, i));
+          segStart = i + 1;
+          illegalCount++;
+          continue;
+        }
+        if (code >= 56320 && code <= 57343 || isIllegalXmlChar(code)) {
+          if (i > segStart)
+            chunks.push(raw.slice(segStart, i));
+          segStart = i + 1;
           illegalCount++;
         }
-        continue;
       }
-      if (code >= 56320 && code <= 57343) {
-        illegalCount++;
-        continue;
+      if (illegalCount > 0) {
+        if (segStart < n)
+          chunks.push(raw.slice(segStart));
+        raw = chunks.join("");
+        pushDiag("critical", "XML 1.0 §2.2", `Found ${illegalCount} illegal XML 1.0 control character(s) or lone surrogate(s) (forbidden by Word/MSXML).`, `Stripped all ${illegalCount} forbidden character(s).`);
       }
-      if (isIllegalXmlChar(code)) {
-        illegalCount++;
-        continue;
-      }
-      cleanedChars += raw[i];
     }
-    if (illegalCount > 0) {
-      pushDiag("critical", "XML 1.0 §2.2", `Found ${illegalCount} illegal XML 1.0 control character(s) or lone surrogate(s) (forbidden by Word/MSXML).`, `Stripped all ${illegalCount} forbidden character(s).`);
-    }
-    raw = cleanedChars;
-    let badCharRefCount = 0;
-    raw = raw.replace(/&#(x[0-9a-fA-F]+|[0-9]+);/g, (full, num) => {
-      const cp = num.startsWith("x") || num.startsWith("X") ? parseInt(num.slice(1), 16) : parseInt(num, 10);
-      if (Number.isNaN(cp) || isIllegalXmlChar(cp)) {
-        badCharRefCount++;
-        return "";
+    if (raw.indexOf("&") >= 0) {
+      let badCharRefCount = 0;
+      if (raw.indexOf("&#") >= 0) {
+        raw = raw.replace(CHAR_REF_RE, (full, num) => {
+          const c0 = num.charCodeAt(0);
+          const cp = c0 === 120 || c0 === 88 ? parseInt(num.slice(1), 16) : parseInt(num, 10);
+          if (Number.isNaN(cp) || isIllegalXmlChar(cp)) {
+            badCharRefCount++;
+            return "";
+          }
+          return full;
+        });
+        if (badCharRefCount > 0) {
+          pushDiag("critical", "XML 1.0 §2.2 / §4.1", `Found ${badCharRefCount} illegal numeric character reference(s) (e.g. &#0;, &#x0B;).`, "Removed illegal numeric character references.");
+        }
       }
-      return full;
-    });
-    if (badCharRefCount > 0) {
-      pushDiag("critical", "XML 1.0 §2.2 / §4.1", `Found ${badCharRefCount} illegal numeric character reference(s) (e.g. &#0;, &#x0B;).`, "Removed illegal numeric character references.");
-    }
-    let htmlEntityCount = 0;
-    raw = raw.replace(/&([a-zA-Z]+);/g, (full, name) => {
-      if (name === "amp" || name === "lt" || name === "gt" || name === "quot" || name === "apos")
+      let htmlEntityCount = 0;
+      raw = raw.replace(NAMED_ENTITY_RE, (full, name) => {
+        if (name === "amp" || name === "lt" || name === "gt" || name === "quot" || name === "apos")
+          return full;
+        const rep = HTML_ENTITIES[name];
+        if (rep) {
+          htmlEntityCount++;
+          return rep;
+        }
         return full;
-      if (HTML_ENTITIES[name]) {
-        htmlEntityCount++;
-        return HTML_ENTITIES[name];
+      });
+      if (htmlEntityCount > 0) {
+        pushDiag("error", "XML 1.0 §4.1", `Found ${htmlEntityCount} undefined HTML named entity reference(s) (e.g. &nbsp;, &mdash;).`, "Replaced HTML named entities with valid XML numeric character references.");
       }
-      return full;
-    });
-    if (htmlEntityCount > 0) {
-      pushDiag("error", "XML 1.0 §4.1", `Found ${htmlEntityCount} undefined HTML named entity reference(s) (e.g. &nbsp;, &mdash;).`, "Replaced HTML named entities with valid XML numeric character references.");
-    }
-    let bareAmpCount = 0;
-    raw = raw.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)/g, () => {
-      bareAmpCount++;
-      return "&amp;";
-    });
-    if (bareAmpCount > 0) {
-      pushDiag("critical", "XML 1.0 §2.4", `Found ${bareAmpCount} unescaped ampersand(s) ('&') in XML content or attributes.`, "Escaped bare '&' as '&amp;'.");
+      let bareAmpCount = 0;
+      raw = raw.replace(BARE_AMP_RE, () => {
+        bareAmpCount++;
+        return "&amp;";
+      });
+      if (bareAmpCount > 0) {
+        pushDiag("critical", "XML 1.0 §2.4", `Found ${bareAmpCount} unescaped ampersand(s) ('&') in XML content or attributes.`, "Escaped bare '&' as '&amp;'.");
+      }
     }
     const firstLt = raw.indexOf("<");
     if (firstLt > 0) {
@@ -985,151 +1432,101 @@ button.active {
     const len = raw.length;
     let dupAttrCount = 0;
     let unquotedAttrCount = 0;
-    let unclosedTagsCount = 0;
-    let orphanCloseCount = 0;
     let truncatedTags = 0;
-    const appendNode = (node) => {
-      if (stack.length > 0) {
-        stack[stack.length - 1].children.push(node);
-      } else if (node.kind === "element" && !root) {
-        root = node;
-      }
-    };
     while (pos < len) {
-      const ch = raw[pos];
-      if (ch !== "<") {
+      const c0 = raw.charCodeAt(pos);
+      if (c0 !== 60) {
         const nextLt = raw.indexOf("<", pos);
         const textEnd = nextLt < 0 ? len : nextLt;
-        const textRaw = raw.slice(pos, textEnd);
-        if (stack.length > 0 && textRaw.length > 0) {
-          appendNode(makeText(unescapeXmlEntities(textRaw)));
+        if (stack.length > 0 && textEnd > pos) {
+          const textRaw = raw.slice(pos, textEnd);
+          stack[stack.length - 1].children.push({
+            kind: "text",
+            value: textRaw.indexOf("&") >= 0 ? unescapeXmlEntities(textRaw) : textRaw
+          });
         }
         pos = textEnd;
         continue;
       }
-      if (raw.startsWith("<?", pos)) {
-        const end = raw.indexOf("?>", pos + 2);
-        if (end < 0) {
-          truncatedTags++;
-          break;
-        }
-        pos = end + 2;
-        continue;
+      if (pos + 1 >= len) {
+        truncatedTags++;
+        break;
       }
-      if (raw.startsWith("<!--", pos)) {
-        const end = raw.indexOf("-->", pos + 4);
-        if (end < 0) {
-          truncatedTags++;
-          break;
-        }
-        pos = end + 3;
-        continue;
-      }
-      if (raw.startsWith("<![CDATA[", pos)) {
-        const end = raw.indexOf("]]>", pos + 9);
-        const cdataText = end < 0 ? raw.slice(pos + 9) : raw.slice(pos + 9, end);
-        if (stack.length > 0 && cdataText.length > 0) {
-          appendNode(makeText(cdataText));
-        }
-        pos = end < 0 ? len : end + 3;
-        continue;
-      }
-      if (raw.startsWith("<!", pos)) {
-        const end = raw.indexOf(">", pos + 2);
-        pushDiag("warning", "OPC / XML Security", "Removed DOCTYPE/entity declaration (forbidden in OOXML parts per ECMA-376 Part 2 §9.1.4).", "Stripped DOCTYPE declaration.");
-        pos = end < 0 ? len : end + 1;
-        continue;
-      }
-      if (raw[pos + 1] === "/") {
-        pos += 2;
-        while (pos < len && /\s/.test(raw[pos]))
-          pos++;
-        const nameStart = pos;
-        while (pos < len && isNameChar(raw[pos]))
-          pos++;
-        const tagName = raw.slice(nameStart, pos);
-        const gt = raw.indexOf(">", pos);
-        pos = gt < 0 ? len : gt + 1;
-        if (!tagName)
-          continue;
-        let matchIdx = -1;
-        for (let i = stack.length - 1;i >= 0; i--) {
-          if (stack[i].name === tagName) {
-            matchIdx = i;
-            break;
-          }
-        }
-        if (matchIdx >= 0) {
-          if (matchIdx < stack.length - 1) {
-            const missed = stack.slice(matchIdx + 1).map((e) => e.name);
-            unclosedTagsCount += missed.length;
-            pushDiag("critical", "XML 1.0 §3.1", `Mismatched closing tag </${tagName}> encountered with unclosed inner element(s): ${missed.map((m) => `<${m}>`).join(", ")}.`, `Auto-closed ${missed.length} unclosed inner element(s) before </${tagName}>.`);
-          }
-          stack.length = matchIdx;
-        } else {
-          orphanCloseCount++;
-          pushDiag("error", "XML 1.0 §3.1", `Stray closing tag </${tagName}> has no matching open element.`, `Discarded orphan </${tagName}> tag.`);
-        }
-        continue;
-      }
-      if (pos + 1 < len && isNameStartChar(raw[pos + 1])) {
+      const c1 = raw.charCodeAt(pos + 1);
+      if (isNameStartCode(c1)) {
         pos++;
         const nameStart = pos;
-        while (pos < len && isNameChar(raw[pos]))
+        pos++;
+        while (pos < len && isNameCode(raw.charCodeAt(pos)))
           pos++;
         const tagName = raw.slice(nameStart, pos);
+        const colon = tagName.indexOf(":");
+        const ln = colon >= 0 ? tagName.slice(colon + 1) : tagName;
         const attrs = new Map;
         let selfClosing = false;
         while (pos < len) {
-          while (pos < len && /\s/.test(raw[pos]))
+          while (pos < len && isWsCode(raw.charCodeAt(pos)))
             pos++;
           if (pos >= len) {
             truncatedTags++;
             break;
           }
-          if (raw[pos] === ">") {
+          const ac = raw.charCodeAt(pos);
+          if (ac === 62) {
             pos++;
             break;
           }
-          if (raw[pos] === "/" && raw[pos + 1] === ">") {
+          if (ac === 47 && pos + 1 < len && raw.charCodeAt(pos + 1) === 62) {
             selfClosing = true;
             pos += 2;
             break;
           }
-          if (raw[pos] === "<") {
+          if (ac === 60) {
             truncatedTags++;
             break;
           }
-          if (!isNameStartChar(raw[pos])) {
+          if (!isNameStartCode(ac)) {
             pos++;
             continue;
           }
           const attrStart = pos;
-          while (pos < len && isNameChar(raw[pos]))
+          pos++;
+          while (pos < len && isNameCode(raw.charCodeAt(pos)))
             pos++;
           const attrName = raw.slice(attrStart, pos);
-          while (pos < len && /\s/.test(raw[pos]))
+          while (pos < len && isWsCode(raw.charCodeAt(pos)))
             pos++;
           let attrVal = "";
-          if (raw[pos] === "=") {
+          if (pos < len && raw.charCodeAt(pos) === 61) {
             pos++;
-            while (pos < len && /\s/.test(raw[pos]))
+            while (pos < len && isWsCode(raw.charCodeAt(pos)))
               pos++;
-            const q = raw[pos];
-            if (q === '"' || q === "'") {
-              pos++;
-              const valStart = pos;
-              while (pos < len && raw[pos] !== q)
+            if (pos < len) {
+              const q = raw.charCodeAt(pos);
+              if (q === 34 || q === 39) {
                 pos++;
-              attrVal = unescapeXmlEntities(raw.slice(valStart, pos));
-              if (pos < len && raw[pos] === q)
-                pos++;
-            } else {
-              unquotedAttrCount++;
-              const valStart = pos;
-              while (pos < len && !/[\s>\/]/.test(raw[pos]))
-                pos++;
-              attrVal = unescapeXmlEntities(raw.slice(valStart, pos));
+                const valEnd = raw.indexOf(q === 34 ? '"' : "'", pos);
+                if (valEnd >= 0) {
+                  const rawVal = raw.slice(pos, valEnd);
+                  attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+                  pos = valEnd + 1;
+                } else {
+                  const rawVal = raw.slice(pos);
+                  attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+                  pos = len;
+                }
+              } else {
+                unquotedAttrCount++;
+                const valStart = pos;
+                while (pos < len) {
+                  const vc = raw.charCodeAt(pos);
+                  if (isWsCode(vc) || vc === 62 || vc === 47)
+                    break;
+                  pos++;
+                }
+                const rawVal = raw.slice(valStart, pos);
+                attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+              }
             }
           }
           if (attrs.has(attrName)) {
@@ -1138,16 +1535,85 @@ button.active {
             attrs.set(attrName, attrVal);
           }
         }
-        const el = makeElement(tagName);
-        el.attrs = attrs;
-        appendNode(el);
+        const el = { kind: "element", name: tagName, ln, attrs, children: [] };
+        if (stack.length > 0) {
+          stack[stack.length - 1].children.push(el);
+        } else if (!root) {
+          root = el;
+        }
         if (!selfClosing) {
           stack.push(el);
         }
         continue;
       }
+      if (c1 === 47) {
+        pos += 2;
+        while (pos < len && isWsCode(raw.charCodeAt(pos)))
+          pos++;
+        const nameStart = pos;
+        while (pos < len && isNameCode(raw.charCodeAt(pos)))
+          pos++;
+        const tagName = raw.slice(nameStart, pos);
+        const gt = raw.indexOf(">", pos);
+        pos = gt < 0 ? len : gt + 1;
+        if (!tagName)
+          continue;
+        const topIdx = stack.length - 1;
+        if (topIdx >= 0 && stack[topIdx].name === tagName) {
+          stack.length = topIdx;
+          continue;
+        }
+        let matchIdx = -1;
+        for (let i = topIdx - 1;i >= 0; i--) {
+          if (stack[i].name === tagName) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx >= 0) {
+          const missed = stack.slice(matchIdx + 1).map((e) => e.name);
+          pushDiag("critical", "XML 1.0 §3.1", `Mismatched closing tag </${tagName}> encountered with unclosed inner element(s): ${missed.map((m) => `<${m}>`).join(", ")}.`, `Auto-closed ${missed.length} unclosed inner element(s) before </${tagName}>.`);
+          stack.length = matchIdx;
+        } else {
+          pushDiag("error", "XML 1.0 §3.1", `Stray closing tag </${tagName}> has no matching open element.`, `Discarded orphan </${tagName}> tag.`);
+        }
+        continue;
+      }
+      if (c1 === 63) {
+        const end = raw.indexOf("?>", pos + 2);
+        if (end < 0) {
+          truncatedTags++;
+          break;
+        }
+        pos = end + 2;
+        continue;
+      }
+      if (c1 === 33) {
+        if (raw.startsWith("<!--", pos)) {
+          const end = raw.indexOf("-->", pos + 4);
+          if (end < 0) {
+            truncatedTags++;
+            break;
+          }
+          pos = end + 3;
+          continue;
+        }
+        if (raw.startsWith("<![CDATA[", pos)) {
+          const end = raw.indexOf("]]>", pos + 9);
+          const cdataText = end < 0 ? raw.slice(pos + 9) : raw.slice(pos + 9, end);
+          if (stack.length > 0 && cdataText.length > 0) {
+            stack[stack.length - 1].children.push({ kind: "text", value: cdataText });
+          }
+          pos = end < 0 ? len : end + 3;
+          continue;
+        }
+        const end = raw.indexOf(">", pos + 2);
+        pushDiag("warning", "OPC / XML Security", "Removed DOCTYPE/entity declaration (forbidden in OOXML parts per ECMA-376 Part 2 §9.1.4).", "Stripped DOCTYPE declaration.");
+        pos = end < 0 ? len : end + 1;
+        continue;
+      }
       if (stack.length > 0) {
-        appendNode(makeText("<"));
+        stack[stack.length - 1].children.push({ kind: "text", value: "<" });
         pushDiag("critical", "XML 1.0 §2.4", "Unescaped '<' character found inside text content.", "Escaped literal '<' as '&lt;'.");
       }
       pos++;
@@ -1171,31 +1637,48 @@ button.active {
     }
     const docRoot = root;
     const undeclared = new Set;
+    const rootDeclared = new Set;
+    for (const [k] of docRoot.attrs) {
+      if (k.startsWith("xmlns:"))
+        rootDeclared.add(k.slice(6));
+    }
     const checkNs = (el, declared) => {
-      const localDeclared = new Set(declared);
-      for (const [k] of el.attrs) {
-        if (k.startsWith("xmlns:")) {
-          localDeclared.add(k.slice(6));
+      let curDeclared = declared;
+      if (el !== docRoot && el.attrs.size > 0) {
+        for (const [k] of el.attrs) {
+          if (k.startsWith("xmlns:")) {
+            if (curDeclared === declared)
+              curDeclared = new Set(declared);
+            curDeclared.add(k.slice(6));
+          }
         }
       }
-      const elPref = prefixOf(el.name);
-      if (elPref && elPref !== "xml" && elPref !== "xmlns" && !localDeclared.has(elPref)) {
-        undeclared.add(elPref);
-      }
-      for (const [k] of el.attrs) {
-        if (k === "xmlns" || k.startsWith("xmlns:"))
-          continue;
-        const aPref = prefixOf(k);
-        if (aPref && aPref !== "xml" && aPref !== "xmlns" && !localDeclared.has(aPref)) {
-          undeclared.add(aPref);
+      const colon = el.name.indexOf(":");
+      if (colon > 0) {
+        const elPref = el.name.slice(0, colon);
+        if (elPref !== "xml" && elPref !== "xmlns" && !curDeclared.has(elPref)) {
+          undeclared.add(elPref);
         }
       }
-      for (const ch of el.children) {
+      if (el.attrs.size > 0) {
+        for (const [k] of el.attrs) {
+          const ac = k.indexOf(":");
+          if (ac > 0) {
+            const aPref = k.slice(0, ac);
+            if (aPref !== "xml" && aPref !== "xmlns" && !curDeclared.has(aPref)) {
+              undeclared.add(aPref);
+            }
+          }
+        }
+      }
+      const chs = el.children;
+      for (let i = 0;i < chs.length; i++) {
+        const ch = chs[i];
         if (ch.kind === "element")
-          checkNs(ch, localDeclared);
+          checkNs(ch, curDeclared);
       }
     };
-    checkNs(docRoot, new Set);
+    checkNs(docRoot, rootDeclared);
     if (undeclared.size > 0) {
       const injected = [];
       for (const pref of undeclared) {
@@ -1211,9 +1694,8 @@ button.active {
       const missingIgn = prefs.filter((p) => !docRoot.attrs.has(`xmlns:${p}`));
       if (missingIgn.length > 0) {
         for (const p of missingIgn) {
-          if (KNOWN_NAMESPACES[p]) {
+          if (KNOWN_NAMESPACES[p])
             docRoot.attrs.set(`xmlns:${p}`, KNOWN_NAMESPACES[p]);
-          }
         }
         const stillMissing = prefs.filter((p) => !docRoot.attrs.has(`xmlns:${p}`));
         if (stillMissing.length > 0) {
@@ -1226,17 +1708,7 @@ button.active {
         pushDiag("warning", "ECMA-376 Part 3 §10.1.1 (mc:Ignorable)", `mc:Ignorable listed undeclared prefix(es): ${missingIgn.join(", ")}.`, "Declared known prefixes and pruned unknown undeclared ignorable prefixes.");
       }
     }
-    const repairedText = serializeXml(docRoot, true);
-    if (typeof DOMParser !== "undefined") {
-      try {
-        const dom = new DOMParser().parseFromString(repairedText, "application/xml");
-        const err = dom.querySelector("parsererror");
-        if (err) {
-          pushDiag("warning", "XML 1.0 Verification", `Browser XML parser flagged residual warning: ${(err.textContent ?? "").slice(0, 120)}`, "Retained sanitized XML AST serialization.");
-        }
-      } catch {}
-    }
-    return { root, repairedText, hadIssues };
+    return { root: docRoot, repairedText: "", hadIssues };
   }
 
   // src/zip.ts
@@ -1877,6 +2349,10 @@ button.active {
       return new Map;
     }
     const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    if (rawBytes.length >= 8 && rawBytes[0] === 208 && rawBytes[1] === 207 && rawBytes[2] === 17 && rawBytes[3] === 224 && rawBytes[4] === 161 && rawBytes[5] === 177 && rawBytes[6] === 26 && rawBytes[7] === 225) {
+      pushDiag("critical", "MS-OFFCRYPTO / OLE2 CFBF", "<archive>", "Input starts with OLE2 Compound Binary magic (0xD0CF11E0) — this is either a password-encrypted .docx (ECMA-376 Agile/Standard Encryption) or a legacy Word 97–2003 binary .doc file, not an unencrypted OOXML ZIP.", "Remove password protection or save as unencrypted .docx before running OOXML repair.", false);
+      return new Map;
+    }
     const firstLfh = findFirstLfh(rawBytes, view);
     let baseOffset = 0;
     if (firstLfh > 0) {
@@ -3108,6 +3584,17 @@ button.active {
     "printerSettings",
     "sectPrChange"
   ];
+  function buildRankMap(order) {
+    const m = new Map;
+    for (let i = 0;i < order.length; i++)
+      m.set(order[i], i);
+    return m;
+  }
+  var RANK_PPR = buildRankMap(ORDER_PPR);
+  var RANK_RPR = buildRankMap(ORDER_RPR);
+  var RANK_TBLPR = buildRankMap(ORDER_TBLPR);
+  var RANK_TCPR = buildRankMap(ORDER_TCPR);
+  var RANK_SECTPR = buildRankMap(ORDER_SECTPR);
   var CSS_COLOR_MAP = {
     black: "000000",
     white: "FFFFFF",
@@ -3176,49 +3663,100 @@ button.active {
         afterSnippet
       });
     };
-    const enforceOrder = (el, order, part, rule) => {
-      const elems = el.children.filter((c) => c.kind === "element");
-      if (elems.length <= 1)
+    const enforceOrder = (el, rankMap, part, rule) => {
+      const chs = el.children;
+      if (chs.length <= 1)
         return false;
-      const rank = (e) => {
-        const idx = order.indexOf(localName(e.name));
-        return idx >= 0 ? idx : order.length + 100;
-      };
+      const fallbackRank = rankMap.size + 100;
       let outOfOrder = false;
       let prev = -1;
-      for (const e of elems) {
-        const r = rank(e);
+      let elemCount = 0;
+      for (let i = 0;i < chs.length; i++) {
+        const c = chs[i];
+        if (c.kind !== "element")
+          continue;
+        elemCount++;
+        const r = rankMap.get(c.ln) ?? fallbackRank;
         if (r < prev) {
           outOfOrder = true;
           break;
         }
         prev = r;
       }
-      if (!outOfOrder)
+      if (!outOfOrder || elemCount <= 1)
         return false;
+      const elems = [];
+      for (let i = 0;i < chs.length; i++) {
+        const c = chs[i];
+        if (c.kind === "element")
+          elems.push(c);
+      }
       const before = elems.map((e) => e.name).join(", ");
-      const indexed = elems.map((e, i) => ({ e, i, r: rank(e) }));
+      const indexed = elems.map((e, i) => ({ e, i, r: rankMap.get(e.ln) ?? fallbackRank }));
       indexed.sort((a, b) => a.r !== b.r ? a.r - b.r : a.i - b.i);
       el.children = indexed.map((x) => x.e);
       const after = indexed.map((x) => x.e.name).join(", ");
       pushDiag("error", "wml", rule, part, `<${el.name}> children violated ECMA-376 XSD <xsd:sequence> order.`, `Reordered <${el.name}> children to match canonical XSD sequence.`, before, after);
       return true;
     };
+    const repairBordersEl = (bdrContainer, part) => {
+      if (!bdrContainer)
+        return;
+      for (let i = 0;i < bdrContainer.children.length; i++) {
+        const c = bdrContainer.children[i];
+        if (c.kind !== "element")
+          continue;
+        const v = getAttr(c, "w:val");
+        if (v && v.toLowerCase() === "solid") {
+          c.attrs.set("w:val", "single");
+          pushDiag("error", "wml", "ECMA-376 §17.18.2 (ST_Border)", part, `Border <${c.name} w:val="solid"/> uses invalid CSS enum 'solid'.`, 'Normalized border w:val to "single".');
+        }
+      }
+    };
+    const repairShdEl = (shd, part) => {
+      if (!shd)
+        return;
+      const fill = getAttr(shd, "w:fill");
+      if (fill) {
+        const norm = sanitizeColorHex(fill);
+        if (!norm) {
+          shd.attrs.set("w:fill", "auto");
+          pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Invalid shading color '${fill}'.`, 'Normalized w:fill to "auto".');
+        } else if (norm !== fill) {
+          shd.attrs.set("w:fill", norm);
+          pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Non-canonical shading color '${fill}'.`, `Normalized w:fill to '${norm}'.`);
+        }
+        if (!getAttr(shd, "w:val")) {
+          shd.attrs.set("w:val", "clear");
+          pushDiag("warning", "wml", "ECMA-376 §17.3.1.31 (CT_Shd)", part, `<w:shd w:fill="${shd.attrs.get("w:fill")}"/> was missing required w:val attribute.`, 'Added w:val="clear".');
+        }
+      }
+    };
     const normalizePrPosition = (parent, prName, part) => {
+      const chs = parent.children;
+      if (chs.length === 0)
+        return;
+      let count = 0;
+      let firstIdx = -1;
+      for (let i = 0;i < chs.length; i++) {
+        const ch = chs[i];
+        if (ch.kind === "element" && ch.ln === prName) {
+          if (firstIdx < 0)
+            firstIdx = i;
+          count++;
+        }
+      }
+      if (count === 0 || count === 1 && firstIdx === 0)
+        return;
       const prs = [];
       const rest = [];
-      let firstIdx = -1;
-      parent.children.forEach((ch, idx) => {
-        if (ch.kind === "element" && localName(ch.name) === prName) {
-          if (firstIdx < 0)
-            firstIdx = idx;
+      for (let i = 0;i < chs.length; i++) {
+        const ch = chs[i];
+        if (ch.kind === "element" && ch.ln === prName)
           prs.push(ch);
-        } else {
+        else
           rest.push(ch);
-        }
-      });
-      if (prs.length === 0)
-        return;
+      }
       if (prs.length > 1) {
         const merged = prs[0];
         for (let i = 1;i < prs.length; i++) {
@@ -3330,16 +3868,16 @@ button.active {
         }
         const pPr = firstChild(st, "pPr");
         if (pPr)
-          enforceOrder(pPr, ORDER_PPR, "word/styles.xml", "ECMA-376 CT_PPr");
+          enforceOrder(pPr, RANK_PPR, "word/styles.xml", "ECMA-376 CT_PPr");
         const rPr = firstChild(st, "rPr");
         if (rPr)
-          enforceOrder(rPr, ORDER_RPR, "word/styles.xml", "ECMA-376 CT_RPr");
+          enforceOrder(rPr, RANK_RPR, "word/styles.xml", "ECMA-376 CT_RPr");
         const tblPr = firstChild(st, "tblPr");
         if (tblPr)
-          enforceOrder(tblPr, ORDER_TBLPR, "word/styles.xml", "ECMA-376 CT_TblPr");
+          enforceOrder(tblPr, RANK_TBLPR, "word/styles.xml", "ECMA-376 CT_TblPr");
         const tcPr = firstChild(st, "tcPr");
         if (tcPr)
-          enforceOrder(tcPr, ORDER_TCPR, "word/styles.xml", "ECMA-376 CT_TcPr");
+          enforceOrder(tcPr, RANK_TCPR, "word/styles.xml", "ECMA-376 CT_TcPr");
       }
     }
     const validNumIds = new Set;
@@ -3383,10 +3921,10 @@ button.active {
           }
           const pPr = firstChild(lvl, "pPr");
           if (pPr)
-            enforceOrder(pPr, ORDER_PPR, "word/numbering.xml", "ECMA-376 CT_PPr");
+            enforceOrder(pPr, RANK_PPR, "word/numbering.xml", "ECMA-376 CT_PPr");
           const rPr = firstChild(lvl, "rPr");
           if (rPr)
-            enforceOrder(rPr, ORDER_RPR, "word/numbering.xml", "ECMA-376 CT_RPr");
+            enforceOrder(rPr, RANK_RPR, "word/numbering.xml", "ECMA-376 CT_RPr");
         }
         dedupAbstract.push(an);
       }
@@ -3637,7 +4175,9 @@ button.active {
         normalizePrPosition(tbl, "tblPr", part);
         const tblPr = firstChild(tbl, "tblPr");
         if (tblPr) {
-          enforceOrder(tblPr, ORDER_TBLPR, part, "ECMA-376 CT_TblPr");
+          enforceOrder(tblPr, RANK_TBLPR, part, "ECMA-376 CT_TblPr");
+          repairBordersEl(firstChild(tblPr, "tblBorders"), part);
+          repairShdEl(firstChild(tblPr, "shd"), part);
           const tblW = firstChild(tblPr, "tblW");
           if (tblW) {
             const wVal = parseInt(getAttr(tblW, "w:w") ?? "0", 10);
@@ -3653,6 +4193,12 @@ button.active {
           }
         }
         const rows = childElements(tbl, "tr");
+        if (rows.length === 0) {
+          const emptyTr = makeElement("w:tr", {}, [makeElement("w:tc", {}, [makeElement("w:p")])]);
+          tbl.children.push(emptyTr);
+          rows.push(emptyTr);
+          pushDiag("critical", "wml", "ECMA-376 §17.4.38 (CT_Tbl)", part, "Table <w:tbl> contained zero <w:tr> rows (fatal Word corruption).", "Inserted valid empty <w:tr><w:tc><w:p/></w:tc></w:tr>.");
+        }
         let maxCols = 0;
         rows.forEach((tr, rowIdx) => {
           const rawCells = childElements(tr, "tc");
@@ -3708,7 +4254,14 @@ button.active {
             const tcPr = firstChild(tc, "tcPr");
             let span = 1;
             if (tcPr) {
-              enforceOrder(tcPr, ORDER_TCPR, part, "ECMA-376 CT_TcPr");
+              enforceOrder(tcPr, RANK_TCPR, part, "ECMA-376 CT_TcPr");
+              repairBordersEl(firstChild(tcPr, "tcBorders"), part);
+              repairShdEl(firstChild(tcPr, "shd"), part);
+              const vAlignEl = firstChild(tcPr, "vAlign");
+              if (vAlignEl && getAttr(vAlignEl, "w:val")?.toLowerCase() === "middle") {
+                vAlignEl.attrs.set("w:val", "center");
+                pushDiag("error", "wml", "ECMA-376 §17.4.83 (ST_VerticalJc)", part, '<w:vAlign w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized vAlign to "center".');
+              }
               const gs = firstChild(tcPr, "gridSpan");
               if (gs) {
                 const sv = parseInt(getAttr(gs, "w:val") ?? "1", 10);
@@ -3803,6 +4356,9 @@ button.active {
         }
       }
     };
+    const storyParagraphs = new Map;
+    const storyHasHyperlinks = new Map;
+    const storyFieldParagraphs = new Map;
     let globalParaSeq = 0;
     for (const part of storyParts) {
       const doc = opc.xmlDocs.get(part);
@@ -3820,8 +4376,63 @@ button.active {
       }
       const targetContainer = part === opc.mainDocumentPath ? firstChild(doc, "body") : doc;
       repairContainerBlocks(targetContainer, part, part === opc.mainDocumentPath);
-      for (const sp of findAll(doc, "sectPr")) {
-        enforceOrder(sp, ORDER_SECTPR, part, "ECMA-376 CT_SectPr");
+      const sectPrs = [];
+      const allParagraphs = [];
+      const allRuns = [];
+      const allImageDatas = [];
+      const allRevs = [];
+      let hasDrawings = false;
+      let hasCommentRanges = false;
+      let hasBookmarks = false;
+      let hasHyperlinks = false;
+      let hasSeqOrFields = false;
+      const fieldParagraphs = [];
+      const collectStoryPass = (node, curPara, paraHasField) => {
+        const chs = node.children;
+        for (let i = 0;i < chs.length; i++) {
+          const c = chs[i];
+          if (c.kind !== "element")
+            continue;
+          const ln = c.ln;
+          let nextPara = curPara;
+          let nextFlag = paraHasField;
+          if (ln === "p") {
+            allParagraphs.push(c);
+            nextPara = c;
+            nextFlag = { v: false };
+          } else if (ln === "r") {
+            allRuns.push(c);
+          } else if (ln === "sectPr") {
+            sectPrs.push(c);
+          } else if (ln === "drawing") {
+            hasDrawings = true;
+          } else if (ln === "imagedata") {
+            allImageDatas.push(c);
+          } else if (ln === "ins" || ln === "del") {
+            allRevs.push(c);
+          } else if (ln === "commentRangeStart" || ln === "commentRangeEnd") {
+            hasCommentRanges = true;
+          } else if (ln === "bookmarkStart" || ln === "bookmarkEnd") {
+            hasBookmarks = true;
+          } else if (ln === "hyperlink") {
+            hasHyperlinks = true;
+          } else if (ln === "fldChar" || ln === "fldSimple") {
+            hasSeqOrFields = true;
+            if (curPara && !paraHasField.v) {
+              paraHasField.v = true;
+              fieldParagraphs.push(curPara);
+            }
+          }
+          if (c.children.length > 0)
+            collectStoryPass(c, nextPara, nextFlag);
+        }
+      };
+      collectStoryPass(doc, null, { v: false });
+      storyParagraphs.set(part, allParagraphs);
+      storyHasHyperlinks.set(part, hasHyperlinks);
+      storyFieldParagraphs.set(part, fieldParagraphs);
+      for (const sp of sectPrs) {
+        enforceOrder(sp, RANK_SECTPR, part, "ECMA-376 CT_SectPr");
         sp.children = sp.children.filter((ch) => {
           if (ch.kind === "element" && (localName(ch.name) === "headerReference" || localName(ch.name) === "footerReference")) {
             const rid = getAttr(ch, "r:id");
@@ -4010,8 +4621,10 @@ button.active {
         }
         parent.children = nextChildren;
       };
-      sanitizeDrawingsInNode(doc);
-      for (const vImg of findAll(doc, "imagedata")) {
+      if (hasDrawings) {
+        sanitizeDrawingsInNode(doc);
+      }
+      for (const vImg of allImageDatas) {
         const rid = getAttr(vImg, "r:id");
         if (rid) {
           const rel = relById.get(rid);
@@ -4022,31 +4635,66 @@ button.active {
           }
         }
       }
+      const usedRevIds = new Set;
       let nextRevId = 1000;
-      for (const revTag of ["ins", "del"]) {
-        for (const rev of findAll(doc, revTag)) {
-          if (!getAttr(rev, "w:id")) {
-            rev.attrs.set("w:id", String(nextRevId++));
-            pushDiag("warning", "wml", "ECMA-376 §17.13.5", part, `Tracked change <w:${revTag}> was missing required w:id attribute.`, `Assigned w:id="${rev.attrs.get("w:id")}".`);
-          }
+      for (const rev of allRevs) {
+        const curId = getAttr(rev, "w:id");
+        if (!curId || usedRevIds.has(curId)) {
+          while (usedRevIds.has(String(nextRevId)))
+            nextRevId++;
+          const assigned = String(nextRevId++);
+          rev.attrs.set("w:id", assigned);
+          usedRevIds.add(assigned);
+          pushDiag("warning", "wml", "ECMA-376 §17.13.5", part, curId ? `Duplicate tracked change w:id="${curId}" on <${rev.name}>.` : `Tracked change <${rev.name}> was missing required w:id attribute.`, `Assigned unique w:id="${assigned}".`);
+        } else {
+          usedRevIds.add(curId);
         }
       }
-      const allParagraphs = findAll(doc, "p");
-      for (const p of allParagraphs) {
+      for (let pi = 0;pi < allParagraphs.length; pi++) {
+        const p = allParagraphs[pi];
         globalParagraphOrder.set(p, globalParaSeq++);
-        p.children = p.children.flatMap((ch) => {
+        let hasBareText = false;
+        let hasHyperlinkChild = false;
+        for (let i = 0;i < p.children.length; i++) {
+          const ch = p.children[i];
           if (ch.kind === "text") {
-            if (ch.value.trim().length === 0)
-              return [];
-            pushDiag("error", "wml", "ECMA-376 §17.3.1.22", part, `Bare text node found directly inside <w:p>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:r><w:t>.");
-            return [makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)])])];
+            hasBareText = true;
+          } else if (ch.ln === "hyperlink") {
+            hasHyperlinkChild = true;
           }
-          return [ch];
-        });
+        }
+        if (hasBareText) {
+          const nextP = [];
+          for (let i = 0;i < p.children.length; i++) {
+            const ch = p.children[i];
+            if (ch.kind === "text") {
+              if (ch.value.trim().length === 0)
+                continue;
+              pushDiag("error", "wml", "ECMA-376 §17.3.1.22", part, `Bare text node found directly inside <w:p>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:r><w:t>.");
+              nextP.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)])]));
+            } else {
+              nextP.push(ch);
+            }
+          }
+          p.children = nextP;
+        }
         normalizePrPosition(p, "pPr", part);
         const pPr = firstChild(p, "pPr");
         if (pPr) {
-          enforceOrder(pPr, ORDER_PPR, part, "ECMA-376 CT_PPr");
+          enforceOrder(pPr, RANK_PPR, part, "ECMA-376 CT_PPr");
+          repairBordersEl(firstChild(pPr, "pBdr"), part);
+          repairShdEl(firstChild(pPr, "shd"), part);
+          const jcEl = firstChild(pPr, "jc");
+          if (jcEl) {
+            const jv = getAttr(jcEl, "w:val")?.toLowerCase();
+            if (jv === "justify") {
+              jcEl.attrs.set("w:val", "both");
+              pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="justify"/> is invalid in OOXML (use "both").', 'Normalized paragraph alignment to w:val="both".');
+            } else if (jv === "middle") {
+              jcEl.attrs.set("w:val", "center");
+              pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized paragraph alignment to w:val="center".');
+            }
+          }
           const pStyle = firstChild(pPr, "pStyle");
           if (pStyle && validStyleIdSet.size > 0) {
             const val = getAttr(pStyle, "w:val") ?? "";
@@ -4077,61 +4725,99 @@ button.active {
               }
             }
           }
-          const shd = firstChild(pPr, "shd");
-          if (shd) {
-            const fill = getAttr(shd, "w:fill");
-            if (fill) {
-              const norm = sanitizeColorHex(fill);
-              if (!norm) {
-                shd.attrs.set("w:fill", "auto");
-                pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Invalid paragraph shading color '${fill}'.`, 'Normalized w:fill to "auto".');
-              } else if (norm !== fill) {
-                shd.attrs.set("w:fill", norm);
-                pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Non-canonical shading color '${fill}'.`, `Normalized w:fill to '${norm}'.`);
-              }
-            }
-          }
           const pRpr = firstChild(pPr, "rPr");
           if (pRpr)
-            enforceOrder(pRpr, ORDER_RPR, part, "ECMA-376 CT_RPr");
+            enforceOrder(pRpr, RANK_RPR, part, "ECMA-376 CT_RPr");
         }
-        const flattenNestedHyperlinks = (node, insideLink) => {
-          const out = [];
-          for (const ch of node.children) {
-            if (ch.kind === "element" && localName(ch.name) === "hyperlink") {
-              if (insideLink) {
-                pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, "Illegal nested <w:hyperlink> inside another <w:hyperlink>.", "Flattened inner hyperlink while preserving its formatted runs.");
-                flattenNestedHyperlinks(ch, true);
-                out.push(...ch.children);
+        if (hasHyperlinkChild) {
+          const flattenNestedHyperlinks = (node, insideLink) => {
+            const out = [];
+            let mutated = false;
+            for (let i = 0;i < node.children.length; i++) {
+              const ch = node.children[i];
+              if (ch.kind === "element" && ch.ln === "hyperlink") {
+                if (insideLink) {
+                  mutated = true;
+                  pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, "Illegal nested <w:hyperlink> inside another <w:hyperlink>.", "Flattened inner hyperlink while preserving its formatted runs.");
+                  flattenNestedHyperlinks(ch, true);
+                  for (const sub of ch.children)
+                    out.push(sub);
+                } else {
+                  flattenNestedHyperlinks(ch, true);
+                  out.push(ch);
+                }
+              } else if (ch.kind === "element") {
+                if (insideLink)
+                  flattenNestedHyperlinks(ch, true);
+                out.push(ch);
               } else {
-                flattenNestedHyperlinks(ch, true);
                 out.push(ch);
               }
-            } else if (ch.kind === "element") {
-              flattenNestedHyperlinks(ch, insideLink);
-              out.push(ch);
-            } else {
-              out.push(ch);
             }
-          }
-          node.children = out;
-        };
-        flattenNestedHyperlinks(p, false);
+            if (mutated)
+              node.children = out;
+          };
+          flattenNestedHyperlinks(p, false);
+        }
       }
-      for (const r of findAll(doc, "r")) {
-        r.children = r.children.flatMap((ch) => {
+      const hasFnPart = opc.xmlDocs.has("word/footnotes.xml");
+      const hasEnPart = opc.xmlDocs.has("word/endnotes.xml");
+      const hasCmPart = opc.xmlDocs.has("word/comments.xml");
+      for (let ri = 0;ri < allRuns.length; ri++) {
+        const r = allRuns[ri];
+        let needsRunRewrite = false;
+        for (let i = 0;i < r.children.length; i++) {
+          const ch = r.children[i];
           if (ch.kind === "text") {
-            if (ch.value.trim().length === 0)
-              return [];
-            pushDiag("error", "wml", "ECMA-376 §17.3.2.25", part, `Bare text directly inside <w:r>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:t>.");
-            return [makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)])];
+            needsRunRewrite = true;
+            break;
           }
-          return [ch];
-        });
+          const ln = ch.ln;
+          if (ln === "footnoteReference" && hasFnPart && !validFootnoteIds.has(getAttr(ch, "w:id") ?? "") || ln === "endnoteReference" && hasEnPart && !validEndnoteIds.has(getAttr(ch, "w:id") ?? "") || ln === "commentReference" && hasCmPart && !validCommentIds.has(getAttr(ch, "w:id") ?? "")) {
+            needsRunRewrite = true;
+            break;
+          }
+        }
+        if (needsRunRewrite) {
+          const nextR = [];
+          for (let i = 0;i < r.children.length; i++) {
+            const ch = r.children[i];
+            if (ch.kind === "text") {
+              if (ch.value.trim().length === 0)
+                continue;
+              pushDiag("error", "wml", "ECMA-376 §17.3.2.25", part, `Bare text directly inside <w:r>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:t>.");
+              nextR.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)]));
+              continue;
+            }
+            const ln = ch.ln;
+            if (ln === "footnoteReference" && hasFnPart) {
+              const fid = getAttr(ch, "w:id") ?? "";
+              if (!validFootnoteIds.has(fid)) {
+                pushDiag("error", "wml", "ECMA-376 §17.11.14", part, `Dangling <w:footnoteReference w:id="${fid}"/> not found in word/footnotes.xml.`, "Removed dangling footnote reference.");
+                continue;
+              }
+            } else if (ln === "endnoteReference" && hasEnPart) {
+              const eid = getAttr(ch, "w:id") ?? "";
+              if (!validEndnoteIds.has(eid)) {
+                pushDiag("error", "wml", "ECMA-376 §17.11.7", part, `Dangling <w:endnoteReference w:id="${eid}"/> not found in word/endnotes.xml.`, "Removed dangling endnote reference.");
+                continue;
+              }
+            } else if (ln === "commentReference" && hasCmPart) {
+              const cid = getAttr(ch, "w:id") ?? "";
+              if (!validCommentIds.has(cid)) {
+                pushDiag("error", "wml", "ECMA-376 §17.13.4.5", part, `Dangling <w:commentReference w:id="${cid}"/> not found in word/comments.xml.`, "Removed dangling comment reference.");
+                continue;
+              }
+            }
+            nextR.push(ch);
+          }
+          r.children = nextR;
+        }
         normalizePrPosition(r, "rPr", part);
         const rPr = firstChild(r, "rPr");
         if (rPr) {
-          enforceOrder(rPr, ORDER_RPR, part, "ECMA-376 CT_RPr");
+          enforceOrder(rPr, RANK_RPR, part, "ECMA-376 CT_RPr");
+          repairShdEl(firstChild(rPr, "shd"), part);
           const color = firstChild(rPr, "color");
           if (color) {
             const val = getAttr(color, "w:val");
@@ -4146,7 +4832,8 @@ button.active {
               }
             }
           }
-          for (const szTag of ["sz", "szCs"]) {
+          for (let si = 0;si < 2; si++) {
+            const szTag = si === 0 ? "sz" : "szCs";
             const sz = firstChild(rPr, szTag);
             if (sz) {
               const sv = parseInt(getAttr(sz, "w:val") ?? "", 10);
@@ -4157,152 +4844,138 @@ button.active {
             }
           }
         }
-        for (const ch of r.children) {
-          if (ch.kind === "element" && (localName(ch.name) === "t" || localName(ch.name) === "instrText")) {
-            const txt = getTextContent(ch);
-            if (txt.length > 0 && /^\s|\s$|\s{2,}/.test(txt) && ch.attrs.get("xml:space") !== "preserve") {
-              ch.attrs.set("xml:space", "preserve");
+        for (let i = 0;i < r.children.length; i++) {
+          const ch = r.children[i];
+          if (ch.kind === "element" && (ch.ln === "t" || ch.ln === "instrText")) {
+            if (ch.attrs.get("xml:space") !== "preserve") {
+              const txt = getTextContent(ch);
+              if (txt.length > 0 && (txt.charCodeAt(0) <= 32 || txt.charCodeAt(txt.length - 1) <= 32 || txt.includes("  "))) {
+                ch.attrs.set("xml:space", "preserve");
+              }
             }
           }
         }
-        r.children = r.children.filter((ch) => {
-          if (ch.kind !== "element")
-            return true;
-          const ln = localName(ch.name);
-          if (ln === "footnoteReference") {
-            const fid = getAttr(ch, "w:id") ?? "";
-            if (opc.xmlDocs.has("word/footnotes.xml") && !validFootnoteIds.has(fid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.11.14", part, `Dangling <w:footnoteReference w:id="${fid}"/> not found in word/footnotes.xml.`, "Removed dangling footnote reference.");
-              return false;
-            }
-          }
-          if (ln === "endnoteReference") {
-            const eid = getAttr(ch, "w:id") ?? "";
-            if (opc.xmlDocs.has("word/endnotes.xml") && !validEndnoteIds.has(eid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.11.7", part, `Dangling <w:endnoteReference w:id="${eid}"/> not found in word/endnotes.xml.`, "Removed dangling endnote reference.");
-              return false;
-            }
-          }
-          if (ln === "commentReference") {
-            const cid = getAttr(ch, "w:id") ?? "";
-            if (opc.xmlDocs.has("word/comments.xml") && !validCommentIds.has(cid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.13.4.5", part, `Dangling <w:commentReference w:id="${cid}"/> not found in word/comments.xml.`, "Removed dangling comment reference.");
-              return false;
-            }
-          }
-          return true;
-        });
       }
-      const openComments = new Map;
-      const repairCommentRanges = (node) => {
-        const next = [];
-        for (const ch of node.children) {
-          if (ch.kind === "element") {
-            const ln = localName(ch.name);
-            if (ln === "commentRangeStart") {
-              const cid = getAttr(ch, "w:id") ?? "";
-              if (opc.xmlDocs.has("word/comments.xml") && !validCommentIds.has(cid)) {
-                pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Orphan <w:commentRangeStart w:id="${cid}"/> points to nonexistent comment.`, "Removed dangling commentRangeStart.");
-                continue;
-              }
-              openComments.set(cid, node);
-              next.push(ch);
-            } else if (ln === "commentRangeEnd") {
-              const cid = getAttr(ch, "w:id") ?? "";
-              if (!openComments.has(cid)) {
-                pushDiag("error", "wml", "ECMA-376 §17.13.4.3", part, `Orphan <w:commentRangeEnd w:id="${cid}"/> has no matching commentRangeStart.`, "Removed orphaned commentRangeEnd.");
-                continue;
-              }
-              openComments.delete(cid);
-              next.push(ch);
-            } else {
-              repairCommentRanges(ch);
-              next.push(ch);
-            }
-          } else {
-            next.push(ch);
-          }
-        }
-        node.children = next;
-      };
-      repairCommentRanges(targetContainer);
-      for (const [cid, parentNode] of openComments.entries()) {
-        parentNode.children.push(makeElement("w:commentRangeEnd", { "w:id": cid }));
-        pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Unclosed <w:commentRangeStart w:id="${cid}"/>.`, `Inserted matching <w:commentRangeEnd w:id="${cid}"/>.`);
-      }
-      const usedBmNamesLocal = new Map;
-      const openBookmarks = new Map;
-      const repairBookmarksWalk = (node) => {
-        const next = [];
-        for (const ch of node.children) {
-          if (ch.kind === "element") {
-            const ln = localName(ch.name);
-            if (ln === "bookmarkStart") {
-              const rawId = getAttr(ch, "w:id") ?? "";
-              let bmName = (getAttr(ch, "w:name") ?? "").trim();
-              if (!bmName) {
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `<w:bookmarkStart w:id="${rawId}"/> has empty w:name.`, "Removed nameless bookmarkStart.");
-                continue;
-              }
-              const cleanName = bmName.replace(/[^\w.-]/g, "_").slice(0, 40);
-              if (cleanName !== bmName) {
-                globalRenamedBmNames.set(bmName, cleanName);
-                pushDiag("warning", "crossref", "ECMA-376 §17.13.6.2", part, `Bookmark name '${bmName}' contained invalid characters or exceeded 40 chars.`, `Normalized bookmark name to '${cleanName}'.`);
-                bmName = cleanName;
-              }
-              const lowerName = bmName.toLowerCase();
-              if (usedBmNamesLocal.has(lowerName) && bmName !== "_GoBack") {
-                const count = usedBmNamesLocal.get(lowerName) + 1;
-                usedBmNamesLocal.set(lowerName, count);
-                const dedupName = `${bmName.slice(0, 36)}_${count}`;
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate bookmark name '${bmName}'.`, `Renamed duplicate bookmark to '${dedupName}'.`);
-                bmName = dedupName;
+      if (hasCommentRanges) {
+        const openComments = new Map;
+        const repairCommentRanges = (node) => {
+          const next = [];
+          for (const ch of node.children) {
+            if (ch.kind === "element") {
+              const ln = ch.ln;
+              if (ln === "commentRangeStart") {
+                const cid = getAttr(ch, "w:id") ?? "";
+                if (hasCmPart && !validCommentIds.has(cid)) {
+                  pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Orphan <w:commentRangeStart w:id="${cid}"/> points to nonexistent comment.`, "Removed dangling commentRangeStart.");
+                  continue;
+                }
+                openComments.set(cid, node);
+                next.push(ch);
+              } else if (ln === "commentRangeEnd") {
+                const cid = getAttr(ch, "w:id") ?? "";
+                if (!openComments.has(cid)) {
+                  pushDiag("error", "wml", "ECMA-376 §17.13.4.3", part, `Orphan <w:commentRangeEnd w:id="${cid}"/> has no matching commentRangeStart.`, "Removed orphaned commentRangeEnd.");
+                  continue;
+                }
+                openComments.delete(cid);
+                next.push(ch);
               } else {
-                usedBmNamesLocal.set(lowerName, 1);
+                if (ch.children.length > 0)
+                  repairCommentRanges(ch);
+                next.push(ch);
               }
-              ch.attrs.set("w:name", bmName);
-              let newId = rawId;
-              if (!/^\d+$/.test(rawId) || globalUsedBmIds.has(rawId)) {
-                newId = allocGlobalBmId();
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate or invalid bookmark w:id="${rawId}" on '${bmName}'.`, `Reassigned unique bookmark w:id="${newId}".`);
-                ch.attrs.set("w:id", newId);
-              } else {
-                globalUsedBmIds.add(newId);
-              }
-              openBookmarks.set(rawId || newId, { newId, name: bmName, parent: node, startEl: ch });
-              next.push(ch);
-            } else if (ln === "bookmarkEnd") {
-              const rawId = getAttr(ch, "w:id") ?? "";
-              const match = openBookmarks.get(rawId);
-              if (!match) {
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.1", part, `Orphaned <w:bookmarkEnd w:id="${rawId}"/> has no matching <w:bookmarkStart>.`, "Removed orphaned bookmarkEnd.");
-                continue;
-              }
-              ch.attrs.set("w:id", match.newId);
-              openBookmarks.delete(rawId);
-              next.push(ch);
             } else {
-              repairBookmarksWalk(ch);
               next.push(ch);
             }
-          } else {
-            next.push(ch);
           }
+          node.children = next;
+        };
+        repairCommentRanges(targetContainer);
+        for (const [cid, parentNode] of openComments.entries()) {
+          parentNode.children.push(makeElement("w:commentRangeEnd", { "w:id": cid }));
+          pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Unclosed <w:commentRangeStart w:id="${cid}"/>.`, `Inserted matching <w:commentRangeEnd w:id="${cid}"/>.`);
         }
-        node.children = next;
-      };
-      repairBookmarksWalk(targetContainer);
-      for (const [, info] of openBookmarks.entries()) {
-        info.parent.children.push(makeElement("w:bookmarkEnd", { "w:id": info.newId }));
-        pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Unclosed <w:bookmarkStart w:id="${info.newId}" w:name="${info.name}"/> missing matching <w:bookmarkEnd>.`, `Inserted closing <w:bookmarkEnd w:id="${info.newId}"/>.`);
       }
-      const allPsNow = findAll(doc, "p");
-      for (const p of allPsNow) {
-        evaluateSeqFieldsInParagraph(p, seqCounters, part, pushDiag);
+      if (hasBookmarks) {
+        const usedBmNamesLocal = new Map;
+        const openBookmarks = new Map;
+        const repairBookmarksWalk = (node) => {
+          const next = [];
+          for (const ch of node.children) {
+            if (ch.kind === "element") {
+              const ln = ch.ln;
+              if (ln === "bookmarkStart") {
+                const rawId = getAttr(ch, "w:id") ?? "";
+                let bmName = (getAttr(ch, "w:name") ?? "").trim();
+                if (!bmName) {
+                  pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `<w:bookmarkStart w:id="${rawId}"/> has empty w:name.`, "Removed nameless bookmarkStart.");
+                  continue;
+                }
+                const cleanName = bmName.replace(/[^\w.-]/g, "_").slice(0, 40);
+                if (cleanName !== bmName) {
+                  globalRenamedBmNames.set(bmName, cleanName);
+                  pushDiag("warning", "crossref", "ECMA-376 §17.13.6.2", part, `Bookmark name '${bmName}' contained invalid characters or exceeded 40 chars.`, `Normalized bookmark name to '${cleanName}'.`);
+                  bmName = cleanName;
+                }
+                const lowerName = bmName.toLowerCase();
+                if (usedBmNamesLocal.has(lowerName) && bmName !== "_GoBack") {
+                  const count = usedBmNamesLocal.get(lowerName) + 1;
+                  usedBmNamesLocal.set(lowerName, count);
+                  const dedupName = `${bmName.slice(0, 36)}_${count}`;
+                  pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate bookmark name '${bmName}'.`, `Renamed duplicate bookmark to '${dedupName}'.`);
+                  bmName = dedupName;
+                } else {
+                  usedBmNamesLocal.set(lowerName, 1);
+                }
+                ch.attrs.set("w:name", bmName);
+                let newId = rawId;
+                if (!/^\d+$/.test(rawId) || globalUsedBmIds.has(rawId)) {
+                  newId = allocGlobalBmId();
+                  pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate or invalid bookmark w:id="${rawId}" on '${bmName}'.`, `Reassigned unique bookmark w:id="${newId}".`);
+                  ch.attrs.set("w:id", newId);
+                } else {
+                  globalUsedBmIds.add(newId);
+                }
+                openBookmarks.set(rawId || newId, { newId, name: bmName, parent: node, startEl: ch });
+                next.push(ch);
+              } else if (ln === "bookmarkEnd") {
+                const rawId = getAttr(ch, "w:id") ?? "";
+                const match = openBookmarks.get(rawId);
+                if (!match) {
+                  pushDiag("error", "crossref", "ECMA-376 §17.13.6.1", part, `Orphaned <w:bookmarkEnd w:id="${rawId}"/> has no matching <w:bookmarkStart>.`, "Removed orphaned bookmarkEnd.");
+                  continue;
+                }
+                ch.attrs.set("w:id", match.newId);
+                openBookmarks.delete(rawId);
+                next.push(ch);
+              } else {
+                if (ch.children.length > 0)
+                  repairBookmarksWalk(ch);
+                next.push(ch);
+              }
+            } else {
+              next.push(ch);
+            }
+          }
+          node.children = next;
+        };
+        repairBookmarksWalk(targetContainer);
+        for (const [, info] of openBookmarks.entries()) {
+          info.parent.children.push(makeElement("w:bookmarkEnd", { "w:id": info.newId }));
+          pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Unclosed <w:bookmarkStart w:id="${info.newId}" w:name="${info.name}"/> missing matching <w:bookmarkEnd>.`, `Inserted closing <w:bookmarkEnd w:id="${info.newId}"/>.`);
+        }
       }
-      allPsNow.forEach((p, pIdx) => {
+      if (hasSeqOrFields) {
+        for (let i = 0;i < fieldParagraphs.length; i++) {
+          evaluateSeqFieldsInParagraph(fieldParagraphs[i], seqCounters, part, pushDiag);
+        }
+      }
+      const allPsNow = allParagraphs;
+      for (let pIdx = 0;pIdx < allPsNow.length; pIdx++) {
+        const p = allPsNow[pIdx];
         const pPr = firstChild(p, "pPr");
-        const pStyleId = pPr ? getAttr(firstChild(pPr, "pStyle") ?? makeElement("x"), "w:val") : undefined;
+        const pStyleEl = pPr ? firstChild(pPr, "pStyle") : undefined;
+        const pStyleId = pStyleEl ? getAttr(pStyleEl, "w:val") : undefined;
         let hLevel = pStyleId ? styleHeadingLevel.get(pStyleId) : undefined;
         if (!hLevel && pStyleId) {
           const m = /^heading\s*([1-9])$/i.exec(pStyleId);
@@ -4315,30 +4988,63 @@ button.active {
           if (!Number.isNaN(ov) && ov >= 0 && ov <= 8)
             hLevel = ov + 1;
         }
-        const fullParaText = getParagraphVisibleText(p).trim();
-        const bmStarts = findAll(p, "bookmarkStart");
+        let bmStarts = null;
+        if (hasBookmarks) {
+          for (let ci = 0;ci < p.children.length; ci++) {
+            const ch = p.children[ci];
+            if (ch.kind === "element" && ch.ln === "bookmarkStart") {
+              if (!bmStarts)
+                bmStarts = [];
+              bmStarts.push(ch);
+            }
+          }
+        }
+        let fullParaText = "";
+        if (hLevel || bmStarts) {
+          fullParaText = getParagraphVisibleText(p).trim();
+        } else {
+          for (let ci = 0;ci < p.children.length; ci++) {
+            const ch = p.children[ci];
+            if (ch.kind === "element" && ch.ln === "r") {
+              const tEl = firstChild(ch, "t");
+              if (tEl) {
+                const s = getTextContent(tEl);
+                if (s.length > 0) {
+                  const c0 = s.charCodeAt(0) | 32;
+                  if (c0 === 102 || c0 === 116 || c0 === 101 || c0 === 99 || c0 === 108) {
+                    fullParaText = getParagraphVisibleText(p).trim();
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        }
         let firstBmName;
-        for (const bs of bmStarts) {
-          const id = getAttr(bs, "w:id") ?? "";
-          const name = getAttr(bs, "w:name") ?? "";
-          if (!name || name === "_GoBack")
-            continue;
-          if (!firstBmName)
-            firstBmName = name;
-          const spanned = extractBookmarkTextInParagraph(p, id) || fullParaText;
-          const info = {
-            id,
-            name,
-            part,
-            paragraphIndex: globalParagraphOrder.get(p) ?? pIdx,
-            text: spanned,
-            isHeading: !!hLevel,
-            headingLevel: hLevel
-          };
-          bookmarks.push(info);
-          globalBmByName.set(name, info);
-          globalBmByName.set(name.toLowerCase(), info);
-          globalBmByNorm.set(normalizeBookmarkKey(name), info);
+        if (bmStarts) {
+          for (let bi = 0;bi < bmStarts.length; bi++) {
+            const bs = bmStarts[bi];
+            const id = getAttr(bs, "w:id") ?? "";
+            const name = getAttr(bs, "w:name") ?? "";
+            if (!name || name === "_GoBack")
+              continue;
+            if (!firstBmName)
+              firstBmName = name;
+            const spanned = extractBookmarkTextInParagraph(p, id) || fullParaText;
+            const info = {
+              id,
+              name,
+              part,
+              paragraphIndex: globalParagraphOrder.get(p) ?? pIdx,
+              text: spanned,
+              isHeading: !!hLevel,
+              headingLevel: hLevel
+            };
+            bookmarks.push(info);
+            globalBmByName.set(name, info);
+            globalBmByName.set(name.toLowerCase(), info);
+            globalBmByNorm.set(normalizeBookmarkKey(name), info);
+          }
         }
         if (hLevel && fullParaText) {
           if (firstBmName)
@@ -4347,22 +5053,24 @@ button.active {
           globalHeadings.push(hEntry);
           globalHeadingsByNorm.set(normalizeBookmarkKey(fullParaText), hEntry);
         }
-        const capMatch = /^(Figure|Fig\.?|Table|Tbl\.?|Equation|Eq\.?|Chart|Listing)\s+(\d+(?:\.\d+)*)\b/i.exec(fullParaText);
-        if (capMatch) {
-          const rawKind = capMatch[1].toLowerCase();
-          const kind = rawKind.startsWith("fig") ? "figure" : rawKind.startsWith("tab") || rawKind.startsWith("tbl") ? "table" : rawKind.startsWith("eq") ? "equation" : rawKind;
-          const number = capMatch[2];
-          globalCaptions.push({
-            kind,
-            number,
-            fullText: fullParaText,
-            labelKey: `${kind}${number.replace(/\./g, "")}`,
-            p,
-            part,
-            bmName: firstBmName
-          });
+        if (fullParaText) {
+          const capMatch = /^(Figure|Fig\.?|Table|Tbl\.?|Equation|Eq\.?|Chart|Listing)\s+(\d+(?:\.\d+)*)\b/i.exec(fullParaText);
+          if (capMatch) {
+            const rawKind = capMatch[1].toLowerCase();
+            const kind = rawKind.startsWith("fig") ? "figure" : rawKind.startsWith("tab") || rawKind.startsWith("tbl") ? "table" : rawKind.startsWith("eq") ? "equation" : rawKind;
+            const number = capMatch[2];
+            globalCaptions.push({
+              kind,
+              number,
+              fullText: fullParaText,
+              labelKey: `${kind}${number.replace(/\./g, "")}`,
+              p,
+              part,
+              bmName: firstBmName
+            });
+          }
         }
-      });
+      }
     }
     const attachBookmarkToParagraph = (p, part, desiredName, text, isHeading, headingLevel) => {
       const newId = allocGlobalBmId();
@@ -4471,13 +5179,28 @@ button.active {
         relById.set(r.id, r);
       const targetContainer = part === opc.mainDocumentPath ? firstChild(doc, "body") : doc;
       const repairHyperlinksWalk = (node) => {
-        const next = [];
-        for (const ch of node.children) {
+        const chs = node.children;
+        let next = null;
+        const keepIfMutated = (item) => {
+          if (next !== null)
+            next.push(item);
+        };
+        const ensureNext = (upTo) => {
+          if (next === null) {
+            const arr = [];
+            for (let k = 0;k < upTo; k++)
+              arr.push(chs[k]);
+            next = arr;
+          }
+          return next;
+        };
+        for (let i = 0;i < chs.length; i++) {
+          const ch = chs[i];
           if (ch.kind !== "element") {
-            next.push(ch);
+            keepIfMutated(ch);
             continue;
           }
-          if (localName(ch.name) === "hyperlink") {
+          if (ch.ln === "hyperlink") {
             const rid = getAttr(ch, "r:id");
             const anchor = getAttr(ch, "w:anchor");
             let displayText = getParagraphVisibleText(ch).trim();
@@ -4502,7 +5225,7 @@ button.active {
                   displayText,
                   status: "valid"
                 });
-                next.push(ch);
+                keepIfMutated(ch);
                 continue;
               }
               if (anchor) {
@@ -4513,7 +5236,7 @@ button.active {
                     ch.attrs.set("w:anchor", res.repairedName);
                   pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had dangling r:id="${rid}", kept valid internal w:anchor="${res.info.name}".`, "Removed dangling r:id and preserved internal anchor.");
                   hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "repaired", note: "Removed dangling r:id" });
-                  next.push(ch);
+                  keepIfMutated(ch);
                   continue;
                 }
               }
@@ -4526,12 +5249,14 @@ button.active {
                 ch.attrs.set("r:id", newId);
                 pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> pointed to a missing relationship, but its display text is URL '${displayText}'.`, `Synthesized External relationship ${newId} -> '${sanitized.uri}' and rebound hyperlink.`);
                 hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired", note: "Recovered URL from display text" });
-                next.push(ch);
+                keepIfMutated(ch);
                 continue;
               }
               pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> ('${displayText.slice(0, 40)}') references nonexistent relationship '${rid}' (causes Word corruption error).`, "Unwrapped dead <w:hyperlink> element while preserving all formatted runs.");
               hyperlinks.push({ part, kind: "external", rId: rid, target: `<missing:${rid}>`, displayText, status: "unwrapped", note: "Dangling r:id removed" });
-              next.push(...ch.children);
+              const arr = ensureNext(i);
+              for (let k = 0;k < ch.children.length; k++)
+                arr.push(ch.children[k]);
               continue;
             }
             if (anchor) {
@@ -4551,12 +5276,14 @@ button.active {
                 } else {
                   hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "valid" });
                 }
-                next.push(ch);
+                keepIfMutated(ch);
                 continue;
               } else {
                 pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, `Internal hyperlink w:anchor="${anchor}" ('${displayText.slice(0, 40)}') points to an undefined bookmark.`, "Unwrapped broken internal anchor while preserving formatted text.");
                 hyperlinks.push({ part, kind: "internal", anchor, target: `#${anchor}`, displayText, status: "unwrapped", note: "Target bookmark not found" });
-                next.push(...ch.children);
+                const arr = ensureNext(i);
+                for (let k = 0;k < ch.children.length; k++)
+                  arr.push(ch.children[k]);
                 continue;
               }
             }
@@ -4569,21 +5296,29 @@ button.active {
               ch.attrs.set("r:id", newId);
               pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had neither r:id nor w:anchor, recovered URL '${sanitized.uri}' from text.`, `Created External rel ${newId}.`);
               hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired" });
-              next.push(ch);
+              keepIfMutated(ch);
             } else {
               pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, "<w:hyperlink> had neither r:id nor w:anchor.", "Unwrapped empty hyperlink wrapper.");
-              next.push(...ch.children);
+              const arr = ensureNext(i);
+              for (let k = 0;k < ch.children.length; k++)
+                arr.push(ch.children[k]);
             }
             continue;
           }
-          repairHyperlinksWalk(ch);
-          next.push(ch);
+          if (ch.children.length > 0 && ch.ln !== "r" && ch.ln !== "pPr" && ch.ln !== "rPr" && ch.ln !== "tblPr" && ch.ln !== "tcPr" && ch.ln !== "tblGrid") {
+            repairHyperlinksWalk(ch);
+          }
+          keepIfMutated(ch);
         }
-        node.children = next;
+        if (next !== null)
+          node.children = next;
       };
-      repairHyperlinksWalk(targetContainer);
-      const allPsPassC = findAll(doc, "p");
-      for (const p of allPsPassC) {
+      if (storyHasHyperlinks.get(part)) {
+        repairHyperlinksWalk(targetContainer);
+      }
+      const fieldPs = storyFieldParagraphs.get(part) ?? [];
+      for (let fi = 0;fi < fieldPs.length; fi++) {
+        const p = fieldPs[fi];
         const pOrder = globalParagraphOrder.get(p) ?? 0;
         const repairFieldsInContainer = (container) => {
           const fieldStack = [];
@@ -5157,8 +5892,8 @@ button.active {
     return out;
   }
   function applyRunProps(base, rPr) {
-    if (!rPr)
-      return { ...base };
+    if (!rPr || rPr.children.length === 0)
+      return base;
     const out = { ...base };
     const rFonts = firstChild(rPr, "rFonts");
     if (rFonts) {
@@ -5224,8 +5959,8 @@ button.active {
     return out;
   }
   function applyParaProps(base, pPr) {
-    if (!pPr)
-      return { ...base, borders: { ...base.borders }, tabStops: [...base.tabStops], runDefaults: { ...base.runDefaults } };
+    if (!pPr || pPr.children.length === 0)
+      return base;
     const out = {
       ...base,
       borders: { ...base.borders },
@@ -5455,11 +6190,21 @@ button.active {
     };
     const coreDoc = opc.xmlDocs.get("docProps/core.xml");
     if (coreDoc) {
-      metadata.title = getTextContent(firstChild(coreDoc, "title") ?? { kind: "element", name: "", attrs: new Map, children: [] }).trim();
-      metadata.author = getTextContent(firstChild(coreDoc, "creator") ?? { kind: "element", name: "", attrs: new Map, children: [] }).trim();
-      metadata.subject = getTextContent(firstChild(coreDoc, "subject") ?? { kind: "element", name: "", attrs: new Map, children: [] }).trim();
-      metadata.created = getTextContent(firstChild(coreDoc, "created") ?? { kind: "element", name: "", attrs: new Map, children: [] }).trim();
-      metadata.modified = getTextContent(firstChild(coreDoc, "modified") ?? { kind: "element", name: "", attrs: new Map, children: [] }).trim();
+      const tEl = firstChild(coreDoc, "title");
+      const cEl = firstChild(coreDoc, "creator");
+      const sEl = firstChild(coreDoc, "subject");
+      const crEl = firstChild(coreDoc, "created");
+      const mEl = firstChild(coreDoc, "modified");
+      if (tEl)
+        metadata.title = getTextContent(tEl).trim();
+      if (cEl)
+        metadata.author = getTextContent(cEl).trim();
+      if (sEl)
+        metadata.subject = getTextContent(sEl).trim();
+      if (crEl)
+        metadata.created = getTextContent(crEl).trim();
+      if (mEl)
+        metadata.modified = getTextContent(mEl).trim();
     }
     const stylesDoc = opc.xmlDocs.get("word/styles.xml");
     let docDefaultRun = { ...DEFAULT_RUN_STYLE };
@@ -5492,11 +6237,10 @@ button.active {
     const resolveParaStyle = (styleId) => {
       const id = styleId ?? defaultParaStyleId;
       if (!id)
-        return { ...docDefaultPara, borders: { ...docDefaultPara.borders }, tabStops: [...docDefaultPara.tabStops], runDefaults: { ...docDefaultPara.runDefaults } };
-      if (paraStyleCache.has(id)) {
-        const c = paraStyleCache.get(id);
-        return { ...c, borders: { ...c.borders }, tabStops: [...c.tabStops], runDefaults: { ...c.runDefaults } };
-      }
+        return docDefaultPara;
+      const cached = paraStyleCache.get(id);
+      if (cached)
+        return cached;
       const chain = [];
       const seen = new Set;
       let curId = id;
@@ -5536,7 +6280,7 @@ button.active {
         resolved.runDefaults = applyRunProps(resolved.runDefaults, firstChild(st, "rPr"));
       }
       paraStyleCache.set(id, resolved);
-      return { ...resolved, borders: { ...resolved.borders }, tabStops: [...resolved.tabStops], runDefaults: { ...resolved.runDefaults } };
+      return resolved;
     };
     const resolveTableStyleBorders = (tblStyleId) => {
       if (!tblStyleId)
@@ -5601,9 +6345,12 @@ button.active {
         const lvlMap = new Map;
         for (const lvl of childElements(an, "lvl")) {
           const ilvl = parseInt(getAttr(lvl, "w:ilvl") ?? "0", 10);
-          const start = parseInt(getAttr(firstChild(lvl, "start") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "1", 10);
-          const numFmt = getAttr(firstChild(lvl, "numFmt") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "decimal";
-          const lvlText = getAttr(firstChild(lvl, "lvlText") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "%1.";
+          const startEl = firstChild(lvl, "start");
+          const numFmtEl = firstChild(lvl, "numFmt");
+          const lvlTextEl = firstChild(lvl, "lvlText");
+          const start = parseInt((startEl ? getAttr(startEl, "w:val") : undefined) ?? "1", 10);
+          const numFmt = (numFmtEl ? getAttr(numFmtEl, "w:val") : undefined) ?? "decimal";
+          const lvlText = (lvlTextEl ? getAttr(lvlTextEl, "w:val") : undefined) ?? "%1.";
           const pPr = firstChild(lvl, "pPr");
           const ind = pPr ? firstChild(pPr, "ind") : undefined;
           const indentLeftPt = ind ? twipsToPt(getAttr(ind, "w:left") ?? getAttr(ind, "w:start"), (ilvl + 1) * 24) : (ilvl + 1) * 24;
@@ -5670,30 +6417,47 @@ button.active {
     let tableCount = 0;
     const footnoteOrder = new Map;
     const endnoteOrder = new Map;
+    const relMapCache = new Map;
+    const getRelInfoForPart = (partPath) => {
+      let entry = relMapCache.get(partPath);
+      if (!entry) {
+        const relsPath = relsPathForPart(partPath);
+        const list = opc.rels.get(relsPath) ?? [];
+        const byId = new Map;
+        for (let i = 0;i < list.length; i++)
+          byId.set(list[i].id, list[i]);
+        entry = { relsPath, byId };
+        relMapCache.set(partPath, entry);
+      }
+      return entry;
+    };
     const parseParagraph = (p, partPath, collectOutline) => {
       paragraphCount++;
-      const partRelsPath = relsPathForPart(partPath);
-      const partRels = opc.rels.get(partRelsPath) ?? [];
-      const relById = new Map;
-      for (const r of partRels)
-        relById.set(r.id, r);
+      const { relsPath: partRelsPath, byId: relById } = getRelInfoForPart(partPath);
       const pPr = firstChild(p, "pPr");
-      const pStyleId = pPr ? getAttr(firstChild(pPr, "pStyle") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") : undefined;
+      const pStyleEl = pPr ? firstChild(pPr, "pStyle") : undefined;
+      const pStyleId = pStyleEl ? getAttr(pStyleEl, "w:val") : undefined;
       let style = resolveParaStyle(pStyleId);
-      style = applyParaProps(style, pPr);
+      if (pPr)
+        style = applyParaProps(style, pPr);
       let listMarker;
       const numPr = pPr ? firstChild(pPr, "numPr") : undefined;
       if (numPr) {
-        const nid = getAttr(firstChild(numPr, "numId") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val");
-        const ilvl = parseInt(getAttr(firstChild(numPr, "ilvl") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "0", 10);
+        const nidEl = firstChild(numPr, "numId");
+        const ilvlEl = firstChild(numPr, "ilvl");
+        const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
+        const ilvl = parseInt((ilvlEl ? getAttr(ilvlEl, "w:val") : undefined) ?? "0", 10);
         if (nid && nid !== "0") {
           const lm = nextListMarker(nid, Number.isNaN(ilvl) ? 0 : Math.max(0, Math.min(8, ilvl)));
           if (lm) {
             listMarker = lm.marker;
-            if (style.indentLeftPt === 0)
-              style.indentLeftPt = lm.indentLeftPt;
-            if (style.firstLinePt === 0)
-              style.firstLinePt = -lm.hangingPt;
+            if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
+              style = {
+                ...style,
+                indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
+                firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt
+              };
+            }
           }
         }
       }
@@ -5742,9 +6506,11 @@ button.active {
       };
       const processRun = (r, inheritedLink) => {
         const rPr = firstChild(r, "rPr");
-        const rStyleId = rPr ? getAttr(firstChild(rPr, "rStyle") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") : undefined;
-        let runStyle = resolveCharStyle(style.runDefaults, rStyleId);
-        runStyle = applyRunProps(runStyle, rPr);
+        const rStyleEl = rPr ? firstChild(rPr, "rStyle") : undefined;
+        const rStyleId = rStyleEl ? getAttr(rStyleEl, "w:val") : undefined;
+        let runStyle = rStyleId ? resolveCharStyle(style.runDefaults, rStyleId) : style.runDefaults;
+        if (rPr)
+          runStyle = applyRunProps(runStyle, rPr);
         const effectiveLink = inheritedLink ?? activeFieldLink();
         if (effectiveLink && runStyle.color === style.runDefaults.color) {
           runStyle = { ...runStyle, color: "#1D4ED8", underline: runStyle.underline ?? "single" };
@@ -5985,7 +6751,8 @@ button.active {
       const styleBorders = resolveTableStyleBorders(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
       const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined);
       const tblBorders = { ...styleBorders, ...directBorders };
-      const tblJc = tblPr ? getAttr(firstChild(tblPr, "jc") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") : undefined;
+      const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
+      const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
       const align = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
       const defaultCellPad = { top: 4, bottom: 4, left: 6, right: 6 };
       const tblCellMar = tblPr ? firstChild(tblPr, "tblCellMar") : undefined;
@@ -6017,8 +6784,10 @@ button.active {
         const trPr = firstChild(tr, "trPr");
         const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
         const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
-        const gridBefore = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map, children: [] }, "gridBefore") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "0", 10) || 0);
-        const gridAfter = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map, children: [] }, "gridAfter") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "0", 10) || 0);
+        const gbEl = trPr ? firstChild(trPr, "gridBefore") : undefined;
+        const gaEl = trPr ? firstChild(trPr, "gridAfter") : undefined;
+        const gridBefore = Math.max(0, parseInt((gbEl ? getAttr(gbEl, "w:val") : undefined) ?? "0", 10) || 0);
+        const gridAfter = Math.max(0, parseInt((gaEl ? getAttr(gaEl, "w:val") : undefined) ?? "0", 10) || 0);
         const rowCells = [];
         let colIdx = 0;
         const makeSpacerCell = (span, startCol) => {
@@ -6239,7 +7008,8 @@ button.active {
           const pPr = firstChild(ch, "pPr");
           const pSect = pPr ? firstChild(pPr, "sectPr") : undefined;
           if (pSect) {
-            const bt = getAttr(firstChild(pSect, "type") ?? { kind: "element", name: "", attrs: new Map, children: [] }, "w:val") ?? "nextPage";
+            const btEl = firstChild(pSect, "type");
+            const bt = (btEl ? getAttr(btEl, "w:val") : undefined) ?? "nextPage";
             pb.sectionBreakAfter = bt;
             curBlocks.push(pb);
             sections.push(buildSectionFromSectPr(pSect, curBlocks));
@@ -6649,9 +7419,42 @@ button.active {
     return bytes;
   }
   function pdfLiteralString(text) {
+    const len = text.length;
+    let cleanAscii = true;
+    let allAscii = true;
+    for (let i = 0;i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c < 32 || c > 126) {
+        allAscii = false;
+        cleanAscii = false;
+        break;
+      }
+      if (c === 40 || c === 41 || c === 92) {
+        cleanAscii = false;
+      }
+    }
+    if (cleanAscii)
+      return "(" + text + ")";
+    if (allAscii) {
+      let out = "(";
+      let segStart = 0;
+      for (let i = 0;i < len; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 40 || c === 41 || c === 92) {
+          if (i > segStart)
+            out += text.slice(segStart, i);
+          out += "\\" + text[i];
+          segStart = i + 1;
+        }
+      }
+      if (segStart < len)
+        out += text.slice(segStart);
+      return out + ")";
+    }
     const bytes = toWinAnsiBytes(text);
     let out = "(";
-    for (const b of bytes) {
+    for (let i = 0;i < bytes.length; i++) {
+      const b = bytes[i];
       if (b === 40)
         out += "\\(";
       else if (b === 41)
@@ -6663,8 +7466,7 @@ button.active {
       else
         out += "\\" + b.toString(8).padStart(3, "0");
     }
-    out += ")";
-    return out;
+    return out + ")";
   }
   function pdfAsciiString(text) {
     let out = "(";
@@ -6681,26 +7483,47 @@ button.active {
       else
         out += encodeURIComponent(text[i]);
     }
-    out += ")";
-    return out;
+    return out + ")";
   }
   function measureTextPt(text, font, fontSizePt) {
-    const bytes = toWinAnsiBytes(text);
+    const len = text.length;
+    if (len === 0)
+      return 0;
     const isMono = font === "F9" || font === "F10" || font === "F11" || font === "F12";
-    if (isMono)
-      return bytes.length * 0.6 * fontSizePt;
     const isSerif = font === "F5" || font === "F6" || font === "F7" || font === "F8";
     const isBold = font === "F2" || font === "F4" || font === "F6" || font === "F8";
     const table = isSerif ? TIMES_WIDTHS : HELV_WIDTHS;
     const boldMul = isBold ? 1.055 : 1;
     let units = 0;
-    for (const b of bytes) {
-      if (b >= 32 && b <= 126)
-        units += table[b - 32];
-      else
-        units += 556;
+    for (let i = 0;i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c >= 32 && c <= 126) {
+        units += isMono ? 600 : table[c - 32];
+      } else {
+        const bytes = toWinAnsiBytes(text);
+        if (isMono)
+          return bytes.length * 0.6 * fontSizePt;
+        let u = 0;
+        for (let k = 0;k < bytes.length; k++) {
+          const b = bytes[k];
+          u += b >= 32 && b <= 126 ? table[b - 32] : 556;
+        }
+        return u / 1000 * fontSizePt * boldMul;
+      }
     }
+    if (isMono)
+      return len * 0.6 * fontSizePt;
     return units / 1000 * fontSizePt * boldMul;
+  }
+  var RGB_STR_CACHE = new Map;
+  function hexToRgbStr(hex) {
+    let cached = RGB_STR_CACHE.get(hex);
+    if (cached !== undefined)
+      return cached;
+    const [r, g, b] = hexToRgb01(hex);
+    cached = `${fmt(r)} ${fmt(g)} ${fmt(b)}`;
+    RGB_STR_CACHE.set(hex, cached);
+    return cached;
   }
   function hexToRgb01(hex) {
     const clean = hex.startsWith("#") ? hex.slice(1) : hex;
@@ -6712,7 +7535,9 @@ button.active {
     return [r, g, b];
   }
   function fmt(n) {
-    return Number.isFinite(n) ? n.toFixed(2) : "0";
+    if (!Number.isFinite(n))
+      return "0";
+    return String(Math.round(n * 100) / 100);
   }
   async function preparePdfImage(bytes, mime, name) {
     const insp = inspectAndRepairMedia(bytes);
@@ -6899,10 +7724,23 @@ button.active {
         const effSize = inl.style.vertAlign === "baseline" ? inl.style.fontSizePt : Math.max(6.5, inl.style.fontSizePt * 0.72);
         const font = pickFont(inl.style);
         const resolved = resolveDynamicText(inl.fieldKind, inl.fieldTarget, inl.text);
-        const tokens = resolved.match(/(\s+|\S+)/g) ?? [];
-        for (const tok of tokens) {
-          const isSpace = /^\s+$/.test(tok);
-          const w = measureTextPt(tok, font, effSize);
+        const singleSpaceW = measureTextPt(" ", font, effSize);
+        const rLen = resolved.length;
+        let idx = 0;
+        while (idx < rLen) {
+          const start = idx;
+          const c0 = resolved.charCodeAt(idx);
+          const isSpace = c0 === 32 || c0 === 9 || c0 === 10 || c0 === 13 || c0 === 160;
+          idx++;
+          while (idx < rLen) {
+            const c = resolved.charCodeAt(idx);
+            const sp = c === 32 || c === 9 || c === 10 || c === 13 || c === 160;
+            if (sp !== isSpace)
+              break;
+            idx++;
+          }
+          const tok = resolved.slice(start, idx);
+          const w = isSpace && tok.length === 1 && c0 === 32 ? singleSpaceW : measureTextPt(tok, font, effSize);
           atoms.push({
             kind: isSpace ? "space" : "word",
             text: tok,
@@ -7015,15 +7853,19 @@ button.active {
   function drawBorderLine(ops, x1, y1, x2, y2, b) {
     if (!b || b.style === "none" || b.widthPt <= 0)
       return;
-    const [r, g, bl] = hexToRgb01(b.color);
-    ops.push("q");
-    ops.push(`${fmt(b.widthPt)} w ${fmt(r)} ${fmt(g)} ${fmt(bl)} RG`);
-    if (b.style === "dashed")
-      ops.push("[4 2] 0 d");
-    else if (b.style === "dotted")
-      ops.push("[1 2] 0 d");
-    ops.push(`${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S`);
-    ops.push("Q");
+    const rgb = hexToRgbStr(b.color);
+    const dash = b.style === "dashed" ? "[4 2] 0 d " : b.style === "dotted" ? "[1 2] 0 d " : "";
+    ops.push(`q ${fmt(b.widthPt)} w ${rgb} RG ${dash}${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S Q`);
+  }
+  function drawCellBordersBatched(ops, x1, y1, x2, y2, topB, botB, leftB, rightB) {
+    if (topB && botB && leftB && rightB && topB.style === "single" && botB.style === "single" && leftB.style === "single" && rightB.style === "single" && topB.widthPt === botB.widthPt && topB.widthPt === leftB.widthPt && topB.widthPt === rightB.widthPt && topB.color === botB.color && topB.color === leftB.color && topB.color === rightB.color) {
+      ops.push(`q ${fmt(topB.widthPt)} w ${hexToRgbStr(topB.color)} RG ${fmt(x1)} ${fmt(y2)} ${fmt(x2 - x1)} ${fmt(y1 - y2)} re S Q`);
+      return;
+    }
+    drawBorderLine(ops, x1, y1, x2, y1, topB);
+    drawBorderLine(ops, x1, y2, x2, y2, botB);
+    drawBorderLine(ops, x1, y1, x1, y2, leftB);
+    drawBorderLine(ops, x2, y1, x2, y2, rightB);
   }
   async function generateNativePdf(model) {
     const imageMap = new Map;
@@ -7143,7 +7985,21 @@ button.active {
           page.ops.push(`BT /${mFont} ${fmt(mSize)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(markerX)} ${fmt(pdfBaselineY)} Td ${pdfLiteralString(listMarker)} Tj ET`);
         }
         let x = startX;
-        for (const atom of line.atoms) {
+        let batchText = "";
+        let batchX = 0;
+        let batchY = 0;
+        let batchFont = null;
+        let batchFs = 0;
+        let batchColor = "";
+        const flushTextBatch = () => {
+          if (batchText.length > 0 && batchFont) {
+            page.ops.push(`BT /${batchFont} ${fmt(batchFs)} Tf ${hexToRgbStr(batchColor)} rg ${fmt(batchX)} ${fmt(batchY)} Td ${pdfLiteralString(batchText)} Tj ET`);
+            batchText = "";
+            batchFont = null;
+          }
+        };
+        for (let ai = 0;ai < line.atoms.length; ai++) {
+          const atom = line.atoms[ai];
           if (atom.kind === "bookmark" && atom.anchorName && allowPageBreakRecord) {
             recordAnchor(atom.anchorName, x, topY);
             continue;
@@ -7152,6 +8008,7 @@ button.active {
             recordAnchor(atom.anchorSelfId, x, topY);
           }
           if (atom.kind === "placeholder" && atom.imgW && atom.imgH) {
+            flushTextBatch();
             const boxBottomY = page.heightPt - (topY + atom.imgH);
             page.ops.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
             const label = atom.placeholderLabel ?? "[Figure]";
@@ -7164,6 +8021,7 @@ button.active {
             continue;
           }
           if (atom.kind === "image" && atom.imgName && atom.imgW && atom.imgH) {
+            flushTextBatch();
             const imgBottomPdfY = page.heightPt - (topY + atom.imgH);
             page.usedImages.add(atom.imgName);
             page.ops.push(`q ${fmt(atom.imgW)} 0 0 ${fmt(atom.imgH)} ${fmt(x)} ${fmt(imgBottomPdfY)} cm /${atom.imgName} Do Q`);
@@ -7179,14 +8037,14 @@ button.active {
             continue;
           }
           if (atom.kind === "tab") {
+            flushTextBatch();
             const relX = x - areaLeft;
             const nextStop = paraStyle?.tabStops.find((ts) => ts.posPt > relX + 2);
             let advance = atom.widthPt;
             if (nextStop) {
               if (nextStop.val === "right") {
-                const idxInLine = line.atoms.indexOf(atom);
                 let trailW = 0;
-                for (let k = idxInLine + 1;k < line.atoms.length; k++) {
+                for (let k = ai + 1;k < line.atoms.length; k++) {
                   if (line.atoms[k].kind === "tab")
                     break;
                   trailW += line.atoms[k].widthPt;
@@ -7210,15 +8068,21 @@ button.active {
           }
           if (atom.kind === "space") {
             const w = atom.widthPt + extraSpace;
-            if (atom.style?.highlight || atom.style?.shading) {
-              const bg = atom.style.highlight ?? atom.style.shading;
-              const [hr, hg, hb] = hexToRgb01(bg);
-              const fs = atom.fontSizePt ?? 11;
-              page.ops.push(`q ${fmt(hr)} ${fmt(hg)} ${fmt(hb)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
-            }
-            if (atom.style?.underline) {
-              const [ur, ug, ub] = hexToRgb01(atom.style.color);
-              page.ops.push(`q 0.5 w ${fmt(ur)} ${fmt(ug)} ${fmt(ub)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
+            const hasDecor = !!(atom.style?.highlight || atom.style?.shading || atom.style?.underline);
+            if (hasDecor) {
+              flushTextBatch();
+              if (atom.style?.highlight || atom.style?.shading) {
+                const bg = atom.style.highlight ?? atom.style.shading;
+                const fs = atom.fontSizePt ?? 11;
+                page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
+              }
+              if (atom.style?.underline) {
+                page.ops.push(`q 0.5 w ${hexToRgbStr(atom.style.color)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
+              }
+            } else if (extraSpace === 0 && batchFont && atom.font === batchFont && atom.fontSizePt === batchFs && atom.text) {
+              batchText += atom.text;
+            } else {
+              flushTextBatch();
             }
             if (atom.link) {
               const fs = atom.fontSizePt ?? 11;
@@ -7239,18 +8103,32 @@ button.active {
               yDraw += fs * 0.42;
             else if (atom.style.vertAlign === "subscript")
               yDraw -= fs * 0.25;
-            if (atom.style.highlight || atom.style.shading) {
+            const hasBg = !!(atom.style.highlight || atom.style.shading);
+            if (hasBg) {
+              flushTextBatch();
               const bg = atom.style.highlight ?? atom.style.shading;
-              const [hr, hg, hb] = hexToRgb01(bg);
-              page.ops.push(`q ${fmt(hr)} ${fmt(hg)} ${fmt(hb)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
+              page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
             }
-            const [r, g, b] = hexToRgb01(atom.style.color);
-            page.ops.push(`BT /${atom.font} ${fmt(fs)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x)} ${fmt(yDraw)} Td ${pdfLiteralString(atom.text)} Tj ET`);
-            if (atom.style.underline) {
-              page.ops.push(`q 0.55 w ${fmt(r)} ${fmt(g)} ${fmt(b)} RG ${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+            if (!hasBg && batchFont === atom.font && batchFs === fs && batchColor === atom.style.color && batchY === yDraw) {
+              batchText += atom.text;
+            } else {
+              flushTextBatch();
+              batchFont = atom.font;
+              batchFs = fs;
+              batchColor = atom.style.color;
+              batchX = x;
+              batchY = yDraw;
+              batchText = atom.text;
             }
-            if (atom.style.strike || atom.style.dstrike) {
-              page.ops.push(`q 0.55 w ${fmt(r)} ${fmt(g)} ${fmt(b)} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
+            if (atom.style.underline || atom.style.strike || atom.style.dstrike) {
+              flushTextBatch();
+              const rgb = hexToRgbStr(atom.style.color);
+              if (atom.style.underline) {
+                page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+              }
+              if (atom.style.strike || atom.style.dstrike) {
+                page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
+              }
             }
             if (atom.link) {
               const rect = [x, yDraw - fs * 0.25, x + atom.widthPt, yDraw + fs * 0.95];
@@ -7263,6 +8141,7 @@ button.active {
             x += atom.widthPt;
           }
         }
+        flushTextBatch();
       };
       const layoutParagraphInBox = (p, sec, boxLeft, boxWidth, allowPageBreak, boxCursorY) => {
         const st = p.style;
@@ -7434,13 +8313,9 @@ button.active {
               const pdfTop = curPage.heightPt - rowTopY;
               const pdfBot = pdfTop - spanH;
               if (cell.bgColor) {
-                const [r, g, b] = hexToRgb01(cell.bgColor);
-                curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
+                curPage.ops.push(`q ${hexToRgbStr(cell.bgColor)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
               }
-              drawBorderLine(curPage.ops, x1, pdfTop, x2, pdfTop, topB);
-              drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
-              drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
-              drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
+              drawCellBordersBatched(curPage.ops, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
               let cellY = rowTopY + cell.padTopPt;
               const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
               for (const blk of cell.blocks) {
@@ -7751,8 +8626,36 @@ button.active {
       });
       return { pages, anchors, bookmarkPages };
     };
+    const hasDynamicPageFields = (() => {
+      const scanBlocks = (blocks) => {
+        for (let i = 0;i < blocks.length; i++) {
+          const b = blocks[i];
+          if (b.kind === "paragraph") {
+            for (let j = 0;j < b.inlines.length; j++) {
+              const inl = b.inlines[j];
+              if (inl.kind === "text" && (inl.fieldKind === "PAGEREF" || inl.fieldKind === "NUMPAGES" || inl.fieldKind === "PAGE")) {
+                return true;
+              }
+            }
+          } else {
+            for (const row of b.rows) {
+              for (const cell of row.cells) {
+                if (!cell.skipped && scanBlocks(cell.blocks))
+                  return true;
+              }
+            }
+          }
+        }
+        return false;
+      };
+      for (const sec of model.sections) {
+        if (scanBlocks(sec.headerBlocks) || scanBlocks(sec.footerBlocks) || scanBlocks(sec.blocks))
+          return true;
+      }
+      return false;
+    })();
     const pass1 = runLayoutPass(1, new Map);
-    const pass2 = runLayoutPass(pass1.pages.length, pass1.bookmarkPages);
+    const pass2 = hasDynamicPageFields ? runLayoutPass(pass1.pages.length, pass1.bookmarkPages) : pass1;
     for (const item of model.outline) {
       const p = pass2.bookmarkPages.get(item.anchorId);
       if (p)
@@ -7806,13 +8709,16 @@ endstream`);
     let externalLinkCount = 0;
     let internalLinkCount = 0;
     const fontDictBody = Object.keys(PDF_FONTS).map((k) => `/${k} ${fontObjIds[k]} 0 R`).join(" ");
+    const compressedStreams = await Promise.all(pass2.pages.map(async (pg) => {
+      const rawStream = encodeUtf8(pg.ops.join(`
+`));
+      const deflated = await deflateZlib(rawStream);
+      return { rawStream, deflated };
+    }));
     for (let pIdx = 0;pIdx < pass2.pages.length; pIdx++) {
       const pg = pass2.pages[pIdx];
       const pageId = pageObjIds[pIdx];
-      const streamStr = pg.ops.join(`
-`);
-      const rawStream = encodeUtf8(streamStr);
-      const deflated = await deflateZlib(rawStream);
+      const { rawStream, deflated } = compressedStreams[pIdx];
       const contentId = allocObj();
       if (deflated && deflated.length < rawStream.length) {
         setObjStream(contentId, `<< /Filter /FlateDecode /Length ${deflated.length} >>`, deflated);
@@ -8004,23 +8910,22 @@ ${xrefOffset}
       rules.push(`border-right:${borderToCss(b.right)}`);
     return rules.join(";");
   }
+  var DEFAULT_FONT_STR = "Calibri, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
   function runStyleToCss(st) {
-    const parts = [
-      `font-family:${st.fontFamily}`,
-      `font-size:${st.fontSizePt.toFixed(1)}pt`,
-      `color:${st.color}`
-    ];
+    const parts = [];
+    if (st.fontFamily !== DEFAULT_FONT_STR)
+      parts.push(`font-family:${st.fontFamily}`);
+    if (st.fontSizePt !== 11)
+      parts.push(`font-size:${Math.round(st.fontSizePt * 10) / 10}pt`);
+    if (st.color !== "#111827")
+      parts.push(`color:${st.color}`);
     if (st.bold)
       parts.push("font-weight:700");
     if (st.italic)
       parts.push("font-style:italic");
-    const decors = [];
-    if (st.underline)
-      decors.push("underline");
-    if (st.strike || st.dstrike)
-      decors.push("line-through");
-    if (decors.length > 0) {
-      parts.push(`text-decoration:${decors.join(" ")}`);
+    if (st.underline || st.strike || st.dstrike) {
+      const decors = st.underline && (st.strike || st.dstrike) ? "underline line-through" : st.underline ? "underline" : "line-through";
+      parts.push(`text-decoration:${decors}`);
       if (st.underline === "double")
         parts.push("text-decoration-style:double");
       else if (st.underline === "dotted")
@@ -8043,27 +8948,47 @@ ${xrefOffset}
     return parts.join(";");
   }
   function renderTextWithFormattingMarks(text) {
+    const len = text.length;
     let out = "";
-    let i = 0;
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === " ") {
+    let segStart = 0;
+    for (let i = 0;i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 32) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += '<span class="fm-sp"> </span>';
-      } else if (ch === " ") {
+        segStart = i + 1;
+      } else if (c === 160) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += '<span class="fm-nbsp">&nbsp;</span>';
-      } else if (ch === "&") {
+        segStart = i + 1;
+      } else if (c === 38) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += "&amp;";
-      } else if (ch === "<") {
+        segStart = i + 1;
+      } else if (c === 60) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += "&lt;";
-      } else if (ch === ">") {
+        segStart = i + 1;
+      } else if (c === 62) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += "&gt;";
-      } else if (ch === '"') {
+        segStart = i + 1;
+      } else if (c === 34) {
+        if (i > segStart)
+          out += text.slice(segStart, i);
         out += "&quot;";
-      } else {
-        out += ch;
+        segStart = i + 1;
       }
-      i++;
     }
+    if (segStart === 0)
+      return text;
+    if (segStart < len)
+      out += text.slice(segStart);
     return out;
   }
   function sanitizeAnchorId(name) {
@@ -8141,17 +9066,24 @@ ${xrefOffset}
             if (match)
               displayText = match.text;
           }
-          const classes = ["doc-run"];
-          if (inl.style.vanish)
-            classes.push("doc-vanish");
-          if (inl.fieldInstr)
-            classes.push("doc-field");
-          if (inl.commentIds && inl.commentIds.length > 0)
-            classes.push("doc-commented");
           const css = runStyleToCss(inl.style);
           const contentHtml = renderTextWithFormattingMarks(displayText);
-          const fieldCodeHtml = inl.fieldInstr ? `<span class="fm-field-code">{ ${escHtml(inl.fieldInstr)} }</span>` : "";
-          let span = `<span class="${classes.join(" ")}" style="${css}"${inl.fieldInstr ? ` data-field-instr="${escHtml(inl.fieldInstr)}" title="Field: { ${escHtml(inl.fieldInstr)} }"` : ""}>${fieldCodeHtml}<span class="doc-field-val">${contentHtml}</span></span>`;
+          let span;
+          if (inl.fieldInstr || inl.style.vanish || inl.commentIds && inl.commentIds.length > 0) {
+            const classes = ["doc-run"];
+            if (inl.style.vanish)
+              classes.push("doc-vanish");
+            if (inl.fieldInstr)
+              classes.push("doc-field");
+            if (inl.commentIds && inl.commentIds.length > 0)
+              classes.push("doc-commented");
+            const fieldCodeHtml = inl.fieldInstr ? `<span class="fm-field-code">{ ${escHtml(inl.fieldInstr)} }</span>` : "";
+            span = `<span class="${classes.join(" ")}"${css ? ` style="${css}"` : ""}${inl.fieldInstr ? ` data-field-instr="${escHtml(inl.fieldInstr)}" title="Field: { ${escHtml(inl.fieldInstr)} }"` : ""}>${fieldCodeHtml}${inl.fieldInstr ? `<span class="doc-field-val">${contentHtml}</span>` : contentHtml}</span>`;
+          } else if (css) {
+            span = `<span style="${css}">${contentHtml}</span>`;
+          } else {
+            span = contentHtml;
+          }
           if (inl.link?.kind === "external" && inl.link.url) {
             span = `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer" title="${escHtml(inl.link.url)}">${span}</a>`;
           } else if (inl.link?.kind === "internal" && inl.link.anchor) {
@@ -8347,8 +9279,8 @@ ${xrefOffset}
   .show-fields .doc-field { background: #EFF6FF; border-radius: 3px; padding: 0 2px; }
   .show-fields .fm-field-code { display: inline; font-family: ui-monospace, monospace; font-size: 0.85em; color: #1D4ED8; }
   .show-fields .doc-field-val { display: none; }
-  :target { animation: flashTarget 1.4s ease; }
-  @keyframes flashTarget { 0% { background: #FEF08A; } 100% { background: transparent; } }
+  :target { animation: flashTarget 280ms cubic-bezier(0.23, 1, 0.32, 1); }
+  @keyframes flashTarget { 0% { background: rgba(13, 116, 206, 0.16); } 100% { background: transparent; } }
 </style>
 </head>
 <body>
@@ -8823,8 +9755,24 @@ ${xrefOffset}
     zoom: 1,
     filterSeverity: "all",
     filterLayer: "all",
-    selectedPart: "word/document.xml"
+    selectedPart: "word/document.xml",
+    toastMsg: null
   };
+  var toastTimer = null;
+  function showToast(msg) {
+    state.toastMsg = msg;
+    if (toastTimer)
+      clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      state.toastMsg = null;
+      const el = document.getElementById("toastHost");
+      if (el)
+        el.innerHTML = "";
+    }, 2800);
+    const el = document.getElementById("toastHost");
+    if (el)
+      el.innerHTML = `<div class="toast" role="status"><span class="toast-dot"></span><span>${esc(msg)}</span></div>`;
+  }
   function esc(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
@@ -8900,7 +9848,7 @@ $2$3`);
       <button id="btnOpen">Open .docx</button>
       ${r ? `
         <button id="btnDlDocx" class="primary">Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})</button>
-        <button id="btnDlPdf" class="teal">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlPdf" class="accent">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
         <button id="btnDlHtml">Export .html</button>
         <button id="btnDlReport">Report .json</button>
       ` : ""}
@@ -8956,11 +9904,11 @@ $2$3`);
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
       <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
     </div>
-    <span class="mono" style="color:var(--ink-soft)">Completed autonomously in ${s.elapsedMs} ms</span>
+    <span class="elapsed-meta">Autonomous repair + PDF in ${s.elapsedMs} ms</span>
   </section>`;
   }
   function renderTabsBar(r) {
-    const tab = (id, label) => `<button class="tab-btn${state.activeTab === id ? " active" : ""}" data-tab="${id}">${label}</button>`;
+    const tab = (id, label) => `<button class="tab-btn" data-active="${state.activeTab === id ? "true" : "false"}" data-tab="${id}">${label}</button>`;
     return `
   <nav class="tabs-bar">
     <div class="tabs">
@@ -8971,10 +9919,10 @@ $2$3`);
     </div>
     ${state.activeTab === "preview" ? `
       <div class="preview-controls">
-        <button id="btnToggleFm" class="${state.showFormattingMarks ? "active" : ""}" title="Show/Hide Formatting Marks (¶, ·, →, ↵, ¤, bookmarks)">¶ Marks</button>
-        <button id="btnToggleFields" class="${state.showFieldCodes ? "active" : ""}" title="Toggle Field Codes ({ REF ... } vs resolved text)">{ } Fields</button>
+        <button id="btnToggleFm" data-active="${state.showFormattingMarks ? "true" : "false"}" title="Show/Hide Formatting Marks (¶, ·, →, ↵, ¤, bookmarks) [M]">¶ Marks</button>
+        <button id="btnToggleFields" data-active="${state.showFieldCodes ? "true" : "false"}" title="Toggle Field Codes ({ REF ... } vs resolved text) [F]">{ } Fields</button>
         <button id="btnZoomOut" title="Zoom out">−</button>
-        <span class="mono">${Math.round(state.zoom * 100)}%</span>
+        <span class="zoom-readout">${Math.round(state.zoom * 100)}%</span>
         <button id="btnZoomIn" title="Zoom in">+</button>
       </div>` : ""}
   </nav>`;
@@ -9013,18 +9961,18 @@ $2$3`);
         return false;
       return true;
     });
-    const sevBtn = (s, label) => `<button class="${state.filterSeverity === s ? "active" : ""}" data-fsev="${s}">${label}</button>`;
-    const layBtn = (l, label) => `<button class="${state.filterLayer === l ? "active" : ""}" data-flay="${l}">${label}</button>`;
+    const sevBtn = (s, label) => `<button data-active="${state.filterSeverity === s ? "true" : "false"}" data-fsev="${s}">${label}</button>`;
+    const layBtn = (l, label) => `<button data-active="${state.filterLayer === l ? "true" : "false"}" data-flay="${l}">${label}</button>`;
     return `
   <div class="panel-container">
     <div class="filter-row">
-      <span class="mono" style="color:var(--ink-soft)">Severity:</span>
+      <span class="filter-label">Severity:</span>
       ${sevBtn("all", "All")}
       ${sevBtn("critical", "Critical")}
       ${sevBtn("error", "Error")}
       ${sevBtn("warning", "Warning")}
       ${sevBtn("info", "Info")}
-      <span class="mono" style="color:var(--ink-soft);margin-left:8px">Layer:</span>
+      <span class="filter-label" style="margin-left:8px">Layer:</span>
       ${layBtn("all", "All")}
       ${layBtn("zip", "ZIP")}
       ${layBtn("xml", "XML")}
@@ -9137,7 +10085,7 @@ $2$3`);
         ${parts.map((p) => {
       const bytes = r.packageEntries.get(p);
       const mod = r.repairedXml.has(p) && r.originalXml.get(p) !== r.repairedXml.get(p);
-      return `<button class="part-item${p === sel ? " active" : ""}" data-part="${esc(p)}">
+      return `<button class="part-item" data-active="${p === sel ? "true" : "false"}" data-part="${esc(p)}">
               <span>${esc(p)}</span>
               <span class="pill ${mod ? "pill-info" : "pill-neutral"}">${fmtBytes(bytes.length)}</span>
             </button>`;
@@ -9183,7 +10131,7 @@ $2$3`);
         body += renderPackageTab(r);
       body += `</div>`;
     }
-    app.innerHTML = renderTopbar() + body;
+    app.innerHTML = renderTopbar() + body + `<div id="toastHost">${state.toastMsg ? `<div class="toast" role="status"><span class="toast-dot"></span><span>${esc(state.toastMsg)}</span></div>` : ""}</div>`;
     bindEvents();
   }
   function bindEvents() {
@@ -9226,15 +10174,22 @@ $2$3`);
     if (!r)
       return;
     document.getElementById("btnDlDocx")?.addEventListener("click", () => {
-      downloadBlob(r.fixedDocxBytes, `${baseNameNoExt(r.filename)}-fixed.docx`, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      const outName = `${baseNameNoExt(r.filename)}-fixed.docx`;
+      downloadBlob(r.fixedDocxBytes, outName, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      showToast(`Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)})`);
     });
     document.getElementById("btnDlPdf")?.addEventListener("click", () => {
-      downloadBlob(r.fixedPdfBytes, `${baseNameNoExt(r.filename)}-fixed.pdf`, "application/pdf");
+      const outName = `${baseNameNoExt(r.filename)}-fixed.pdf`;
+      downloadBlob(r.fixedPdfBytes, outName, "application/pdf");
+      showToast(`Exported ${outName} (${fmtBytes(r.fixedPdfBytes.length)})`);
     });
     document.getElementById("btnDlHtml")?.addEventListener("click", () => {
-      downloadBlob(r.standaloneHtml, `${baseNameNoExt(r.filename)}-rendered.html`, "text/html;charset=utf-8");
+      const outName = `${baseNameNoExt(r.filename)}-rendered.html`;
+      downloadBlob(r.standaloneHtml, outName, "text/html;charset=utf-8");
+      showToast(`Exported ${outName}`);
     });
     document.getElementById("btnDlReport")?.addEventListener("click", () => {
+      const outName = `${baseNameNoExt(r.filename)}-report.json`;
       const report = {
         filename: r.filename,
         stats: r.stats,
@@ -9243,7 +10198,8 @@ $2$3`);
         hyperlinks: r.hyperlinks,
         crossRefs: r.crossRefs
       };
-      downloadBlob(JSON.stringify(report, null, 2), `${baseNameNoExt(r.filename)}-report.json`, "application/json");
+      downloadBlob(JSON.stringify(report, null, 2), outName, "application/json");
+      showToast(`Exported ${outName}`);
     });
     document.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -9293,6 +10249,20 @@ $2$3`);
           jumpToAnchor(target);
       });
     });
+    window.onkeydown = (e) => {
+      if (!state.result || e.metaKey || e.ctrlKey || e.altKey)
+        return;
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA")
+        return;
+      if (e.key === "m" || e.key === "M") {
+        state.showFormattingMarks = !state.showFormattingMarks;
+        render();
+      } else if (e.key === "f" || e.key === "F") {
+        state.showFieldCodes = !state.showFieldCodes;
+        render();
+      }
+    };
   }
   window.docxDoctor = {
     async diagnoseAndRepair(input, filename) {

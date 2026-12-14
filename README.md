@@ -1,6 +1,6 @@
 # docx-doctor
 
-`docx-doctor` diagnoses, autonomously repairs, renders, and exports `.docx` files directly in your browser. It is a single self-contained offline `.html` file (`docx-doctor.html`, ~370 KB) with inline JavaScript and CSS — no server, no CDN, no install, and your document never leaves the page.
+`docx-doctor` diagnoses, autonomously repairs, renders, and exports `.docx` files directly in your browser. It is a single self-contained offline `.html` file (`docx-doctor.html`, ~397 KB) with inline JavaScript and CSS — no server, no CDN, no install, and your document never leaves the page. The UI follows the light-only `teoyujie.org` / Emil Kowalski design system (mechanically verified by `test/style.test.ts`).
 
 Drop any `.docx` file onto the page and without any prompts it:
 
@@ -37,13 +37,29 @@ Requires [Bun](https://bun.sh) for building and unit tests, plus `uv`, `unzip`, 
 
 ```bash
 bun run typecheck   # Strict TypeScript check
-bun test            # Unit & adversarial idempotence tests
+bun test            # Unit, adversarial idempotence & Kowalski CSS invariant tests
+bun run bench       # Stage-by-stage performance benchmark (1 MB XML / 6,050 paras / 4,000 cells / 164 PDF pages)
 bun run build       # Bundles src/ into single offline docx-doctor.html + docs/index.html
 
 # External oracle suite: runs docx-doctor.html in real headless Google Chrome via file://
-# and validates outputs with unzip -t, xmllint, lxml, python-docx, pdfinfo, pdftotext, and pypdf strict=True
-uv run --with lxml --with python-docx --with pypdf --with pillow --with websockets python3 scripts/verify-oracles.py
+# and validates outputs with unzip -t, xmllint, lxml, python-docx, pdfinfo, pdftotext, pypdf strict=True & PDFium
+uv run --with lxml --with python-docx --with pypdf --with pillow --with websockets --with pypdfium2 python3 scripts/verify-oracles.py
 ```
+
+## Pure TypeScript Performance
+
+Measured via `bun run bench` on a synthetic 1.02 MB corrupt `word/document.xml` (2,050 body paragraphs, 400×10 = 4,000 table cells, 150 broken external links, 2,000 broken cross-references, 2,808 repairs, 164-page native vector PDF):
+
+| Stage | Median Time | Key Pure-TS Optimizations |
+| --- | ---: | --- |
+| `zipParse` | 4.5 ms | Direct `DataView` header scan + OLE2/encrypted CFBF detection |
+| `xmlOpc` | 11.0 ms | 128-byte ASCII LUT charCode tokenizer, cached `el.ln`, zero-alloc clean-text fast paths, copy-on-write namespace `Set` |
+| `wmlRepair` | 17.5 ms | Single-pass DFS collector, O(1) XSD sequence rank `Map`s, copy-on-write node walkers, field/hyperlink gating |
+| `model` | 6.4 ms | Pre-cached per-part relationship lookup maps (eliminates O(P×R) map rebuilds), zero-clone unmodified style cascade |
+| `pdf` (164 pg) | 77.2 ms | Zero-alloc ASCII AFM width & literal-string fast paths, coalesced `BT...Tj ET` runs, batched `re S` cell borders, conditional single-pass layout, parallel `Promise.all` zlib stream compression |
+| `html` | 15.7 ms | Delta-only inline styles + slice-based formatting-mark emitter |
+| `zipWrite` | 13.9 ms | Canonical OPC-ordered writer |
+| **Total** | **160.3 ms** | **5.2× faster** than initial baseline (830.2 ms) |
 
 ## Architecture
 

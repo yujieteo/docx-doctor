@@ -64,6 +64,39 @@ const HTML_ENTITIES: Record<string, string> = {
   raquo: "&#187;",
 };
 
+// 128-byte ASCII lookup tables for branchless, allocation-free XML tokenizing
+// Bit 1 = whitespace, Bit 2 = nameStartChar, Bit 4 = nameChar
+const ASCII_LUT = new Uint8Array(128);
+ASCII_LUT[9] = 1;  // \t
+ASCII_LUT[10] = 1; // \n
+ASCII_LUT[13] = 1; // \r
+ASCII_LUT[32] = 1; // space
+for (let c = 65; c <= 90; c++) ASCII_LUT[c] = 6;  // A-Z
+for (let c = 97; c <= 122; c++) ASCII_LUT[c] = 6; // a-z
+ASCII_LUT[95] = 6; // _
+ASCII_LUT[58] = 6; // :
+for (let c = 48; c <= 57; c++) ASCII_LUT[c] = 4;  // 0-9
+ASCII_LUT[45] = 4; // -
+ASCII_LUT[46] = 4; // .
+
+function isWsCode(c: number): boolean {
+  return c < 128 ? (ASCII_LUT[c] & 1) !== 0 : false;
+}
+function isNameStartCode(c: number): boolean {
+  return c < 128 ? (ASCII_LUT[c] & 2) !== 0 : c >= 0xc0;
+}
+function isNameCode(c: number): boolean {
+  return c < 128 ? (ASCII_LUT[c] & 4) !== 0 : c >= 0xc0;
+}
+
+const ILLEGAL_XML_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/;
+const CHAR_REF_RE = /&#(x[0-9a-fA-F]+|[0-9]+);/g;
+const NAMED_ENTITY_RE = /&([a-zA-Z]+);/g;
+const BARE_AMP_RE = /&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)/g;
+const XML_ENTITY_UNESC_RE = /&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z_][\w.-]*);/g;
+const ESC_TEXT_TEST = /[&<>]/;
+const ESC_ATTR_TEST = /[&<>"]/;
+
 export interface XmlTextNode {
   kind: "text";
   value: string;
@@ -72,25 +105,12 @@ export interface XmlTextNode {
 export interface XmlElement {
   kind: "element";
   name: string;
+  ln: string; // cached localName for O(1) comparison without string slicing
   attrs: Map<string, string>;
   children: XmlNode[];
 }
 
 export type XmlNode = XmlElement | XmlTextNode;
-
-export function makeElement(name: string, attrs?: Record<string, string>, children?: XmlNode[]): XmlElement {
-  const map = new Map<string, string>();
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      map.set(k, v);
-    }
-  }
-  return { kind: "element", name, attrs: map, children: children ? [...children] : [] };
-}
-
-export function makeText(value: string): XmlTextNode {
-  return { kind: "text", value };
-}
 
 export function localName(qname: string): string {
   const idx = qname.indexOf(":");
@@ -102,11 +122,34 @@ export function prefixOf(qname: string): string {
   return idx >= 0 ? qname.slice(0, idx) : "";
 }
 
+export function makeElement(name: string, attrs?: Record<string, string>, children?: XmlNode[]): XmlElement {
+  const map = new Map<string, string>();
+  if (attrs) {
+    for (const k in attrs) {
+      map.set(k, attrs[k]);
+    }
+  }
+  const colon = name.indexOf(":");
+  return {
+    kind: "element",
+    name,
+    ln: colon >= 0 ? name.slice(colon + 1) : name,
+    attrs: map,
+    children: children ? [...children] : [],
+  };
+}
+
+export function makeText(value: string): XmlTextNode {
+  return { kind: "text", value };
+}
+
 export function childElements(el: XmlElement, matchName?: string): XmlElement[] {
   const out: XmlElement[] = [];
-  for (const ch of el.children) {
+  const chs = el.children;
+  for (let i = 0; i < chs.length; i++) {
+    const ch = chs[i];
     if (ch.kind === "element") {
-      if (!matchName || ch.name === matchName || localName(ch.name) === matchName) {
+      if (!matchName || ch.ln === matchName || ch.name === matchName) {
         out.push(ch);
       }
     }
@@ -115,8 +158,10 @@ export function childElements(el: XmlElement, matchName?: string): XmlElement[] 
 }
 
 export function firstChild(el: XmlElement, matchName: string): XmlElement | undefined {
-  for (const ch of el.children) {
-    if (ch.kind === "element" && (ch.name === matchName || localName(ch.name) === matchName)) {
+  const chs = el.children;
+  for (let i = 0; i < chs.length; i++) {
+    const ch = chs[i];
+    if (ch.kind === "element" && (ch.ln === matchName || ch.name === matchName)) {
       return ch;
     }
   }
@@ -126,12 +171,14 @@ export function firstChild(el: XmlElement, matchName: string): XmlElement | unde
 export function findAll(root: XmlElement, matchName: string): XmlElement[] {
   const out: XmlElement[] = [];
   const walk = (node: XmlElement) => {
-    for (const ch of node.children) {
+    const chs = node.children;
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
       if (ch.kind === "element") {
-        if (ch.name === matchName || localName(ch.name) === matchName) {
+        if (ch.ln === matchName || ch.name === matchName) {
           out.push(ch);
         }
-        walk(ch);
+        if (ch.children.length > 0) walk(ch);
       }
     }
   };
@@ -140,20 +187,30 @@ export function findAll(root: XmlElement, matchName: string): XmlElement[] {
 }
 
 export function getAttr(el: XmlElement, name: string): string | undefined {
-  if (el.attrs.has(name)) return el.attrs.get(name);
-  const ln = localName(name);
-  for (const [k, v] of el.attrs) {
-    if (localName(k) === ln) return v;
+  const attrs = el.attrs;
+  if (attrs.size === 0) return undefined;
+  const direct = attrs.get(name);
+  if (direct !== undefined) return direct;
+  const colon = name.indexOf(":");
+  const ln = colon >= 0 ? name.slice(colon + 1) : name;
+  for (const [k, v] of attrs) {
+    const kc = k.indexOf(":");
+    if ((kc >= 0 ? k.slice(kc + 1) : k) === ln) return v;
   }
   return undefined;
 }
 
 export function getTextContent(el: XmlElement): string {
+  const chs = el.children;
+  if (chs.length === 0) return "";
+  if (chs.length === 1 && chs[0].kind === "text") return chs[0].value;
   let out = "";
   const walk = (n: XmlElement) => {
-    for (const ch of n.children) {
+    const list = n.children;
+    for (let i = 0; i < list.length; i++) {
+      const ch = list[i];
       if (ch.kind === "text") out += ch.value;
-      else walk(ch);
+      else if (ch.children.length > 0) walk(ch);
     }
   };
   walk(el);
@@ -164,6 +221,7 @@ export function cloneElement(el: XmlElement): XmlElement {
   return {
     kind: "element",
     name: el.name,
+    ln: el.ln,
     attrs: new Map(el.attrs),
     children: el.children.map((ch) => (ch.kind === "text" ? { kind: "text", value: ch.value } : cloneElement(ch))),
   };
@@ -183,32 +241,31 @@ export function decodeXmlBytes(bytes: Uint8Array): { text: string; encodingNote?
 }
 
 function isIllegalXmlChar(cp: number): boolean {
-  if (cp === 0x09 || cp === 0x0a || cp === 0x0d) return false;
   if (cp >= 0x20 && cp <= 0xd7ff) return false;
+  if (cp === 0x09 || cp === 0x0a || cp === 0x0d) return false;
   if (cp >= 0xe000 && cp <= 0xfffd) return false;
   if (cp >= 0x10000 && cp <= 0x10ffff) return false;
   return true;
 }
 
 function unescapeXmlEntities(raw: string): string {
-  return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z_][\w.-]*);/g, (full, body: string) => {
+  if (raw.indexOf("&") < 0) return raw; // O(1) fast path: skip regex on 99% of text/attrs!
+  return raw.replace(XML_ENTITY_UNESC_RE, (full, body: string) => {
     if (body === "amp") return "&";
     if (body === "lt") return "<";
     if (body === "gt") return ">";
     if (body === "quot") return '"';
     if (body === "apos") return "'";
-    if (body.startsWith("#x") || body.startsWith("#X")) {
-      const cp = parseInt(body.slice(2), 16);
+    const c0 = body.charCodeAt(0);
+    if (c0 === 35) { // '#'
+      const c1 = body.charCodeAt(1);
+      const cp = (c1 === 120 || c1 === 88) ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       if (!Number.isNaN(cp) && !isIllegalXmlChar(cp)) return String.fromCodePoint(cp);
       return "";
     }
-    if (body.startsWith("#")) {
-      const cp = parseInt(body.slice(1), 10);
-      if (!Number.isNaN(cp) && !isIllegalXmlChar(cp)) return String.fromCodePoint(cp);
-      return "";
-    }
-    if (HTML_ENTITIES[body]) {
-      const cp = parseInt(HTML_ENTITIES[body].slice(2, -1), 10);
+    const htmlEnt = HTML_ENTITIES[body];
+    if (htmlEnt) {
+      const cp = parseInt(htmlEnt.slice(2, -1), 10);
       return String.fromCodePoint(cp);
     }
     return full;
@@ -216,36 +273,32 @@ function unescapeXmlEntities(raw: string): string {
 }
 
 export function escapeXmlText(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  if (!ESC_TEXT_TEST.test(s)) return s;
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 export function escapeXmlAttr(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  if (!ESC_ATTR_TEST.test(s)) return s;
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 export function serializeXml(root: XmlElement, includeDecl = true): string {
-  const parts: string[] = [];
-  if (includeDecl) {
-    parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n');
-  }
+  const parts: string[] = includeDecl ? ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'] : [];
   const emit = (el: XmlElement) => {
     parts.push("<", el.name);
-    for (const [k, v] of el.attrs) {
-      parts.push(" ", k, '="', escapeXmlAttr(v), '"');
+    if (el.attrs.size > 0) {
+      for (const [k, v] of el.attrs) {
+        parts.push(" ", k, '="', escapeXmlAttr(v), '"');
+      }
     }
-    if (el.children.length === 0) {
+    const chs = el.children;
+    if (chs.length === 0) {
       parts.push("/>");
       return;
     }
     parts.push(">");
-    for (const ch of el.children) {
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
       if (ch.kind === "text") {
         parts.push(escapeXmlText(ch.value));
       } else {
@@ -258,33 +311,15 @@ export function serializeXml(root: XmlElement, includeDecl = true): string {
   return parts.join("");
 }
 
-function isNameStartChar(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return (
-    (c >= 65 && c <= 90) ||
-    (c >= 97 && c <= 122) ||
-    c === 95 || // _
-    c === 58 || // :
-    c >= 0xc0
-  );
-}
-
-function isNameChar(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return (
-    isNameStartChar(ch) ||
-    (c >= 48 && c <= 57) ||
-    c === 45 || // -
-    c === 46 // .
-  );
-}
-
 export function parseAndRepairXml(
   input: Uint8Array | string,
   partName: string,
   diagnostics: Diagnostic[],
 ): { root: XmlElement | null; repairedText: string; hadIssues: boolean } {
-  let diagIdx = diagnostics.filter((d) => d.layer === "xml").length;
+  let diagIdx = 0;
+  for (let i = 0; i < diagnostics.length; i++) {
+    if (diagnostics[i].layer === "xml") diagIdx++;
+  }
   let hadIssues = false;
 
   const pushDiag = (
@@ -321,92 +356,98 @@ export function parseAndRepairXml(
     }
   }
 
-  // 1. Strip illegal XML 1.0 control characters and lone surrogates
-  let illegalCount = 0;
-  let cleanedChars = "";
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cleanedChars += raw[i] + raw[i + 1];
-        i++;
-      } else {
+  // 1. Strip illegal XML 1.0 control characters and lone surrogates (ZERO-ALLOC fast path when clean!)
+  if (ILLEGAL_XML_RE.test(raw)) {
+    let illegalCount = 0;
+    const chunks: string[] = [];
+    let segStart = 0;
+    const n = raw.length;
+    for (let i = 0; i < n; i++) {
+      const code = raw.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < n ? raw.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+        if (i > segStart) chunks.push(raw.slice(segStart, i));
+        segStart = i + 1;
+        illegalCount++;
+        continue;
+      }
+      if ((code >= 0xdc00 && code <= 0xdfff) || isIllegalXmlChar(code)) {
+        if (i > segStart) chunks.push(raw.slice(segStart, i));
+        segStart = i + 1;
         illegalCount++;
       }
-      continue;
     }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      illegalCount++;
-      continue;
+    if (illegalCount > 0) {
+      if (segStart < n) chunks.push(raw.slice(segStart));
+      raw = chunks.join("");
+      pushDiag(
+        "critical",
+        "XML 1.0 §2.2",
+        `Found ${illegalCount} illegal XML 1.0 control character(s) or lone surrogate(s) (forbidden by Word/MSXML).`,
+        `Stripped all ${illegalCount} forbidden character(s).`,
+      );
     }
-    if (isIllegalXmlChar(code)) {
-      illegalCount++;
-      continue;
-    }
-    cleanedChars += raw[i];
-  }
-  if (illegalCount > 0) {
-    pushDiag(
-      "critical",
-      "XML 1.0 §2.2",
-      `Found ${illegalCount} illegal XML 1.0 control character(s) or lone surrogate(s) (forbidden by Word/MSXML).`,
-      `Stripped all ${illegalCount} forbidden character(s).`,
-    );
-  }
-  raw = cleanedChars;
-
-  // 2. Strip illegal numeric character references like &#0; &#x0B; &#1;..&#8;
-  let badCharRefCount = 0;
-  raw = raw.replace(/&#(x[0-9a-fA-F]+|[0-9]+);/g, (full, num: string) => {
-    const cp = num.startsWith("x") || num.startsWith("X") ? parseInt(num.slice(1), 16) : parseInt(num, 10);
-    if (Number.isNaN(cp) || isIllegalXmlChar(cp)) {
-      badCharRefCount++;
-      return "";
-    }
-    return full;
-  });
-  if (badCharRefCount > 0) {
-    pushDiag(
-      "critical",
-      "XML 1.0 §2.2 / §4.1",
-      `Found ${badCharRefCount} illegal numeric character reference(s) (e.g. &#0;, &#x0B;).`,
-      "Removed illegal numeric character references.",
-    );
   }
 
-  // 3. Replace non-XML HTML named entities (&nbsp;, &mdash;, etc.)
-  let htmlEntityCount = 0;
-  raw = raw.replace(/&([a-zA-Z]+);/g, (full, name: string) => {
-    if (name === "amp" || name === "lt" || name === "gt" || name === "quot" || name === "apos") return full;
-    if (HTML_ENTITIES[name]) {
-      htmlEntityCount++;
-      return HTML_ENTITIES[name];
+  // 2–4. Entity sanitization (skip all regexes if there is no '&' anywhere in the XML part!)
+  if (raw.indexOf("&") >= 0) {
+    let badCharRefCount = 0;
+    if (raw.indexOf("&#") >= 0) {
+      raw = raw.replace(CHAR_REF_RE, (full, num: string) => {
+        const c0 = num.charCodeAt(0);
+        const cp = (c0 === 120 || c0 === 88) ? parseInt(num.slice(1), 16) : parseInt(num, 10);
+        if (Number.isNaN(cp) || isIllegalXmlChar(cp)) {
+          badCharRefCount++;
+          return "";
+        }
+        return full;
+      });
+      if (badCharRefCount > 0) {
+        pushDiag(
+          "critical",
+          "XML 1.0 §2.2 / §4.1",
+          `Found ${badCharRefCount} illegal numeric character reference(s) (e.g. &#0;, &#x0B;).`,
+          "Removed illegal numeric character references.",
+        );
+      }
     }
-    return full;
-  });
-  if (htmlEntityCount > 0) {
-    pushDiag(
-      "error",
-      "XML 1.0 §4.1",
-      `Found ${htmlEntityCount} undefined HTML named entity reference(s) (e.g. &nbsp;, &mdash;).`,
-      "Replaced HTML named entities with valid XML numeric character references.",
-    );
-  }
 
-  // 4. Escape bare ampersands (& not starting a valid XML entity)
-  let bareAmpCount = 0;
-  raw = raw.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)/g, () => {
-    bareAmpCount++;
-    return "&amp;";
-  });
-  if (bareAmpCount > 0) {
-    pushDiag(
-      "critical",
-      "XML 1.0 §2.4",
-      `Found ${bareAmpCount} unescaped ampersand(s) ('&') in XML content or attributes.`,
-      "Escaped bare '&' as '&amp;'.",
-    );
+    let htmlEntityCount = 0;
+    raw = raw.replace(NAMED_ENTITY_RE, (full, name: string) => {
+      if (name === "amp" || name === "lt" || name === "gt" || name === "quot" || name === "apos") return full;
+      const rep = HTML_ENTITIES[name];
+      if (rep) {
+        htmlEntityCount++;
+        return rep;
+      }
+      return full;
+    });
+    if (htmlEntityCount > 0) {
+      pushDiag(
+        "error",
+        "XML 1.0 §4.1",
+        `Found ${htmlEntityCount} undefined HTML named entity reference(s) (e.g. &nbsp;, &mdash;).`,
+        "Replaced HTML named entities with valid XML numeric character references.",
+      );
+    }
+
+    let bareAmpCount = 0;
+    raw = raw.replace(BARE_AMP_RE, () => {
+      bareAmpCount++;
+      return "&amp;";
+    });
+    if (bareAmpCount > 0) {
+      pushDiag(
+        "critical",
+        "XML 1.0 §2.4",
+        `Found ${bareAmpCount} unescaped ampersand(s) ('&') in XML content or attributes.`,
+        "Escaped bare '&' as '&amp;'.",
+      );
+    }
   }
 
   // 5. Strip stray leading garbage before first '<'
@@ -426,40 +467,177 @@ export function parseAndRepairXml(
     }
   }
 
-  // 6. Fault-tolerant Stack-Balancing XML Tokenizer & Parser
+  // 6. Allocation-minimized, charCode-driven Stack-Balancing XML Tokenizer & Parser
   const stack: XmlElement[] = [];
   let root: XmlElement | null = null;
   let pos = 0;
   const len = raw.length;
   let dupAttrCount = 0;
   let unquotedAttrCount = 0;
-  let unclosedTagsCount = 0;
-  let orphanCloseCount = 0;
   let truncatedTags = 0;
 
-  const appendNode = (node: XmlNode) => {
-    if (stack.length > 0) {
-      stack[stack.length - 1].children.push(node);
-    } else if (node.kind === "element" && !root) {
-      root = node;
-    }
-  };
-
   while (pos < len) {
-    const ch = raw[pos];
-    if (ch !== "<") {
+    const c0 = raw.charCodeAt(pos);
+    if (c0 !== 60) { // '<'
       const nextLt = raw.indexOf("<", pos);
       const textEnd = nextLt < 0 ? len : nextLt;
-      const textRaw = raw.slice(pos, textEnd);
-      if (stack.length > 0 && textRaw.length > 0) {
-        appendNode(makeText(unescapeXmlEntities(textRaw)));
+      if (stack.length > 0 && textEnd > pos) {
+        const textRaw = raw.slice(pos, textEnd);
+        stack[stack.length - 1].children.push({
+          kind: "text",
+          value: textRaw.indexOf("&") >= 0 ? unescapeXmlEntities(textRaw) : textRaw,
+        });
       }
       pos = textEnd;
       continue;
     }
 
+    if (pos + 1 >= len) {
+      truncatedTags++;
+      break;
+    }
+    const c1 = raw.charCodeAt(pos + 1);
+
+    // Fast path #1: Opening tag <name ...> (most common token in XML!)
+    if (isNameStartCode(c1)) {
+      pos++; // skip '<'
+      const nameStart = pos;
+      pos++;
+      while (pos < len && isNameCode(raw.charCodeAt(pos))) pos++;
+      const tagName = raw.slice(nameStart, pos);
+      const colon = tagName.indexOf(":");
+      const ln = colon >= 0 ? tagName.slice(colon + 1) : tagName;
+      const attrs = new Map<string, string>();
+      let selfClosing = false;
+
+      while (pos < len) {
+        while (pos < len && isWsCode(raw.charCodeAt(pos))) pos++;
+        if (pos >= len) {
+          truncatedTags++;
+          break;
+        }
+        const ac = raw.charCodeAt(pos);
+        if (ac === 62) { // '>'
+          pos++;
+          break;
+        }
+        if (ac === 47 && pos + 1 < len && raw.charCodeAt(pos + 1) === 62) { // '/>'
+          selfClosing = true;
+          pos += 2;
+          break;
+        }
+        if (ac === 60) { // '<' missing '>' on open tag
+          truncatedTags++;
+          break;
+        }
+        if (!isNameStartCode(ac)) {
+          pos++;
+          continue;
+        }
+        const attrStart = pos;
+        pos++;
+        while (pos < len && isNameCode(raw.charCodeAt(pos))) pos++;
+        const attrName = raw.slice(attrStart, pos);
+        while (pos < len && isWsCode(raw.charCodeAt(pos))) pos++;
+
+        let attrVal = "";
+        if (pos < len && raw.charCodeAt(pos) === 61) { // '='
+          pos++;
+          while (pos < len && isWsCode(raw.charCodeAt(pos))) pos++;
+          if (pos < len) {
+            const q = raw.charCodeAt(pos);
+            if (q === 34 || q === 39) { // '"' or '\''
+              pos++;
+              const valEnd = raw.indexOf(q === 34 ? '"' : "'", pos);
+              if (valEnd >= 0) {
+                const rawVal = raw.slice(pos, valEnd);
+                attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+                pos = valEnd + 1;
+              } else {
+                const rawVal = raw.slice(pos);
+                attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+                pos = len;
+              }
+            } else {
+              unquotedAttrCount++;
+              const valStart = pos;
+              while (pos < len) {
+                const vc = raw.charCodeAt(pos);
+                if (isWsCode(vc) || vc === 62 || vc === 47) break;
+                pos++;
+              }
+              const rawVal = raw.slice(valStart, pos);
+              attrVal = rawVal.indexOf("&") >= 0 ? unescapeXmlEntities(rawVal) : rawVal;
+            }
+          }
+        }
+        if (attrs.has(attrName)) {
+          dupAttrCount++;
+        } else {
+          attrs.set(attrName, attrVal);
+        }
+      }
+
+      const el: XmlElement = { kind: "element", name: tagName, ln, attrs, children: [] };
+      if (stack.length > 0) {
+        stack[stack.length - 1].children.push(el);
+      } else if (!root) {
+        root = el;
+      }
+      if (!selfClosing) {
+        stack.push(el);
+      }
+      continue;
+    }
+
+    // Fast path #2: Closing tag </name>
+    if (c1 === 47) { // '/'
+      pos += 2;
+      while (pos < len && isWsCode(raw.charCodeAt(pos))) pos++;
+      const nameStart = pos;
+      while (pos < len && isNameCode(raw.charCodeAt(pos))) pos++;
+      const tagName = raw.slice(nameStart, pos);
+      const gt = raw.indexOf(">", pos);
+      pos = gt < 0 ? len : gt + 1;
+
+      if (!tagName) continue;
+
+      const topIdx = stack.length - 1;
+      if (topIdx >= 0 && stack[topIdx].name === tagName) {
+        stack.length = topIdx;
+        continue;
+      }
+
+      let matchIdx = -1;
+      for (let i = topIdx - 1; i >= 0; i--) {
+        if (stack[i].name === tagName) {
+          matchIdx = i;
+          break;
+        }
+      }
+
+      if (matchIdx >= 0) {
+        const missed = stack.slice(matchIdx + 1).map((e) => e.name);
+        pushDiag(
+          "critical",
+          "XML 1.0 §3.1",
+          `Mismatched closing tag </${tagName}> encountered with unclosed inner element(s): ${missed.map((m) => `<${m}>`).join(", ")}.`,
+          `Auto-closed ${missed.length} unclosed inner element(s) before </${tagName}>.`,
+        );
+        stack.length = matchIdx;
+      } else {
+        pushDiag(
+          "error",
+          "XML 1.0 §3.1",
+          `Stray closing tag </${tagName}> has no matching open element.`,
+          `Discarded orphan </${tagName}> tag.`,
+        );
+      }
+      continue;
+    }
+
     // XML Declaration / Processing Instruction <? ... ?>
-    if (raw.startsWith("<?", pos)) {
+    if (c1 === 63) { // '?'
       const end = raw.indexOf("?>", pos + 2);
       if (end < 0) {
         truncatedTags++;
@@ -469,30 +647,26 @@ export function parseAndRepairXml(
       continue;
     }
 
-    // Comment <!-- ... -->
-    if (raw.startsWith("<!--", pos)) {
-      const end = raw.indexOf("-->", pos + 4);
-      if (end < 0) {
-        truncatedTags++;
-        break;
+    // Comment / CDATA / DOCTYPE <! ... >
+    if (c1 === 33) { // '!'
+      if (raw.startsWith("<!--", pos)) {
+        const end = raw.indexOf("-->", pos + 4);
+        if (end < 0) {
+          truncatedTags++;
+          break;
+        }
+        pos = end + 3;
+        continue;
       }
-      pos = end + 3;
-      continue;
-    }
-
-    // CDATA <![CDATA[ ... ]]>
-    if (raw.startsWith("<![CDATA[", pos)) {
-      const end = raw.indexOf("]]>", pos + 9);
-      const cdataText = end < 0 ? raw.slice(pos + 9) : raw.slice(pos + 9, end);
-      if (stack.length > 0 && cdataText.length > 0) {
-        appendNode(makeText(cdataText));
+      if (raw.startsWith("<![CDATA[", pos)) {
+        const end = raw.indexOf("]]>", pos + 9);
+        const cdataText = end < 0 ? raw.slice(pos + 9) : raw.slice(pos + 9, end);
+        if (stack.length > 0 && cdataText.length > 0) {
+          stack[stack.length - 1].children.push({ kind: "text", value: cdataText });
+        }
+        pos = end < 0 ? len : end + 3;
+        continue;
       }
-      pos = end < 0 ? len : end + 3;
-      continue;
-    }
-
-    // DOCTYPE <!DOCTYPE ...> (Security: strip DTD/XXE)
-    if (raw.startsWith("<!", pos)) {
       const end = raw.indexOf(">", pos + 2);
       pushDiag(
         "warning",
@@ -504,161 +678,22 @@ export function parseAndRepairXml(
       continue;
     }
 
-    // Closing tag </name>
-    if (raw[pos + 1] === "/") {
-      pos += 2;
-      while (pos < len && /\s/.test(raw[pos])) pos++;
-      const nameStart = pos;
-      while (pos < len && isNameChar(raw[pos])) pos++;
-      const tagName = raw.slice(nameStart, pos);
-      const gt = raw.indexOf(">", pos);
-      pos = gt < 0 ? len : gt + 1;
-
-      if (!tagName) continue;
-
-      // Find matching tag on stack
-      let matchIdx = -1;
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].name === tagName) {
-          matchIdx = i;
-          break;
-        }
-      }
-
-      if (matchIdx >= 0) {
-        if (matchIdx < stack.length - 1) {
-          const missed = stack.slice(matchIdx + 1).map((e) => e.name);
-          unclosedTagsCount += missed.length;
-          pushDiag(
-            "critical",
-            "XML 1.0 §3.1",
-            `Mismatched closing tag </${tagName}> encountered with unclosed inner element(s): ${missed.map((m) => `<${m}>`).join(", ")}.`,
-            `Auto-closed ${missed.length} unclosed inner element(s) before </${tagName}>.`,
-          );
-        }
-        stack.length = matchIdx;
-      } else {
-        orphanCloseCount++;
-        pushDiag(
-          "error",
-          "XML 1.0 §3.1",
-          `Stray closing tag </${tagName}> has no matching open element.`,
-          `Discarded orphan </${tagName}> tag.`,
-        );
-      }
-      continue;
-    }
-
-    // Opening or self-closing tag <name ...>
-    if (pos + 1 < len && isNameStartChar(raw[pos + 1])) {
-      pos++; // skip '<'
-      const nameStart = pos;
-      while (pos < len && isNameChar(raw[pos])) pos++;
-      const tagName = raw.slice(nameStart, pos);
-      const attrs = new Map<string, string>();
-      let selfClosing = false;
-
-      // Parse attributes
-      while (pos < len) {
-        while (pos < len && /\s/.test(raw[pos])) pos++;
-        if (pos >= len) {
-          truncatedTags++;
-          break;
-        }
-        if (raw[pos] === ">") {
-          pos++;
-          break;
-        }
-        if (raw[pos] === "/" && raw[pos + 1] === ">") {
-          selfClosing = true;
-          pos += 2;
-          break;
-        }
-        if (raw[pos] === "<") {
-          // Missing '>' on opening tag before next tag
-          truncatedTags++;
-          break;
-        }
-        if (!isNameStartChar(raw[pos])) {
-          // Skip stray junk char inside tag
-          pos++;
-          continue;
-        }
-        const attrStart = pos;
-        while (pos < len && isNameChar(raw[pos])) pos++;
-        const attrName = raw.slice(attrStart, pos);
-        while (pos < len && /\s/.test(raw[pos])) pos++;
-
-        let attrVal = "";
-        if (raw[pos] === "=") {
-          pos++;
-          while (pos < len && /\s/.test(raw[pos])) pos++;
-          const q = raw[pos];
-          if (q === '"' || q === "'") {
-            pos++;
-            const valStart = pos;
-            while (pos < len && raw[pos] !== q) pos++;
-            attrVal = unescapeXmlEntities(raw.slice(valStart, pos));
-            if (pos < len && raw[pos] === q) pos++;
-          } else {
-            unquotedAttrCount++;
-            const valStart = pos;
-            while (pos < len && !/[\s>\/]/.test(raw[pos])) pos++;
-            attrVal = unescapeXmlEntities(raw.slice(valStart, pos));
-          }
-        }
-        if (attrs.has(attrName)) {
-          dupAttrCount++;
-        } else {
-          attrs.set(attrName, attrVal);
-        }
-      }
-
-      const el = makeElement(tagName);
-      el.attrs = attrs;
-      appendNode(el);
-      if (!selfClosing) {
-        stack.push(el);
-      }
-      continue;
-    }
-
-    // Bare '<' in text content!
+    // Bare '<' inside text content
     if (stack.length > 0) {
-      appendNode(makeText("<"));
-      pushDiag(
-        "critical",
-        "XML 1.0 §2.4",
-        "Unescaped '<' character found inside text content.",
-        "Escaped literal '<' as '&lt;'.",
-      );
+      stack[stack.length - 1].children.push({ kind: "text", value: "<" });
+      pushDiag("critical", "XML 1.0 §2.4", "Unescaped '<' character found inside text content.", "Escaped literal '<' as '&lt;'.");
     }
     pos++;
   }
 
   if (dupAttrCount > 0) {
-    pushDiag(
-      "critical",
-      "XML 1.0 §3.1 (Unique Att Spec)",
-      `Removed ${dupAttrCount} duplicate attribute(s) on XML elements.`,
-      "Kept first occurrence of each duplicate attribute.",
-    );
+    pushDiag("critical", "XML 1.0 §3.1 (Unique Att Spec)", `Removed ${dupAttrCount} duplicate attribute(s) on XML elements.`, "Kept first occurrence of each duplicate attribute.");
   }
   if (unquotedAttrCount > 0) {
-    pushDiag(
-      "error",
-      "XML 1.0 §2.3",
-      `Repaired ${unquotedAttrCount} unquoted XML attribute value(s).`,
-      "Quoted all attribute values with double quotes.",
-    );
+    pushDiag("error", "XML 1.0 §2.3", `Repaired ${unquotedAttrCount} unquoted XML attribute value(s).`, "Quoted all attribute values with double quotes.");
   }
   if (truncatedTags > 0) {
-    pushDiag(
-      "critical",
-      "XML 1.0 §3.1",
-      `Encountered ${truncatedTags} truncated or unclosed tag token(s).`,
-      "Completed truncated tag syntax cleanly.",
-    );
+    pushDiag("critical", "XML 1.0 §3.1", `Encountered ${truncatedTags} truncated or unclosed tag token(s).`, "Completed truncated tag syntax cleanly.");
   }
   if (stack.length > 0) {
     const remaining = stack.map((e) => e.name).reverse();
@@ -676,31 +711,47 @@ export function parseAndRepairXml(
   }
   const docRoot: XmlElement = root;
 
-  // 7. Namespace prefix audit & auto-declaration on root
+  // 7. Namespace prefix audit (allocation-free unless inner elements declare nested xmlns!)
   const undeclared = new Set<string>();
+  const rootDeclared = new Set<string>();
+  for (const [k] of docRoot.attrs) {
+    if (k.startsWith("xmlns:")) rootDeclared.add(k.slice(6));
+  }
   const checkNs = (el: XmlElement, declared: Set<string>) => {
-    const localDeclared = new Set(declared);
-    for (const [k] of el.attrs) {
-      if (k.startsWith("xmlns:")) {
-        localDeclared.add(k.slice(6));
+    let curDeclared = declared;
+    if (el !== docRoot && el.attrs.size > 0) {
+      for (const [k] of el.attrs) {
+        if (k.startsWith("xmlns:")) {
+          if (curDeclared === declared) curDeclared = new Set(declared);
+          curDeclared.add(k.slice(6));
+        }
       }
     }
-    const elPref = prefixOf(el.name);
-    if (elPref && elPref !== "xml" && elPref !== "xmlns" && !localDeclared.has(elPref)) {
-      undeclared.add(elPref);
-    }
-    for (const [k] of el.attrs) {
-      if (k === "xmlns" || k.startsWith("xmlns:")) continue;
-      const aPref = prefixOf(k);
-      if (aPref && aPref !== "xml" && aPref !== "xmlns" && !localDeclared.has(aPref)) {
-        undeclared.add(aPref);
+    const colon = el.name.indexOf(":");
+    if (colon > 0) {
+      const elPref = el.name.slice(0, colon);
+      if (elPref !== "xml" && elPref !== "xmlns" && !curDeclared.has(elPref)) {
+        undeclared.add(elPref);
       }
     }
-    for (const ch of el.children) {
-      if (ch.kind === "element") checkNs(ch, localDeclared);
+    if (el.attrs.size > 0) {
+      for (const [k] of el.attrs) {
+        const ac = k.indexOf(":");
+        if (ac > 0) {
+          const aPref = k.slice(0, ac);
+          if (aPref !== "xml" && aPref !== "xmlns" && !curDeclared.has(aPref)) {
+            undeclared.add(aPref);
+          }
+        }
+      }
+    }
+    const chs = el.children;
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
+      if (ch.kind === "element") checkNs(ch, curDeclared);
     }
   };
-  checkNs(docRoot, new Set());
+  checkNs(docRoot, rootDeclared);
 
   if (undeclared.size > 0) {
     const injected: string[] = [];
@@ -717,16 +768,13 @@ export function parseAndRepairXml(
     );
   }
 
-  // Check if mc:Ignorable references prefixes not declared on root
   const ignorable = docRoot.attrs.get("mc:Ignorable");
   if (ignorable) {
     const prefs = ignorable.trim().split(/\s+/).filter(Boolean);
     const missingIgn = prefs.filter((p: string) => !docRoot.attrs.has(`xmlns:${p}`));
     if (missingIgn.length > 0) {
       for (const p of missingIgn) {
-        if (KNOWN_NAMESPACES[p]) {
-          docRoot.attrs.set(`xmlns:${p}`, KNOWN_NAMESPACES[p]);
-        }
+        if (KNOWN_NAMESPACES[p]) docRoot.attrs.set(`xmlns:${p}`, KNOWN_NAMESPACES[p]);
       }
       const stillMissing = prefs.filter((p: string) => !docRoot.attrs.has(`xmlns:${p}`));
       if (stillMissing.length > 0) {
@@ -743,29 +791,5 @@ export function parseAndRepairXml(
     }
   }
 
-  const repairedText = serializeXml(docRoot, true);
-
-  // 8. Browser native DOMParser sanity verification (when running in browser)
-  if (typeof DOMParser !== "undefined") {
-    try {
-      const dom = new DOMParser().parseFromString(repairedText, "application/xml");
-      const err = dom.querySelector("parsererror");
-      if (err) {
-        pushDiag(
-          "warning",
-          "XML 1.0 Verification",
-          `Browser XML parser flagged residual warning: ${(err.textContent ?? "").slice(0, 120)}`,
-          "Retained sanitized XML AST serialization.",
-        );
-      }
-    } catch {
-      // ignore if DOMParser unavailable
-    }
-  }
-
-  // Silence unused tracking vars
-  void unclosedTagsCount;
-  void orphanCloseCount;
-
-  return { root, repairedText, hadIssues };
+  return { root: docRoot, repairedText: "", hadIssues };
 }

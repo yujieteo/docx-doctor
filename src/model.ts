@@ -318,7 +318,7 @@ function parseBordersContainer(el: XmlElement | undefined): BoxBorders {
 }
 
 function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined): ResolvedRunStyle {
-  if (!rPr) return { ...base };
+  if (!rPr || rPr.children.length === 0) return base;
   const out: ResolvedRunStyle = { ...base };
 
   const rFonts = firstChild(rPr, "rFonts");
@@ -376,7 +376,7 @@ function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined): Res
 }
 
 function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined): ResolvedParaStyle {
-  if (!pPr) return { ...base, borders: { ...base.borders }, tabStops: [...base.tabStops], runDefaults: { ...base.runDefaults } };
+  if (!pPr || pPr.children.length === 0) return base;
   const out: ResolvedParaStyle = {
     ...base,
     borders: { ...base.borders },
@@ -587,11 +587,16 @@ export function buildDocModel(
   };
   const coreDoc = opc.xmlDocs.get("docProps/core.xml");
   if (coreDoc) {
-    metadata.title = getTextContent(firstChild(coreDoc, "title") ?? { kind: "element", name: "", attrs: new Map(), children: [] }).trim();
-    metadata.author = getTextContent(firstChild(coreDoc, "creator") ?? { kind: "element", name: "", attrs: new Map(), children: [] }).trim();
-    metadata.subject = getTextContent(firstChild(coreDoc, "subject") ?? { kind: "element", name: "", attrs: new Map(), children: [] }).trim();
-    metadata.created = getTextContent(firstChild(coreDoc, "created") ?? { kind: "element", name: "", attrs: new Map(), children: [] }).trim();
-    metadata.modified = getTextContent(firstChild(coreDoc, "modified") ?? { kind: "element", name: "", attrs: new Map(), children: [] }).trim();
+    const tEl = firstChild(coreDoc, "title");
+    const cEl = firstChild(coreDoc, "creator");
+    const sEl = firstChild(coreDoc, "subject");
+    const crEl = firstChild(coreDoc, "created");
+    const mEl = firstChild(coreDoc, "modified");
+    if (tEl) metadata.title = getTextContent(tEl).trim();
+    if (cEl) metadata.author = getTextContent(cEl).trim();
+    if (sEl) metadata.subject = getTextContent(sEl).trim();
+    if (crEl) metadata.created = getTextContent(crEl).trim();
+    if (mEl) metadata.modified = getTextContent(mEl).trim();
   }
 
   // 2. Parse styles.xml into style cascade resolver
@@ -625,11 +630,9 @@ export function buildDocModel(
 
   const resolveParaStyle = (styleId?: string): ResolvedParaStyle => {
     const id = styleId ?? defaultParaStyleId;
-    if (!id) return { ...docDefaultPara, borders: { ...docDefaultPara.borders }, tabStops: [...docDefaultPara.tabStops], runDefaults: { ...docDefaultPara.runDefaults } };
-    if (paraStyleCache.has(id)) {
-      const c = paraStyleCache.get(id)!;
-      return { ...c, borders: { ...c.borders }, tabStops: [...c.tabStops], runDefaults: { ...c.runDefaults } };
-    }
+    if (!id) return docDefaultPara;
+    const cached = paraStyleCache.get(id);
+    if (cached) return cached;
 
     // Build inheritance chain (cycle-guarded)
     const chain: XmlElement[] = [];
@@ -674,7 +677,7 @@ export function buildDocModel(
     }
 
     paraStyleCache.set(id, resolved);
-    return { ...resolved, borders: { ...resolved.borders }, tabStops: [...resolved.tabStops], runDefaults: { ...resolved.runDefaults } };
+    return resolved;
   };
 
   const resolveTableStyleBorders = (tblStyleId?: string): BoxBorders => {
@@ -737,9 +740,12 @@ export function buildDocModel(
       const lvlMap = new Map<number, NumLevelDef>();
       for (const lvl of childElements(an, "lvl")) {
         const ilvl = parseInt(getAttr(lvl, "w:ilvl") ?? "0", 10);
-        const start = parseInt(getAttr(firstChild(lvl, "start") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "1", 10);
-        const numFmt = getAttr(firstChild(lvl, "numFmt") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "decimal";
-        const lvlText = getAttr(firstChild(lvl, "lvlText") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "%1.";
+        const startEl = firstChild(lvl, "start");
+        const numFmtEl = firstChild(lvl, "numFmt");
+        const lvlTextEl = firstChild(lvl, "lvlText");
+        const start = parseInt((startEl ? getAttr(startEl, "w:val") : undefined) ?? "1", 10);
+        const numFmt = (numFmtEl ? getAttr(numFmtEl, "w:val") : undefined) ?? "decimal";
+        const lvlText = (lvlTextEl ? getAttr(lvlTextEl, "w:val") : undefined) ?? "%1.";
         const pPr = firstChild(lvl, "pPr");
         const ind = pPr ? firstChild(pPr, "ind") : undefined;
         const indentLeftPt = ind ? twipsToPt(getAttr(ind, "w:left") ?? getAttr(ind, "w:start"), (ilvl + 1) * 24) : (ilvl + 1) * 24;
@@ -808,31 +814,51 @@ export function buildDocModel(
   const footnoteOrder = new Map<string, number>();
   const endnoteOrder = new Map<string, number>();
 
+  // Pre-build per-part relationship lookup maps ONCE (eliminates O(P * R) map rebuilds!)
+  const relMapCache = new Map<string, { relsPath: string; byId: Map<string, Relationship> }>();
+  const getRelInfoForPart = (partPath: string) => {
+    let entry = relMapCache.get(partPath);
+    if (!entry) {
+      const relsPath = relsPathForPart(partPath);
+      const list = opc.rels.get(relsPath) ?? [];
+      const byId = new Map<string, Relationship>();
+      for (let i = 0; i < list.length; i++) byId.set(list[i].id, list[i]);
+      entry = { relsPath, byId };
+      relMapCache.set(partPath, entry);
+    }
+    return entry;
+  };
+
   // 4. Story parser (shared across main document, headers, footers, footnotes, endnotes)
   const parseParagraph = (p: XmlElement, partPath: string, collectOutline: boolean): ParagraphBlock => {
     paragraphCount++;
-    const partRelsPath = relsPathForPart(partPath);
-    const partRels = opc.rels.get(partRelsPath) ?? [];
-    const relById = new Map<string, Relationship>();
-    for (const r of partRels) relById.set(r.id, r);
+    const { relsPath: partRelsPath, byId: relById } = getRelInfoForPart(partPath);
 
     const pPr = firstChild(p, "pPr");
-    const pStyleId = pPr ? getAttr(firstChild(pPr, "pStyle") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") : undefined;
+    const pStyleEl = pPr ? firstChild(pPr, "pStyle") : undefined;
+    const pStyleId = pStyleEl ? getAttr(pStyleEl, "w:val") : undefined;
     let style = resolveParaStyle(pStyleId);
-    style = applyParaProps(style, pPr);
+    if (pPr) style = applyParaProps(style, pPr);
 
     // List numbering
     let listMarker: string | undefined;
     const numPr = pPr ? firstChild(pPr, "numPr") : undefined;
     if (numPr) {
-      const nid = getAttr(firstChild(numPr, "numId") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val");
-      const ilvl = parseInt(getAttr(firstChild(numPr, "ilvl") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "0", 10);
+      const nidEl = firstChild(numPr, "numId");
+      const ilvlEl = firstChild(numPr, "ilvl");
+      const nid = nidEl ? getAttr(nidEl, "w:val") : undefined;
+      const ilvl = parseInt((ilvlEl ? getAttr(ilvlEl, "w:val") : undefined) ?? "0", 10);
       if (nid && nid !== "0") {
         const lm = nextListMarker(nid, Number.isNaN(ilvl) ? 0 : Math.max(0, Math.min(8, ilvl)));
         if (lm) {
           listMarker = lm.marker;
-          if (style.indentLeftPt === 0) style.indentLeftPt = lm.indentLeftPt;
-          if (style.firstLinePt === 0) style.firstLinePt = -lm.hangingPt;
+          if (style.indentLeftPt === 0 || style.firstLinePt === 0) {
+            style = {
+              ...style,
+              indentLeftPt: style.indentLeftPt === 0 ? lm.indentLeftPt : style.indentLeftPt,
+              firstLinePt: style.firstLinePt === 0 ? -lm.hangingPt : style.firstLinePt,
+            };
+          }
         }
       }
     }
@@ -893,9 +919,10 @@ export function buildDocModel(
 
     const processRun = (r: XmlElement, inheritedLink?: DocLink) => {
       const rPr = firstChild(r, "rPr");
-      const rStyleId = rPr ? getAttr(firstChild(rPr, "rStyle") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") : undefined;
-      let runStyle = resolveCharStyle(style.runDefaults, rStyleId);
-      runStyle = applyRunProps(runStyle, rPr);
+      const rStyleEl = rPr ? firstChild(rPr, "rStyle") : undefined;
+      const rStyleId = rStyleEl ? getAttr(rStyleEl, "w:val") : undefined;
+      let runStyle = rStyleId ? resolveCharStyle(style.runDefaults, rStyleId) : style.runDefaults;
+      if (rPr) runStyle = applyRunProps(runStyle, rPr);
 
       const effectiveLink = inheritedLink ?? activeFieldLink();
       if (effectiveLink && runStyle.color === style.runDefaults.color) {
@@ -1142,7 +1169,8 @@ export function buildDocModel(
     const styleBorders = resolveTableStyleBorders(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
     const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined);
     const tblBorders: BoxBorders = { ...styleBorders, ...directBorders };
-    const tblJc = tblPr ? getAttr(firstChild(tblPr, "jc") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") : undefined;
+    const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
+    const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
     const align: "left" | "center" | "right" = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
 
     // Default table borders if none specified (so borders render cleanly when styled)
@@ -1177,8 +1205,10 @@ export function buildDocModel(
       const trPr = firstChild(tr, "trPr");
       const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
       const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
-      const gridBefore = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "gridBefore") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "0", 10) || 0);
-      const gridAfter = Math.max(0, parseInt(getAttr(firstChild(trPr ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "gridAfter") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "0", 10) || 0);
+      const gbEl = trPr ? firstChild(trPr, "gridBefore") : undefined;
+      const gaEl = trPr ? firstChild(trPr, "gridAfter") : undefined;
+      const gridBefore = Math.max(0, parseInt((gbEl ? getAttr(gbEl, "w:val") : undefined) ?? "0", 10) || 0);
+      const gridAfter = Math.max(0, parseInt((gaEl ? getAttr(gaEl, "w:val") : undefined) ?? "0", 10) || 0);
       const rowCells: TableCellModel[] = [];
       let colIdx = 0;
 
@@ -1405,7 +1435,8 @@ export function buildDocModel(
         const pPr = firstChild(ch, "pPr");
         const pSect = pPr ? firstChild(pPr, "sectPr") : undefined;
         if (pSect) {
-          const bt = getAttr(firstChild(pSect, "type") ?? { kind: "element", name: "", attrs: new Map(), children: [] }, "w:val") ?? "nextPage";
+          const btEl = firstChild(pSect, "type");
+          const bt = (btEl ? getAttr(btEl, "w:val") : undefined) ?? "nextPage";
           pb.sectionBreakAfter = bt;
           curBlocks.push(pb);
           sections.push(buildSectionFromSectPr(pSect, curBlocks));

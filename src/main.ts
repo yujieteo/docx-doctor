@@ -16,6 +16,7 @@ interface AppState {
   filterSeverity: string;
   filterLayer: string;
   selectedPart: string;
+  toastMsg: string | null;
 }
 
 const state: AppState = {
@@ -29,7 +30,21 @@ const state: AppState = {
   filterSeverity: "all",
   filterLayer: "all",
   selectedPart: "word/document.xml",
+  toastMsg: null,
 };
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+function showToast(msg: string) {
+  state.toastMsg = msg;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    state.toastMsg = null;
+    const el = document.getElementById("toastHost");
+    if (el) el.innerHTML = "";
+  }, 2800);
+  const el = document.getElementById("toastHost");
+  if (el) el.innerHTML = `<div class="toast" role="status"><span class="toast-dot"></span><span>${esc(msg)}</span></div>`;
+}
 
 function esc(s: string): string {
   return s
@@ -122,7 +137,7 @@ function renderTopbar(): string {
         r
           ? `
         <button id="btnDlDocx" class="primary">Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})</button>
-        <button id="btnDlPdf" class="teal">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlPdf" class="accent">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
         <button id="btnDlHtml">Export .html</button>
         <button id="btnDlReport">Report .json</button>
       `
@@ -182,13 +197,13 @@ function renderSummaryBar(r: RepairResult): string {
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
       <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
     </div>
-    <span class="mono" style="color:var(--ink-soft)">Completed autonomously in ${s.elapsedMs} ms</span>
+    <span class="elapsed-meta">Autonomous repair + PDF in ${s.elapsedMs} ms</span>
   </section>`;
 }
 
 function renderTabsBar(r: RepairResult): string {
   const tab = (id: TabId, label: string) =>
-    `<button class="tab-btn${state.activeTab === id ? " active" : ""}" data-tab="${id}">${label}</button>`;
+    `<button class="tab-btn" data-active="${state.activeTab === id ? "true" : "false"}" data-tab="${id}">${label}</button>`;
   return `
   <nav class="tabs-bar">
     <div class="tabs">
@@ -201,10 +216,10 @@ function renderTabsBar(r: RepairResult): string {
       state.activeTab === "preview"
         ? `
       <div class="preview-controls">
-        <button id="btnToggleFm" class="${state.showFormattingMarks ? "active" : ""}" title="Show/Hide Formatting Marks (¶, ·, →, ↵, ¤, bookmarks)">¶ Marks</button>
-        <button id="btnToggleFields" class="${state.showFieldCodes ? "active" : ""}" title="Toggle Field Codes ({ REF ... } vs resolved text)">{ } Fields</button>
+        <button id="btnToggleFm" data-active="${state.showFormattingMarks ? "true" : "false"}" title="Show/Hide Formatting Marks (¶, ·, →, ↵, ¤, bookmarks) [M]">¶ Marks</button>
+        <button id="btnToggleFields" data-active="${state.showFieldCodes ? "true" : "false"}" title="Toggle Field Codes ({ REF ... } vs resolved text) [F]">{ } Fields</button>
         <button id="btnZoomOut" title="Zoom out">−</button>
-        <span class="mono">${Math.round(state.zoom * 100)}%</span>
+        <span class="zoom-readout">${Math.round(state.zoom * 100)}%</span>
         <button id="btnZoomIn" title="Zoom in">+</button>
       </div>`
         : ""
@@ -269,20 +284,20 @@ function renderDiagnosticsTab(r: RepairResult): string {
   });
 
   const sevBtn = (s: string, label: string) =>
-    `<button class="${state.filterSeverity === s ? "active" : ""}" data-fsev="${s}">${label}</button>`;
+    `<button data-active="${state.filterSeverity === s ? "true" : "false"}" data-fsev="${s}">${label}</button>`;
   const layBtn = (l: string, label: string) =>
-    `<button class="${state.filterLayer === l ? "active" : ""}" data-flay="${l}">${label}</button>`;
+    `<button data-active="${state.filterLayer === l ? "true" : "false"}" data-flay="${l}">${label}</button>`;
 
   return `
   <div class="panel-container">
     <div class="filter-row">
-      <span class="mono" style="color:var(--ink-soft)">Severity:</span>
+      <span class="filter-label">Severity:</span>
       ${sevBtn("all", "All")}
       ${sevBtn("critical", "Critical")}
       ${sevBtn("error", "Error")}
       ${sevBtn("warning", "Warning")}
       ${sevBtn("info", "Info")}
-      <span class="mono" style="color:var(--ink-soft);margin-left:8px">Layer:</span>
+      <span class="filter-label" style="margin-left:8px">Layer:</span>
       ${layBtn("all", "All")}
       ${layBtn("zip", "ZIP")}
       ${layBtn("xml", "XML")}
@@ -433,7 +448,7 @@ function renderPackageTab(r: RepairResult): string {
           .map((p) => {
             const bytes = r.packageEntries.get(p)!;
             const mod = r.repairedXml.has(p) && r.originalXml.get(p) !== r.repairedXml.get(p);
-            return `<button class="part-item${p === sel ? " active" : ""}" data-part="${esc(p)}">
+            return `<button class="part-item" data-active="${p === sel ? "true" : "false"}" data-part="${esc(p)}">
               <span>${esc(p)}</span>
               <span class="pill ${mod ? "pill-info" : "pill-neutral"}">${fmtBytes(bytes.length)}</span>
             </button>`;
@@ -482,7 +497,10 @@ function render() {
     body += `</div>`;
   }
 
-  app.innerHTML = renderTopbar() + body;
+  app.innerHTML =
+    renderTopbar() +
+    body +
+    `<div id="toastHost">${state.toastMsg ? `<div class="toast" role="status"><span class="toast-dot"></span><span>${esc(state.toastMsg)}</span></div>` : ""}</div>`;
   bindEvents();
 }
 
@@ -531,22 +549,29 @@ function bindEvents() {
   if (!r) return;
 
   document.getElementById("btnDlDocx")?.addEventListener("click", () => {
+    const outName = `${baseNameNoExt(r.filename)}-fixed.docx`;
     downloadBlob(
       r.fixedDocxBytes,
-      `${baseNameNoExt(r.filename)}-fixed.docx`,
+      outName,
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
+    showToast(`Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)})`);
   });
 
   document.getElementById("btnDlPdf")?.addEventListener("click", () => {
-    downloadBlob(r.fixedPdfBytes, `${baseNameNoExt(r.filename)}-fixed.pdf`, "application/pdf");
+    const outName = `${baseNameNoExt(r.filename)}-fixed.pdf`;
+    downloadBlob(r.fixedPdfBytes, outName, "application/pdf");
+    showToast(`Exported ${outName} (${fmtBytes(r.fixedPdfBytes.length)})`);
   });
 
   document.getElementById("btnDlHtml")?.addEventListener("click", () => {
-    downloadBlob(r.standaloneHtml, `${baseNameNoExt(r.filename)}-rendered.html`, "text/html;charset=utf-8");
+    const outName = `${baseNameNoExt(r.filename)}-rendered.html`;
+    downloadBlob(r.standaloneHtml, outName, "text/html;charset=utf-8");
+    showToast(`Exported ${outName}`);
   });
 
   document.getElementById("btnDlReport")?.addEventListener("click", () => {
+    const outName = `${baseNameNoExt(r.filename)}-report.json`;
     const report = {
       filename: r.filename,
       stats: r.stats,
@@ -555,7 +580,8 @@ function bindEvents() {
       hyperlinks: r.hyperlinks,
       crossRefs: r.crossRefs,
     };
-    downloadBlob(JSON.stringify(report, null, 2), `${baseNameNoExt(r.filename)}-report.json`, "application/json");
+    downloadBlob(JSON.stringify(report, null, 2), outName, "application/json");
+    showToast(`Exported ${outName}`);
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
@@ -614,6 +640,20 @@ function bindEvents() {
       if (target) jumpToAnchor(target);
     });
   });
+
+  // Keyboard shortcuts (instant, no animation per Kowalski keyboard rules): M = marks, F = fields
+  window.onkeydown = (e: KeyboardEvent) => {
+    if (!state.result || e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (e.key === "m" || e.key === "M") {
+      state.showFormattingMarks = !state.showFormattingMarks;
+      render();
+    } else if (e.key === "f" || e.key === "F") {
+      state.showFieldCodes = !state.showFieldCodes;
+      render();
+    }
+  };
 }
 
 // Expose deterministic scripting & verification API on window.docxDoctor

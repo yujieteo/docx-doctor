@@ -438,4 +438,42 @@ describe("docx-doctor forensic repair & export suite", () => {
     const fixedPng = res.packageEntries.get("word/media/trunc.png")!;
     expect(fixedPng.length).toBe(validPng.length);
   });
+
+  test("repairs invalid enums (justify/middle/solid), missing shd w:val, empty w:tbl, duplicate revision IDs, and identifies OLE2 encrypted files", async () => {
+    // 1. OLE2 / encrypted .docx detection
+    const oleBytes = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]);
+    const oleRes = await diagnoseAndRepairDocx(oleBytes, "encrypted.docx");
+    expect(oleRes.diagnostics.some((d) => d.rule.includes("OLE2") && d.message.includes("password-encrypted"))).toBe(true);
+
+    // 2. Script-generated invalid enums & empty table
+    const docXml = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:jc w:val="justify"/>
+        <w:shd w:fill="F1F5F9"/>
+        <w:pBdr><w:bottom w:val="solid" w:sz="4" w:color="334155"/></w:pBdr>
+      </w:pPr>
+      <w:ins w:id="5" w:author="A"><w:r><w:t>First</w:t></w:r></w:ins>
+      <w:ins w:id="5" w:author="B"><w:r><w:t> Second</w:t></w:r></w:ins>
+    </w:p>
+    <w:tbl><w:tblPr><w:tblBorders><w:top w:val="solid" w:sz="4" w:color="000000"/></w:tblBorders></w:tblPr></w:tbl>
+    <w:tbl><w:tr><w:tc><w:tcPr><w:vAlign w:val="middle"/><w:shd w:fill="E2E8F0"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(new Map([["word/document.xml", encodeUtf8(docXml)]]));
+    const res = await diagnoseAndRepairDocx(zip, "enums.docx");
+    const fixedXml = res.repairedXml.get("word/document.xml")!;
+    expect(fixedXml).toContain('w:val="both"');
+    expect(fixedXml).toContain('w:val="center"');
+    expect(fixedXml).toContain('w:val="single"');
+    expect(fixedXml).toContain('w:val="clear"');
+    expect(res.diagnostics.some((d) => d.message.includes("zero <w:tr> rows"))).toBe(true);
+    expect(res.diagnostics.some((d) => d.message.includes("Duplicate tracked change"))).toBe(true);
+
+    const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "enums-fixed.docx");
+    expect(round2.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
+  });
 });

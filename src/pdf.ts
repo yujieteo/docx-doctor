@@ -146,17 +146,47 @@ function toWinAnsiBytes(text: string): number[] {
 }
 
 function pdfLiteralString(text: string): string {
+  const len = text.length;
+  // Fast path: check if pure printable ASCII without '(', ')', '\\'
+  let cleanAscii = true;
+  let allAscii = true;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) {
+      allAscii = false;
+      cleanAscii = false;
+      break;
+    }
+    if (c === 0x28 || c === 0x29 || c === 0x5c) {
+      cleanAscii = false;
+    }
+  }
+  if (cleanAscii) return "(" + text + ")";
+  if (allAscii) {
+    let out = "(";
+    let segStart = 0;
+    for (let i = 0; i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 0x28 || c === 0x29 || c === 0x5c) {
+        if (i > segStart) out += text.slice(segStart, i);
+        out += "\\" + text[i];
+        segStart = i + 1;
+      }
+    }
+    if (segStart < len) out += text.slice(segStart);
+    return out + ")";
+  }
   const bytes = toWinAnsiBytes(text);
   let out = "(";
-  for (const b of bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
     if (b === 0x28) out += "\\(";
     else if (b === 0x29) out += "\\)";
     else if (b === 0x5c) out += "\\\\";
     else if (b >= 0x20 && b <= 0x7e) out += String.fromCharCode(b);
     else out += "\\" + b.toString(8).padStart(3, "0");
   }
-  out += ")";
-  return out;
+  return out + ")";
 }
 
 function pdfAsciiString(text: string): string {
@@ -169,25 +199,48 @@ function pdfAsciiString(text: string): string {
     else if (c >= 0x20 && c <= 0x7e) out += text[i];
     else out += encodeURIComponent(text[i]);
   }
-  out += ")";
-  return out;
+  return out + ")";
 }
 
 function measureTextPt(text: string, font: PdfFontKey, fontSizePt: number): number {
-  const bytes = toWinAnsiBytes(text);
+  const len = text.length;
+  if (len === 0) return 0;
   const isMono = font === "F9" || font === "F10" || font === "F11" || font === "F12";
-  if (isMono) return bytes.length * 0.6 * fontSizePt;
   const isSerif = font === "F5" || font === "F6" || font === "F7" || font === "F8";
   const isBold = font === "F2" || font === "F4" || font === "F6" || font === "F8";
   const table = isSerif ? TIMES_WIDTHS : HELV_WIDTHS;
   const boldMul = isBold ? 1.055 : 1.0;
 
+  // Zero-allocation ASCII fast path (covers ~99% of words without allocating a byte array!)
   let units = 0;
-  for (const b of bytes) {
-    if (b >= 32 && b <= 126) units += table[b - 32];
-    else units += 556;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 32 && c <= 126) {
+      units += isMono ? 600 : table[c - 32];
+    } else {
+      // Non-ASCII character found: delegate to WinAnsi byte measurement
+      const bytes = toWinAnsiBytes(text);
+      if (isMono) return bytes.length * 0.6 * fontSizePt;
+      let u = 0;
+      for (let k = 0; k < bytes.length; k++) {
+        const b = bytes[k];
+        u += (b >= 32 && b <= 126) ? table[b - 32] : 556;
+      }
+      return (u / 1000) * fontSizePt * boldMul;
+    }
   }
+  if (isMono) return len * 0.6 * fontSizePt;
   return (units / 1000) * fontSizePt * boldMul;
+}
+
+const RGB_STR_CACHE = new Map<string, string>();
+function hexToRgbStr(hex: string): string {
+  let cached = RGB_STR_CACHE.get(hex);
+  if (cached !== undefined) return cached;
+  const [r, g, b] = hexToRgb01(hex);
+  cached = `${fmt(r)} ${fmt(g)} ${fmt(b)}`;
+  RGB_STR_CACHE.set(hex, cached);
+  return cached;
 }
 
 function hexToRgb01(hex: string): [number, number, number] {
@@ -200,7 +253,8 @@ function hexToRgb01(hex: string): [number, number, number] {
 }
 
 function fmt(n: number): string {
-  return Number.isFinite(n) ? n.toFixed(2) : "0";
+  if (!Number.isFinite(n)) return "0";
+  return String(Math.round(n * 100) / 100);
 }
 
 // ============================================================================
@@ -471,11 +525,23 @@ function tokenizeParagraphAtoms(
       const effSize = inl.style.vertAlign === "baseline" ? inl.style.fontSizePt : Math.max(6.5, inl.style.fontSizePt * 0.72);
       const font = pickFont(inl.style);
       const resolved = resolveDynamicText(inl.fieldKind, inl.fieldTarget, inl.text);
-      // Split into alternating space / non-space tokens
-      const tokens = resolved.match(/(\s+|\S+)/g) ?? [];
-      for (const tok of tokens) {
-        const isSpace = /^\s+$/.test(tok);
-        const w = measureTextPt(tok, font, effSize);
+      const singleSpaceW = measureTextPt(" ", font, effSize);
+      // Zero-RegExp charCode tokenizer splitting whitespace vs non-whitespace runs
+      const rLen = resolved.length;
+      let idx = 0;
+      while (idx < rLen) {
+        const start = idx;
+        const c0 = resolved.charCodeAt(idx);
+        const isSpace = c0 === 32 || c0 === 9 || c0 === 10 || c0 === 13 || c0 === 160;
+        idx++;
+        while (idx < rLen) {
+          const c = resolved.charCodeAt(idx);
+          const sp = c === 32 || c === 9 || c === 10 || c === 13 || c === 160;
+          if (sp !== isSpace) break;
+          idx++;
+        }
+        const tok = resolved.slice(start, idx);
+        const w = isSpace && tok.length === 1 && c0 === 32 ? singleSpaceW : measureTextPt(tok, font, effSize);
         atoms.push({
           kind: isSpace ? "space" : "word",
           text: tok,
@@ -616,13 +682,36 @@ function wrapAtoms(
 
 function drawBorderLine(ops: string[], x1: number, y1: number, x2: number, y2: number, b: BorderSpec | undefined) {
   if (!b || b.style === "none" || b.widthPt <= 0) return;
-  const [r, g, bl] = hexToRgb01(b.color);
-  ops.push("q");
-  ops.push(`${fmt(b.widthPt)} w ${fmt(r)} ${fmt(g)} ${fmt(bl)} RG`);
-  if (b.style === "dashed") ops.push("[4 2] 0 d");
-  else if (b.style === "dotted") ops.push("[1 2] 0 d");
-  ops.push(`${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S`);
-  ops.push("Q");
+  const rgb = hexToRgbStr(b.color);
+  const dash = b.style === "dashed" ? "[4 2] 0 d " : b.style === "dotted" ? "[1 2] 0 d " : "";
+  ops.push(`q ${fmt(b.widthPt)} w ${rgb} RG ${dash}${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S Q`);
+}
+
+function drawCellBordersBatched(
+  ops: string[],
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  topB: BorderSpec | undefined,
+  botB: BorderSpec | undefined,
+  leftB: BorderSpec | undefined,
+  rightB: BorderSpec | undefined,
+) {
+  // Fast path: all 4 sides share identical solid border -> single `re S` rectangle operator (4x fewer PDF ops!)
+  if (
+    topB && botB && leftB && rightB &&
+    topB.style === "single" && botB.style === "single" && leftB.style === "single" && rightB.style === "single" &&
+    topB.widthPt === botB.widthPt && topB.widthPt === leftB.widthPt && topB.widthPt === rightB.widthPt &&
+    topB.color === botB.color && topB.color === leftB.color && topB.color === rightB.color
+  ) {
+    ops.push(`q ${fmt(topB.widthPt)} w ${hexToRgbStr(topB.color)} RG ${fmt(x1)} ${fmt(y2)} ${fmt(x2 - x1)} ${fmt(y1 - y2)} re S Q`);
+    return;
+  }
+  drawBorderLine(ops, x1, y1, x2, y1, topB);
+  drawBorderLine(ops, x1, y2, x2, y2, botB);
+  drawBorderLine(ops, x1, y1, x1, y2, leftB);
+  drawBorderLine(ops, x2, y1, x2, y2, rightB);
 }
 
 export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult> {
@@ -761,7 +850,24 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       }
 
       let x = startX;
-      for (const atom of line.atoms) {
+      // Coalesce contiguous same-font/size/color/baseline text + spaces into one BT...Tj ET operator!
+      let batchText = "";
+      let batchX = 0;
+      let batchY = 0;
+      let batchFont: PdfFontKey | null = null;
+      let batchFs = 0;
+      let batchColor = "";
+
+      const flushTextBatch = () => {
+        if (batchText.length > 0 && batchFont) {
+          page.ops.push(`BT /${batchFont} ${fmt(batchFs)} Tf ${hexToRgbStr(batchColor)} rg ${fmt(batchX)} ${fmt(batchY)} Td ${pdfLiteralString(batchText)} Tj ET`);
+          batchText = "";
+          batchFont = null;
+        }
+      };
+
+      for (let ai = 0; ai < line.atoms.length; ai++) {
+        const atom = line.atoms[ai];
         if (atom.kind === "bookmark" && atom.anchorName && allowPageBreakRecord) {
           recordAnchor(atom.anchorName, x, topY);
           continue;
@@ -770,6 +876,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           recordAnchor(atom.anchorSelfId, x, topY);
         }
         if (atom.kind === "placeholder" && atom.imgW && atom.imgH) {
+          flushTextBatch();
           const boxBottomY = page.heightPt - (topY + atom.imgH);
           page.ops.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
           const label = atom.placeholderLabel ?? "[Figure]";
@@ -782,6 +889,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           continue;
         }
         if (atom.kind === "image" && atom.imgName && atom.imgW && atom.imgH) {
+          flushTextBatch();
           const imgBottomPdfY = page.heightPt - (topY + atom.imgH);
           page.usedImages.add(atom.imgName);
           page.ops.push(`q ${fmt(atom.imgW)} 0 0 ${fmt(atom.imgH)} ${fmt(x)} ${fmt(imgBottomPdfY)} cm /${atom.imgName} Do Q`);
@@ -797,15 +905,14 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           continue;
         }
         if (atom.kind === "tab") {
+          flushTextBatch();
           const relX = x - areaLeft;
           const nextStop = paraStyle?.tabStops.find((ts) => ts.posPt > relX + 2);
           let advance = atom.widthPt;
           if (nextStop) {
             if (nextStop.val === "right") {
-              // Measure remaining atoms after this tab on this line
-              const idxInLine = line.atoms.indexOf(atom);
               let trailW = 0;
-              for (let k = idxInLine + 1; k < line.atoms.length; k++) {
+              for (let k = ai + 1; k < line.atoms.length; k++) {
                 if (line.atoms[k].kind === "tab") break;
                 trailW += line.atoms[k].widthPt;
               }
@@ -828,16 +935,21 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
         if (atom.kind === "space") {
           const w = atom.widthPt + extraSpace;
-          // Underline/highlight continuous across spaces if link or styled
-          if (atom.style?.highlight || atom.style?.shading) {
-            const bg = atom.style.highlight ?? atom.style.shading!;
-            const [hr, hg, hb] = hexToRgb01(bg);
-            const fs = atom.fontSizePt ?? 11;
-            page.ops.push(`q ${fmt(hr)} ${fmt(hg)} ${fmt(hb)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
-          }
-          if (atom.style?.underline) {
-            const [ur, ug, ub] = hexToRgb01(atom.style.color);
-            page.ops.push(`q 0.5 w ${fmt(ur)} ${fmt(ug)} ${fmt(ub)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
+          const hasDecor = !!(atom.style?.highlight || atom.style?.shading || atom.style?.underline);
+          if (hasDecor) {
+            flushTextBatch();
+            if (atom.style?.highlight || atom.style?.shading) {
+              const bg = atom.style.highlight ?? atom.style.shading!;
+              const fs = atom.fontSizePt ?? 11;
+              page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
+            }
+            if (atom.style?.underline) {
+              page.ops.push(`q 0.5 w ${hexToRgbStr(atom.style.color)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
+            }
+          } else if (extraSpace === 0 && batchFont && atom.font === batchFont && atom.fontSizePt === batchFs && atom.text) {
+            batchText += atom.text;
+          } else {
+            flushTextBatch();
           }
           if (atom.link) {
             const fs = atom.fontSizePt ?? 11;
@@ -857,20 +969,40 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           if (atom.style.vertAlign === "superscript") yDraw += fs * 0.42;
           else if (atom.style.vertAlign === "subscript") yDraw -= fs * 0.25;
 
-          if (atom.style.highlight || atom.style.shading) {
+          const hasBg = !!(atom.style.highlight || atom.style.shading);
+          if (hasBg) {
+            flushTextBatch();
             const bg = atom.style.highlight ?? atom.style.shading!;
-            const [hr, hg, hb] = hexToRgb01(bg);
-            page.ops.push(`q ${fmt(hr)} ${fmt(hg)} ${fmt(hb)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
+            page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
           }
 
-          const [r, g, b] = hexToRgb01(atom.style.color);
-          page.ops.push(`BT /${atom.font} ${fmt(fs)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x)} ${fmt(yDraw)} Td ${pdfLiteralString(atom.text)} Tj ET`);
-
-          if (atom.style.underline) {
-            page.ops.push(`q 0.55 w ${fmt(r)} ${fmt(g)} ${fmt(b)} RG ${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+          if (
+            !hasBg &&
+            batchFont === atom.font &&
+            batchFs === fs &&
+            batchColor === atom.style.color &&
+            batchY === yDraw
+          ) {
+            batchText += atom.text;
+          } else {
+            flushTextBatch();
+            batchFont = atom.font;
+            batchFs = fs;
+            batchColor = atom.style.color;
+            batchX = x;
+            batchY = yDraw;
+            batchText = atom.text;
           }
-          if (atom.style.strike || atom.style.dstrike) {
-            page.ops.push(`q 0.55 w ${fmt(r)} ${fmt(g)} ${fmt(b)} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
+
+          if (atom.style.underline || atom.style.strike || atom.style.dstrike) {
+            flushTextBatch();
+            const rgb = hexToRgbStr(atom.style.color);
+            if (atom.style.underline) {
+              page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+            }
+            if (atom.style.strike || atom.style.dstrike) {
+              page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
+            }
           }
 
           if (atom.link) {
@@ -885,6 +1017,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           x += atom.widthPt;
         }
       }
+      flushTextBatch();
     };
 
     const layoutParagraphInBox = (
@@ -1088,14 +1221,10 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
             const pdfBot = pdfTop - spanH;
 
             if (cell.bgColor) {
-              const [r, g, b] = hexToRgb01(cell.bgColor);
-              curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
+              curPage.ops.push(`q ${hexToRgbStr(cell.bgColor)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
             }
 
-            drawBorderLine(curPage.ops, x1, pdfTop, x2, pdfTop, topB);
-            drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
-            drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
-            drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
+            drawCellBordersBatched(curPage.ops, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
 
             let cellY = rowTopY + cell.padTopPt;
             const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
@@ -1463,10 +1592,38 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
     return { pages, anchors, bookmarkPages };
   };
 
+  // Fast check: only run Pass 2 if any dynamic page field (PAGE / NUMPAGES / PAGEREF) exists!
+  const hasDynamicPageFields = (() => {
+    const scanBlocks = (blocks: DocBlock[]): boolean => {
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (b.kind === "paragraph") {
+          for (let j = 0; j < b.inlines.length; j++) {
+            const inl = b.inlines[j];
+            if (inl.kind === "text" && (inl.fieldKind === "PAGEREF" || inl.fieldKind === "NUMPAGES" || inl.fieldKind === "PAGE")) {
+              return true;
+            }
+          }
+        } else {
+          for (const row of b.rows) {
+            for (const cell of row.cells) {
+              if (!cell.skipped && scanBlocks(cell.blocks)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    for (const sec of model.sections) {
+      if (scanBlocks(sec.headerBlocks) || scanBlocks(sec.footerBlocks) || scanBlocks(sec.blocks)) return true;
+    }
+    return false;
+  })();
+
   // Pass 1: discover exact page count and bookmark/heading/footnote coordinates
   const pass1 = runLayoutPass(1, new Map());
-  // Pass 2: final render with exact PAGE / NUMPAGES / PAGEREF numbers!
-  const pass2 = runLayoutPass(pass1.pages.length, pass1.bookmarkPages);
+  // Pass 2: only needed when dynamic page-number fields exist (instant 2x speedup on static docs!)
+  const pass2 = hasDynamicPageFields ? runLayoutPass(pass1.pages.length, pass1.bookmarkPages) : pass1;
 
   // Update model.outline pageNumbers
   for (const item of model.outline) {
@@ -1547,13 +1704,20 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
     .map((k) => `/${k} ${fontObjIds[k]} 0 R`)
     .join(" ");
 
+  // Compress all page content streams in parallel instead of sequential awaits!
+  const compressedStreams = await Promise.all(
+    pass2.pages.map(async (pg) => {
+      const rawStream = encodeUtf8(pg.ops.join("\n"));
+      const deflated = await deflateZlib(rawStream);
+      return { rawStream, deflated };
+    }),
+  );
+
   for (let pIdx = 0; pIdx < pass2.pages.length; pIdx++) {
     const pg = pass2.pages[pIdx];
     const pageId = pageObjIds[pIdx];
 
-    const streamStr = pg.ops.join("\n");
-    const rawStream = encodeUtf8(streamStr);
-    const deflated = await deflateZlib(rawStream);
+    const { rawStream, deflated } = compressedStreams[pIdx];
     const contentId = allocObj();
     if (deflated && deflated.length < rawStream.length) {
       setObjStream(contentId, `<< /Filter /FlateDecode /Length ${deflated.length} >>`, deflated);

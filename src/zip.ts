@@ -586,6 +586,23 @@ export async function parseAndSalvageZip(
 
   const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
 
+  // Detect OLE2 Compound File Binary Format (encrypted .docx or legacy binary .doc)
+  if (
+    rawBytes.length >= 8 &&
+    rawBytes[0] === 0xd0 && rawBytes[1] === 0xcf && rawBytes[2] === 0x11 && rawBytes[3] === 0xe0 &&
+    rawBytes[4] === 0xa1 && rawBytes[5] === 0xb1 && rawBytes[6] === 0x1a && rawBytes[7] === 0xe1
+  ) {
+    pushDiag(
+      "critical",
+      "MS-OFFCRYPTO / OLE2 CFBF",
+      "<archive>",
+      "Input starts with OLE2 Compound Binary magic (0xD0CF11E0) — this is either a password-encrypted .docx (ECMA-376 Agile/Standard Encryption) or a legacy Word 97–2003 binary .doc file, not an unencrypted OOXML ZIP.",
+      "Remove password protection or save as unencrypted .docx before running OOXML repair.",
+      false,
+    );
+    return new Map();
+  }
+
   // Check for prepended garbage bytes before first PK\x03\x04
   const firstLfh = findFirstLfh(rawBytes, view);
   let baseOffset = 0;
