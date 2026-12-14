@@ -353,10 +353,13 @@ export function parseAndRepairXml(
   };
 
   const snippetAroundOffset = (src: string, idx: number): { ctx: string; phrase?: string } => {
-    const start = Math.max(0, idx - 160);
-    const end = Math.min(src.length, idx + 160);
-    const win = src.slice(start, end);
-    const stripped = win.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const start = Math.max(0, idx - 180);
+    const end = Math.min(src.length, idx + 180);
+    const win = src
+      .slice(start, end)
+      .replace(/^[^<]*>/, " ")
+      .replace(/<[^>]*$/, " ");
+    const stripped = win.replace(/<[^>]+>/g, " ").replace(/&#?\w+;/g, " ").replace(/\s+/g, " ").trim();
     const ctx = stripped ? stripped.slice(0, 140) : win.slice(0, 120);
     const phrase = stripped.length >= 4 ? stripped.slice(0, 48).trim() : undefined;
     return { ctx, phrase };

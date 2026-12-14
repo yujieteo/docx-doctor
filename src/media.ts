@@ -10,6 +10,7 @@ export type MediaFormat =
   | "tiff"
   | "emf"
   | "wmf"
+  | "pdf"
   | "unknown";
 
 export interface MediaInspection {
@@ -40,6 +41,7 @@ export function mimeForFormat(fmt: MediaFormat): string {
     case "tiff": return "image/tiff";
     case "emf": return "image/x-emf";
     case "wmf": return "image/x-wmf";
+    case "pdf": return "application/pdf";
     default: return "application/octet-stream";
   }
 }
@@ -375,8 +377,20 @@ export function inspectAndRepairMedia(bytes: Uint8Array): MediaInspection {
     };
   }
 
-  // 9. SVG XML
-  const headText = decodeUtf8(bytes.subarray(0, Math.min(512, bytes.length))).trimStart();
+  // 9. Embedded PDF vector figure (commonly embedded by Microsoft Word on macOS!)
+  if (bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) {
+    return {
+      format: "pdf",
+      mime: "application/pdf",
+      width: 300,
+      height: 200,
+      valid: true,
+      browserRenderable: false,
+    };
+  }
+
+  // 10. SVG XML (scan up to 2 KB in case of XML declaration / comments before <svg>)
+  const headText = decodeUtf8(bytes.subarray(0, Math.min(2048, bytes.length))).trimStart();
   if (headText.startsWith("<svg") || (headText.startsWith("<?xml") && headText.includes("<svg"))) {
     const wm = /\bwidth=["'](\d+(?:\.\d+)?)/i.exec(headText);
     const hm = /\bheight=["'](\d+(?:\.\d+)?)/i.exec(headText);
@@ -393,13 +407,14 @@ export function inspectAndRepairMedia(bytes: Uint8Array): MediaInspection {
     };
   }
 
+  // Non-empty unrecognized media (e.g. HEIC, WDP/HDPhoto, EPS, PICT, MP4, GLB 3D models):
+  // Treat as VALID so Word's embedded media is NEVER deleted or replaced with a placeholder!
   return {
     format: "unknown",
     mime: "application/octet-stream",
-    width: 0,
-    height: 0,
-    valid: false,
+    width: 300,
+    height: 200,
+    valid: true,
     browserRenderable: false,
-    errorReason: "Unrecognized or corrupted binary media header.",
   };
 }

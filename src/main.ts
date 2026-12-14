@@ -10,6 +10,9 @@ interface AppState {
   lastBytes: Uint8Array | null;
   lastFilename: string | null;
   repairMode: RepairMode;
+  selectedDocxIds: Set<string>;
+  selectedPdfIds: Set<string>;
+  usingCustomSelection: boolean;
   busy: boolean;
   error: string | null;
   activeTab: TabId;
@@ -27,6 +30,9 @@ const state: AppState = {
   lastBytes: null,
   lastFilename: null,
   repairMode: "critical",
+  selectedDocxIds: new Set<string>(),
+  selectedPdfIds: new Set<string>(),
+  usingCustomSelection: false,
   busy: false,
   error: null,
   activeTab: "preview",
@@ -92,12 +98,20 @@ async function processBytes(bytes: Uint8Array, filename: string, options?: Repai
   state.repairMode = mode;
   state.lastBytes = bytes;
   state.lastFilename = filename;
+  const hasExplicitIds = Boolean(options?.docxRepairIds || options?.pdfRepairIds);
+  state.usingCustomSelection = hasExplicitIds;
   state.busy = true;
   state.error = null;
   render();
   try {
-    const res = await diagnoseAndRepairDocx(bytes, filename, { mode });
+    const res = await diagnoseAndRepairDocx(bytes, filename, {
+      mode,
+      docxRepairIds: options?.docxRepairIds,
+      pdfRepairIds: options?.pdfRepairIds,
+    });
     state.result = res;
+    state.selectedDocxIds = new Set(res.appliedDocxIds);
+    state.selectedPdfIds = new Set(res.appliedPdfIds);
     state.selectedPart = res.repairedXml.has("word/document.xml")
       ? "word/document.xml"
       : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
@@ -109,6 +123,20 @@ async function processBytes(bytes: Uint8Array, filename: string, options?: Repai
     state.busy = false;
     render();
   }
+}
+
+async function applyCustomSelection(nextDocxIds: Set<string>, nextPdfIds: Set<string>, toast?: string): Promise<RepairResult | null> {
+  if (!state.lastBytes || !state.lastFilename) return null;
+  state.selectedDocxIds = new Set(nextDocxIds);
+  state.selectedPdfIds = new Set(nextPdfIds);
+  state.usingCustomSelection = true;
+  const res = await processBytes(state.lastBytes, state.lastFilename, {
+    mode: state.repairMode,
+    docxRepairIds: state.selectedDocxIds,
+    pdfRepairIds: state.selectedPdfIds,
+  });
+  if (toast) showToast(toast);
+  return res;
 }
 
 async function openFile(file: File): Promise<RepairResult> {
@@ -200,19 +228,30 @@ function renderDropScreen(): string {
 
 function renderSummaryBar(r: RepairResult): string {
   const s = r.stats;
-  const modeLabel = r.mode === "critical" ? "Critical-Only (Safe · formatting untouched)" : "Full Repair";
+  const docxCount = r.appliedDocxIds.length;
+  const pdfCount = r.appliedPdfIds.length;
+  const partsNote =
+    r.modifiedDocxParts.length === 0
+      ? "0 .docx parts modified (100% original)"
+      : `${r.modifiedDocxParts.length} .docx part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified`;
+  const modeLabel = state.usingCustomSelection
+    ? "Custom Selection"
+    : r.mode === "critical"
+      ? "Critical-Only (Safe)"
+      : "Full Repair";
   return `
   <section class="summary-bar">
     <div class="file-meta">
       <span class="file-name">${esc(r.filename)}</span>
-      <span class="pill ${r.mode === "critical" ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
-      <span class="pill pill-ok">✓ ${s.repairedCount} repaired</span>
+      <span class="pill ${r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
+      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} (${partsNote})</span>
+      <span class="pill pill-info">.pdf: ${pdfCount} fix${pdfCount === 1 ? "" : "es"}</span>
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
-      <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
+      <button type="button" class="btn-mini" id="btnPickRepairs">Pick &amp; Choose Repairs</button>
     </div>
-    <span class="elapsed-meta">Repaired + PDF in ${s.elapsedMs} ms</span>
+    <span class="elapsed-meta">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.elapsedMs} ms</span>
   </section>`;
 }
 
@@ -303,8 +342,29 @@ function renderDiagnosticsTab(r: RepairResult): string {
   const layBtn = (l: string, label: string) =>
     `<button data-active="${state.filterLayer === l ? "true" : "false"}" data-flay="${l}">${label}</button>`;
 
+  const modPartsLabel =
+    r.modifiedDocxParts.length === 0
+      ? "0 parts modified — exported .docx is 100% byte-for-byte original"
+      : `Exported .docx modifies only: ${r.modifiedDocxParts.join(", ")} (all other parts copied byte-for-byte)`;
+
   return `
   <div class="panel-container">
+    <div class="selection-bar">
+      <div class="selection-group">
+        <span class="filter-label">Apply to .docx (${r.appliedDocxIds.length}):</span>
+        <button type="button" class="btn-mini" data-preset="docx-none">None (0)</button>
+        <button type="button" class="btn-mini" data-preset="docx-critical">Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="docx-all">All</button>
+      </div>
+      <div class="selection-group">
+        <span class="filter-label">Apply to .pdf (${r.appliedPdfIds.length}):</span>
+        <button type="button" class="btn-mini" data-preset="pdf-sync">Match .docx</button>
+        <button type="button" class="btn-mini" data-preset="pdf-none">None (0)</button>
+        <button type="button" class="btn-mini" data-preset="pdf-critical">Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="pdf-all">All</button>
+      </div>
+      <div class="selection-parts mono">${esc(modPartsLabel)}</div>
+    </div>
     <div class="filter-row">
       <span class="filter-label">Severity:</span>
       ${sevBtn("all", "All")}
@@ -325,19 +385,38 @@ function renderDiagnosticsTab(r: RepairResult): string {
     <table class="diag-table">
       <thead>
         <tr>
+          <th class="col-check" title="Apply this repair to Export Fixed .docx">.docx</th>
+          <th class="col-check" title="Apply this repair to Preview &amp; Export Fixed .pdf">.pdf</th>
           <th>ID</th>
           <th>Severity</th>
           <th>Layer / Part</th>
-          <th>ECMA-376 Rule &amp; Issue</th>
-          <th>Autonomous Repair Applied</th>
+          <th>Where in Word &amp; Issue</th>
+          <th>Repair Status</th>
         </tr>
       </thead>
       <tbody>
         ${filtered
-          .map(
-            (d) => `
-          <tr>
-            <td class="mono">${esc(d.id)}</td>
+          .map((d) => {
+            const canToggle = d.selectable !== false && d.layer !== "pdf" && d.severity !== "info";
+            const inDocx = Boolean(d.appliedToDocx);
+            const inPdf = Boolean(d.appliedToPdf);
+            return `
+          <tr class="${!inDocx && !inPdf && canToggle ? "diag-row-skipped" : ""}">
+            <td class="col-check">
+              ${
+                canToggle
+                  ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .docx" />`
+                  : `<span class="mono" style="color:var(--muted)">—</span>`
+              }
+            </td>
+            <td class="col-check">
+              ${
+                canToggle
+                  ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .pdf" />`
+                  : `<span class="mono" style="color:var(--muted)">—</span>`
+              }
+            </td>
+            <td class="mono" style="white-space:nowrap">${esc(d.id)}</td>
             <td>${severityPill(d.severity)}</td>
             <td>
               <span class="pill pill-neutral">${esc(d.layer.toUpperCase())}</span>
@@ -359,12 +438,16 @@ function renderDiagnosticsTab(r: RepairResult): string {
               ${d.beforeSnippet ? `<div class="snippet">Before: ${esc(d.beforeSnippet)}</div>` : ""}
             </td>
             <td>
-              <div><span class="pill ${d.repaired ? "pill-ok" : "pill-warn"}">${d.repaired ? "Repaired" : "Reported"}</span></div>
+              <div class="status-pills">
+                ${inDocx ? `<span class="pill pill-ok">.docx ✓</span>` : canToggle ? `<span class="pill pill-neutral">.docx off</span>` : ""}
+                ${inPdf ? `<span class="pill pill-info">.pdf ✓</span>` : canToggle ? `<span class="pill pill-neutral">.pdf off</span>` : ""}
+                ${!canToggle ? `<span class="pill pill-info">Info</span>` : ""}
+              </div>
               <div style="margin-top:4px">${esc(d.fixApplied)}</div>
               ${d.afterSnippet ? `<div class="snippet">After: ${esc(d.afterSnippet)}</div>` : ""}
             </td>
-          </tr>`,
-          )
+          </tr>`;
+          })
           .join("")}
       </tbody>
     </table>
@@ -530,11 +613,54 @@ function render() {
 }
 
 function bindEvents() {
+  document.getElementById("btnPickRepairs")?.addEventListener("click", () => {
+    state.activeTab = "diagnostics";
+    render();
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-toggle-docx]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const id = chk.dataset.toggleDocx!;
+      const nextDocx = new Set(state.selectedDocxIds);
+      if (chk.checked) nextDocx.add(id);
+      else nextDocx.delete(id);
+      await applyCustomSelection(nextDocx, state.selectedPdfIds, `${chk.checked ? "Enabled" : "Disabled"} ${id} for .docx`);
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-toggle-pdf]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const id = chk.dataset.togglePdf!;
+      const nextPdf = new Set(state.selectedPdfIds);
+      if (chk.checked) nextPdf.add(id);
+      else nextPdf.delete(id);
+      await applyCustomSelection(state.selectedDocxIds, nextPdf, `${chk.checked ? "Enabled" : "Disabled"} ${id} for .pdf`);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.result) return;
+      const preset = btn.dataset.preset!;
+      const selectable = state.result.diagnostics.filter((d) => d.selectable !== false && d.layer !== "pdf" && d.severity !== "info");
+      const allIds = new Set(selectable.map((d) => d.id));
+      const critIds = new Set(selectable.filter((d) => d.severity === "critical").map((d) => d.id));
+      if (preset === "docx-none") await applyCustomSelection(new Set(), state.selectedPdfIds, ".docx: 0 repairs selected (original bytes)");
+      else if (preset === "docx-critical") await applyCustomSelection(critIds, state.selectedPdfIds, `.docx: ${critIds.size} critical repair(s) selected`);
+      else if (preset === "docx-all") await applyCustomSelection(allIds, state.selectedPdfIds, `.docx: all ${allIds.size} repair(s) selected`);
+      else if (preset === "pdf-sync") await applyCustomSelection(state.selectedDocxIds, new Set(state.selectedDocxIds), ".pdf selection matched to .docx");
+      else if (preset === "pdf-none") await applyCustomSelection(state.selectedDocxIds, new Set(), ".pdf: 0 repairs selected");
+      else if (preset === "pdf-critical") await applyCustomSelection(state.selectedDocxIds, critIds, `.pdf: ${critIds.size} critical repair(s) selected`);
+      else if (preset === "pdf-all") await applyCustomSelection(state.selectedDocxIds, allIds, `.pdf: all ${allIds.size} repair(s) selected`);
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const nextMode = btn.dataset.mode as RepairMode;
-      if (nextMode === state.repairMode) return;
+      if (nextMode === state.repairMode && !state.usingCustomSelection) return;
       state.repairMode = nextMode;
+      state.usingCustomSelection = false;
       if (state.lastBytes && state.lastFilename) {
         await processBytes(state.lastBytes, state.lastFilename, { mode: nextMode });
         showToast(nextMode === "critical" ? "Switched to Critical-Only (Safe) mode" : "Switched to Full Repair mode");

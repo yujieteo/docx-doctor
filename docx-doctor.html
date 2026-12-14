@@ -930,6 +930,58 @@ button.accent {
   border-radius: 5px;
 }
 
+.selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: var(--card);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--card-edge);
+}
+
+.selection-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.selection-parts {
+  flex: 1 1 100%;
+  font-size: 0.74rem;
+  color: var(--muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.diag-table th.col-check,
+.diag-table td.col-check {
+  width: 48px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.repair-chk {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--blue);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.diag-row-skipped {
+  opacity: 0.72;
+}
+
+.status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 .xml-grid {
   display: grid;
   grid-template-columns: 264px 1fr;
@@ -1409,10 +1461,10 @@ button.accent {
       });
     };
     const snippetAroundOffset = (src, idx) => {
-      const start = Math.max(0, idx - 160);
-      const end = Math.min(src.length, idx + 160);
-      const win = src.slice(start, end);
-      const stripped = win.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      const start = Math.max(0, idx - 180);
+      const end = Math.min(src.length, idx + 180);
+      const win = src.slice(start, end).replace(/^[^<]*>/, " ").replace(/<[^>]*$/, " ");
+      const stripped = win.replace(/<[^>]+>/g, " ").replace(/&#?\w+;/g, " ").replace(/\s+/g, " ").trim();
       const ctx = stripped ? stripped.slice(0, 140) : win.slice(0, 120);
       const phrase = stripped.length >= 4 ? stripped.slice(0, 48).trim() : undefined;
       return { ctx, phrase };
@@ -2800,6 +2852,13 @@ button.accent {
   }
 
   // src/opc.ts
+  function isRepairEnabled(filter, diagId, severity) {
+    if (filter.enabledIds)
+      return filter.enabledIds.has(diagId);
+    if (filter.mode === "critical")
+      return severity === "critical";
+    return true;
+  }
   var REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
   var CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
   var REL_TYPES = {
@@ -3118,10 +3177,13 @@ button.accent {
     walkBlocks(ownerDoc);
     return map;
   }
-  function repairOpcPackage(entries, diagnostics, mode = "critical") {
-    const criticalOnly = mode === "critical";
+  function repairOpcPackage(entries, diagnostics, modeOrFilter = "critical") {
+    const filter = typeof modeOrFilter === "string" ? { mode: modeOrFilter } : modeOrFilter;
     let diagIdx = diagnostics.filter((d) => d.layer === "opc").length;
+    const peekId = () => `OPC-${String(diagIdx + 1).padStart(3, "0")}`;
+    const canApply = (severity) => isRepairEnabled(filter, peekId(), severity);
     const pushDiag = (severity, rule, part, message, fixApplied, beforeSnippet, afterSnippet, extra) => {
+      const repaired = extra?.repaired ?? true;
       diagnostics.push({
         id: `OPC-${String(++diagIdx).padStart(3, "0")}`,
         severity,
@@ -3133,8 +3195,9 @@ button.accent {
         searchPhrase: extra?.searchPhrase,
         wordFixHint: extra?.wordFixHint,
         message,
-        fixApplied,
-        repaired: extra?.repaired ?? true,
+        fixApplied: repaired ? fixApplied : `Skipped (unchecked) — would apply: ${fixApplied}`,
+        repaired,
+        selectable: extra?.selectable ?? true,
         beforeSnippet,
         afterSnippet
       });
@@ -3153,15 +3216,34 @@ button.accent {
       if (!isXmlPart(partName))
         continue;
       originalXml.set(partName, decodeUtf8(bytes));
+      const beforeDiagLen = diagnostics.length;
       const parsed = parseAndRepairXml(bytes, partName, diagnostics);
       if (parsed.hadIssues) {
-        dirtyParts.add(partName);
+        let anyXmlApplied = false;
+        for (let di = beforeDiagLen;di < diagnostics.length; di++) {
+          const d = diagnostics[di];
+          if (d.layer === "xml" && d.part === partName) {
+            const applyXml = isRepairEnabled(filter, d.id, d.severity);
+            d.repaired = applyXml;
+            d.selectable = d.severity !== "info";
+            if (!applyXml) {
+              d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
+            } else {
+              anyXmlApplied = true;
+            }
+          }
+        }
+        if (anyXmlApplied) {
+          dirtyParts.add(partName);
+        }
       }
       if (parsed.root) {
         xmlDocs.set(partName, parsed.root);
       } else {
-        dirtyParts.add(partName);
-        pushDiag("critical", "ECMA-376 Part 2 §9.1", partName, `XML part '${partName}' contained no recoverable root element.`, "Part will be regenerated if core or removed if non-essential.");
+        const apply = canApply("critical");
+        if (apply)
+          dirtyParts.add(partName);
+        pushDiag("critical", "ECMA-376 Part 2 §9.1", partName, `XML part '${partName}' contained no recoverable root element.`, "Part will be regenerated if core or removed if non-essential.", undefined, undefined, { repaired: apply });
       }
     }
     let mainDocumentPath = "word/document.xml";
@@ -3224,23 +3306,33 @@ button.accent {
           let target = (el.attrs.get("Target") ?? "").trim();
           let targetMode = el.attrs.get("TargetMode")?.trim();
           if (!id) {
-            id = nextRelId(list);
-            relsMutated = true;
-            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${id}'.`);
+            const apply = canApply("error");
+            const genId = nextRelId(list);
+            if (apply) {
+              id = genId;
+              relsMutated = true;
+            }
+            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${genId}'.`, undefined, undefined, { repaired: apply });
           }
           if (seenIds.has(id)) {
+            const apply = canApply("critical");
             const newId = nextRelId(list);
-            renamedMap.set(id, newId);
-            relsMutated = true;
-            pushDiag("critical", "ECMA-376 Part 2 §9.3", rPath, `Duplicate Relationship Id '${id}' detected.`, `Reassigned duplicate to '${newId}'.`);
-            id = newId;
+            if (apply) {
+              renamedMap.set(id, newId);
+              relsMutated = true;
+              id = newId;
+            }
+            pushDiag("critical", "ECMA-376 Part 2 §9.3", rPath, `Duplicate Relationship Id '${id}' detected.`, `Reassigned duplicate to '${newId}'.`, undefined, undefined, { repaired: apply });
           }
           seenIds.add(id);
           if (!type) {
-            relsMutated = true;
-            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.");
-            removedSet.add(id);
-            continue;
+            const apply = canApply("error");
+            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.", undefined, undefined, { repaired: apply });
+            if (apply) {
+              relsMutated = true;
+              removedSet.add(id);
+              continue;
+            }
           }
           const isHyperlinkRel = type === REL_TYPES.hyperlink || /\/hyperlink$/i.test(type);
           const looksExternal = isLikelyExternalUri(target);
@@ -3251,52 +3343,69 @@ button.accent {
             const ctxLine = usage ? usage.linkText ? `Link text: "${usage.linkText}"${usage.paraSnippet && usage.paraSnippet !== usage.linkText ? ` — in: "${usage.paraSnippet}"` : ""}` : usage.paraSnippet ? `Paragraph text: "${usage.paraSnippet}"` : undefined : undefined;
             const hint = usage?.searchPhrase ? `In Word, press Ctrl/Cmd+F for "${usage.searchPhrase}" → right-click the link → Edit Hyperlink → fix the URL.` : `Check external hyperlink "${target}" in Word (right-click → Edit Hyperlink).`;
             if (targetMode !== "External") {
-              relsMutated = true;
-              pushDiag("critical", "ECMA-376 Part 2 §9.3.2.2", rPath, `External relationship '${id}' (Target='${target}') is missing TargetMode="External" (causes Word "unreadable content" error).`, `Added TargetMode="External" to relationship '${id}'.`, `<Relationship Id="${id}" Target="${target}"/>`, `<Relationship Id="${id}" Target="${target}" TargetMode="External"/>`, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint });
-              targetMode = "External";
+              const apply = canApply("critical");
+              pushDiag("critical", "ECMA-376 Part 2 §9.3.2.2", rPath, `External relationship '${id}' (Target='${target}') is missing TargetMode="External" (causes Word "unreadable content" error).`, `Added TargetMode="External" to relationship '${id}'.`, `<Relationship Id="${id}" Target="${target}"/>`, `<Relationship Id="${id}" Target="${target}" TargetMode="External"/>`, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply });
+              if (apply) {
+                relsMutated = true;
+                targetMode = "External";
+              }
             }
             if (!target) {
-              relsMutated = true;
-              pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `External relationship '${id}' has empty Target.`, "Removed broken relationship.", undefined, undefined, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint });
-              removedSet.add(id);
-              continue;
+              const apply = canApply("error");
+              pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `External relationship '${id}' has empty Target.`, "Removed broken relationship.", undefined, undefined, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply });
+              if (apply) {
+                relsMutated = true;
+                removedSet.add(id);
+                continue;
+              }
             }
             const sanitized = sanitizeExternalUri(target);
             if (sanitized.changed) {
-              relsMutated = true;
-              pushDiag("critical", "ECMA-376 Part 2 §9.3 / RFC 3986", rPath, `External relationship '${id}' contains invalid unescaped URI characters ('${target}').`, `Percent-encoded Target to '${sanitized.uri}'.`, target, sanitized.uri, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint });
-              target = sanitized.uri;
+              const apply = canApply("critical");
+              pushDiag("critical", "ECMA-376 Part 2 §9.3 / RFC 3986", rPath, `External relationship '${id}' contains invalid unescaped URI characters ('${target}').`, `Percent-encoded Target to '${sanitized.uri}'.`, target, sanitized.uri, { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply });
+              if (apply) {
+                relsMutated = true;
+                target = sanitized.uri;
+              }
             }
-            list.push({ id, type, target, targetMode: "External" });
+            list.push({ id, type, target, targetMode });
           } else {
             if (target.includes("\\")) {
+              const apply = canApply("error");
               const fixed = target.replace(/\\/g, "/");
-              relsMutated = true;
-              pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`);
-              target = fixed;
+              pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`, undefined, undefined, { repaired: apply });
+              if (apply) {
+                relsMutated = true;
+                target = fixed;
+              }
             }
             const resolved = resolveOpcTarget(rPath, target);
             const decodedResolved = safeDecodeOpcPath(resolved);
             if (!entries.has(resolved) && !entries.has(decodedResolved)) {
               const caseHit = lowerToActual.get(resolved.toLowerCase()) ?? lowerToActual.get(decodedResolved.toLowerCase());
               if (caseHit) {
+                const apply = canApply("warning");
                 const baseDir = owningDirFromRelsPath(rPath);
                 const fixedRel = baseDir && caseHit.startsWith(baseDir + "/") ? caseHit.slice(baseDir.length + 1) : `/${caseHit}`;
-                if (!criticalOnly) {
+                if (apply) {
                   relsMutated = true;
                   target = fixedRel;
                 }
-                pushDiag("warning", "ECMA-376 Part 2 §9.1.1", rPath, `Relationship '${id}' target '${target}' had case mismatch against package part '${caseHit}'.`, criticalOnly ? "Audit only in Critical-Only mode (no change applied)." : `Updated Target to '${fixedRel}'.`, undefined, undefined, { repaired: !criticalOnly });
+                pushDiag("warning", "ECMA-376 Part 2 §9.1.1", rPath, `Relationship '${id}' target '${target}' had case mismatch against package part '${caseHit}'.`, `Updated Target to '${fixedRel}'.`, undefined, undefined, { repaired: apply });
               } else {
+                const apply = canApply("critical");
                 const usage = getRelUsage(rPath, id);
-                relsMutated = true;
                 pushDiag("critical", "ECMA-376 Part 2 §9.3", rPath, `Dangling internal relationship '${id}' points to missing part '${resolved}' (Target='${target}').`, `Removed dangling relationship '${id}' and scheduled reference cleanup.`, undefined, undefined, {
                   location: usage?.location,
                   contextText: usage?.paraSnippet ? `Paragraph text: "${usage.paraSnippet}"` : undefined,
-                  searchPhrase: usage?.searchPhrase
+                  searchPhrase: usage?.searchPhrase,
+                  repaired: apply
                 });
-                removedSet.add(id);
-                continue;
+                if (apply) {
+                  relsMutated = true;
+                  removedSet.add(id);
+                  continue;
+                }
               }
             }
             list.push({ id, type, target });
@@ -3324,14 +3433,13 @@ button.accent {
     ];
     for (const op of optionalRootParts) {
       if (entries.has(op.path) && !rootRels.some((r) => safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", r.target)).toLowerCase() === op.path.toLowerCase())) {
-        if (!criticalOnly) {
-          const id = nextRelId(rootRels);
+        const apply = canApply("warning");
+        const id = nextRelId(rootRels);
+        if (apply) {
           rootRels.push({ id, type: op.type, target: op.path });
           dirtyParts.add("_rels/.rels");
-          pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
-        } else {
-          pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' is not linked from '_rels/.rels'.`, "Skipped in Critical-Only mode (safe — no metadata modified).", undefined, undefined, { repaired: false });
         }
+        pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' is not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`, undefined, undefined, { repaired: apply });
       }
     }
     const docRels = rels.get(docRelsPath) ?? [];
@@ -3351,14 +3459,13 @@ button.accent {
       if (entries.has(cand.path)) {
         const alreadyLinked = docRels.some((r) => !r.targetMode && safeDecodeOpcPath(resolveOpcTarget(docRelsPath, r.target)).toLowerCase() === cand.path.toLowerCase());
         if (!alreadyLinked) {
-          if (!criticalOnly) {
-            const id = nextRelId(docRels);
+          const apply = canApply("warning");
+          const id = nextRelId(docRels);
+          if (apply) {
             docRels.push({ id, type: cand.type, target: cand.relTarget });
             dirtyParts.add(docRelsPath);
-            pushDiag("warning", "ECMA-376 Part 2 §9.3", docRelsPath, `Part '${cand.path}' exists in archive but was unlinked from '${docRelsPath}'.`, `Added relationship ${id} -> '${cand.relTarget}'.`);
-          } else {
-            pushDiag("warning", "ECMA-376 Part 2 §9.3", docRelsPath, `Part '${cand.path}' exists in archive but is unlinked from '${docRelsPath}'.`, "Skipped in Critical-Only mode (safe).", undefined, undefined, { repaired: false });
           }
+          pushDiag("warning", "ECMA-376 Part 2 §9.3", docRelsPath, `Part '${cand.path}' exists in archive but is unlinked from '${docRelsPath}'.`, `Added relationship ${id} -> '${cand.relTarget}'.`, undefined, undefined, { repaired: apply });
         }
       }
     }
@@ -3388,9 +3495,12 @@ button.accent {
           const relPath = pn.slice(1);
           const decodedRelPath = safeDecodeOpcPath(relPath);
           if (!entries.has(relPath) && !entries.has(decodedRelPath) && !lowerToActual.has(relPath.toLowerCase()) && !lowerToActual.has(decodedRelPath.toLowerCase())) {
-            ctMutated = true;
-            pushDiag("warning", "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", `Stale <Override PartName="${pn}"> references a part not present in the archive.`, `Removed stale Override for '${pn}'.`);
-            continue;
+            const apply = canApply("warning");
+            pushDiag("warning", "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", `Stale <Override PartName="${pn}"> references a part not present in the archive.`, `Removed stale Override for '${pn}'.`, undefined, undefined, { repaired: apply });
+            if (apply) {
+              ctMutated = true;
+              continue;
+            }
           }
           ct.overrides.set(pn, mime);
         }
@@ -3409,10 +3519,13 @@ button.accent {
     }
     for (const ext of requiredExts) {
       if (!ct.defaults.has(ext)) {
+        const apply = !ctDoc || canApply("critical");
         const mime = DEFAULT_EXT_MIME[ext] ?? "application/octet-stream";
-        ct.defaults.set(ext, mime);
-        ctMutated = true;
-        pushDiag("error", "ECMA-376 Part 2 §10.1.2.2", "[Content_Types].xml", `Missing <Default Extension="${ext}"> content type mapping.`, `Added Default mapping '${ext}' -> '${mime}'.`);
+        if (apply) {
+          ct.defaults.set(ext, mime);
+          ctMutated = true;
+        }
+        pushDiag("critical", "ECMA-376 Part 2 §10.1.2.2", "[Content_Types].xml", `Missing <Default Extension="${ext}"> content type mapping (causes Word open failure).`, `Added Default mapping '${ext}' -> '${mime}'.`, undefined, undefined, { repaired: apply });
       }
     }
     const VALID_DOC_MAIN_MIMES = new Set([
@@ -3430,9 +3543,13 @@ button.accent {
           const existing = ct.overrides.get(pn);
           const isAllowedDocVariant = /^word\/document\.xml$/i.test(name) && existing !== undefined && VALID_DOC_MAIN_MIMES.has(existing);
           if (existing !== spec.contentType && !isAllowedDocVariant) {
-            ctMutated = true;
-            pushDiag(existing ? "warning" : "error", "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", existing ? `Override ContentType for '${pn}' was '${existing}', expected '${spec.contentType}'.` : `Missing required <Override> ContentType entry for '${pn}'.`, `Set Override '${pn}' -> '${spec.contentType}'.`);
-            ct.overrides.set(pn, spec.contentType);
+            const sev = existing ? "warning" : "critical";
+            const apply = !ctDoc || canApply(sev);
+            if (apply) {
+              ctMutated = true;
+              ct.overrides.set(pn, spec.contentType);
+            }
+            pushDiag(sev, "ECMA-376 Part 2 §10.1.2.3", "[Content_Types].xml", existing ? `Override ContentType for '${pn}' was '${existing}', expected '${spec.contentType}'.` : `Missing required <Override> ContentType entry for '${pn}'.`, `Set Override '${pn}' -> '${spec.contentType}'.`, undefined, undefined, { repaired: apply });
           }
           break;
         }
@@ -3734,7 +3851,17 @@ button.accent {
         browserRenderable: false
       };
     }
-    const headText = decodeUtf8(bytes.subarray(0, Math.min(512, bytes.length))).trimStart();
+    if (bytes.length >= 5 && bytes[0] === 37 && bytes[1] === 80 && bytes[2] === 68 && bytes[3] === 70 && bytes[4] === 45) {
+      return {
+        format: "pdf",
+        mime: "application/pdf",
+        width: 300,
+        height: 200,
+        valid: true,
+        browserRenderable: false
+      };
+    }
+    const headText = decodeUtf8(bytes.subarray(0, Math.min(2048, bytes.length))).trimStart();
     if (headText.startsWith("<svg") || headText.startsWith("<?xml") && headText.includes("<svg")) {
       const wm = /\bwidth=["'](\d+(?:\.\d+)?)/i.exec(headText);
       const hm = /\bheight=["'](\d+(?:\.\d+)?)/i.exec(headText);
@@ -3753,11 +3880,10 @@ button.accent {
     return {
       format: "unknown",
       mime: "application/octet-stream",
-      width: 0,
-      height: 0,
-      valid: false,
-      browserRenderable: false,
-      errorReason: "Unrecognized or corrupted binary media header."
+      width: 300,
+      height: 200,
+      valid: true,
+      browserRenderable: false
     };
   }
 
@@ -3971,11 +4097,18 @@ button.accent {
     }
     return null;
   }
-  function repairWordprocessingML(opc, entries, diagnostics, mode = "critical") {
-    const criticalOnly = mode === "critical";
+  function repairWordprocessingML(opc, entries, diagnostics, modeOrFilter = "critical") {
+    const filter = typeof modeOrFilter === "string" ? { mode: modeOrFilter } : modeOrFilter;
+    const criticalOnly = filter.mode === "critical";
     let wmlCounter = diagnostics.filter((d) => d.layer === "wml").length;
     let xrefCounter = diagnostics.filter((d) => d.layer === "crossref").length;
     let mediaCounter = diagnostics.filter((d) => d.layer === "media").length;
+    const peekId = (layer) => {
+      const prefix = layer === "wml" ? "WML" : layer === "crossref" ? "XREF" : "MED";
+      const num = layer === "wml" ? wmlCounter + 1 : layer === "crossref" ? xrefCounter + 1 : mediaCounter + 1;
+      return `${prefix}-${String(num).padStart(3, "0")}`;
+    };
+    const canApply = (layer, severity) => isRepairEnabled(filter, peekId(layer), severity);
     const markDirty = (part) => {
       opc.dirtyParts.add(part);
     };
@@ -3996,8 +4129,9 @@ button.accent {
         searchPhrase: ctx?.searchPhrase,
         wordFixHint: ctx?.wordFixHint,
         message,
-        fixApplied,
+        fixApplied: repaired ? fixApplied : fixApplied.startsWith("Skipped") || fixApplied.startsWith("Audit") ? fixApplied : `Skipped (unchecked) — would apply: ${fixApplied}`,
         repaired,
+        selectable: ctx?.selectable ?? severity !== "info",
         beforeSnippet,
         afterSnippet
       });
@@ -4026,6 +4160,7 @@ button.accent {
       }
       if (!outOfOrder || elemCount <= 1)
         return false;
+      const apply = canApply("wml", "error");
       const elems = [];
       for (let i = 0;i < chs.length; i++) {
         const c = chs[i];
@@ -4035,10 +4170,12 @@ button.accent {
       const before = elems.map((e) => e.name).join(", ");
       const indexed = elems.map((e, i) => ({ e, i, r: rankMap.get(e.ln) ?? fallbackRank }));
       indexed.sort((a, b) => a.r !== b.r ? a.r - b.r : a.i - b.i);
-      el.children = indexed.map((x) => x.e);
       const after = indexed.map((x) => x.e.name).join(", ");
-      pushDiag("error", "wml", rule, part, `<${el.name}> children violated ECMA-376 XSD <xsd:sequence> order.`, `Reordered <${el.name}> children to match canonical XSD sequence.`, before, after);
-      return true;
+      if (apply) {
+        el.children = indexed.map((x) => x.e);
+      }
+      pushDiag("error", "wml", rule, part, `<${el.name}> children violated ECMA-376 XSD <xsd:sequence> order.`, `Reordered <${el.name}> children to match canonical XSD sequence.`, before, after, apply);
+      return apply;
     };
     const repairBordersEl = (bdrContainer, part) => {
       if (criticalOnly || !bdrContainer)
@@ -4121,15 +4258,18 @@ button.accent {
       if (!/^word\/media\//i.test(partName))
         continue;
       const insp = inspectAndRepairMedia(bytes);
-      if (insp.repairedBytes && !criticalOnly) {
-        entries.set(partName, insp.repairedBytes);
-        pushDiag("error", "media", "Binary Image Forensics", partName, insp.repairNote, `Repaired binary image payload (${bytes.length} -> ${insp.repairedBytes.length} bytes).`);
-      } else if (insp.repairedBytes && criticalOnly) {
-        pushDiag("error", "media", "Binary Image Forensics", partName, insp.repairNote, "Audit only in Critical-Only mode (switch to Full Repair to patch truncated media).", undefined, undefined, false);
+      if (insp.repairedBytes) {
+        const apply = !criticalOnly && canApply("media", "error");
+        if (apply) {
+          entries.set(partName, insp.repairedBytes);
+        }
+        pushDiag("error", "media", "Binary Image Forensics", partName, insp.repairNote, `Repaired binary image payload (${bytes.length} -> ${insp.repairedBytes.length} bytes).`, undefined, undefined, apply);
       }
       if (!insp.valid) {
-        corruptMediaPaths.add(partName);
-        pushDiag("critical", "media", "Binary Image Forensics", partName, `Embedded media '${partName}' is corrupted or unreadable: ${insp.errorReason}`, "Marked media unreadable; referencing drawings will be safely replaced to prevent Word/PDF crashes.");
+        const apply = canApply("media", "critical");
+        if (apply)
+          corruptMediaPaths.add(partName);
+        pushDiag("critical", "media", "Binary Image Forensics", partName, `Embedded media '${partName}' is corrupted or unreadable: ${insp.errorReason}`, "Marked media unreadable; referencing drawings will be safely replaced to prevent Word/PDF crashes.", undefined, undefined, apply);
       } else {
         if (!criticalOnly && insp.format !== "unknown" && !extMatchesFormat(partName, insp.format)) {
           const pn = "/" + partName;
@@ -4197,8 +4337,10 @@ button.accent {
           if (!nextId)
             break;
           if (visited.has(nextId)) {
-            cur.children = cur.children.filter((c) => c !== bo);
-            pushDiag("critical", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Circular style inheritance detected: '${Array.from(visited).join(" -> ")} -> ${nextId}'.`, `Broke cycle by removing <w:basedOn w:val="${nextId}"/> from style '${getAttr(cur, "w:styleId")}'.`);
+            const apply = canApply("wml", "critical");
+            if (apply)
+              cur.children = cur.children.filter((c) => c !== bo);
+            pushDiag("critical", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Circular style inheritance detected: '${Array.from(visited).join(" -> ")} -> ${nextId}'.`, `Broke cycle by removing <w:basedOn w:val="${nextId}"/> from style '${getAttr(cur, "w:styleId")}'.`, undefined, undefined, apply);
             break;
           }
           visited.add(nextId);
@@ -4263,12 +4405,16 @@ button.accent {
         }
       }
       if (seenNumBeforeAbstract) {
-        numMutated = true;
-        pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "<w:abstractNum> element appeared after <w:num> (Word requires all abstractNum definitions before num definitions).", "Reordered numbering.xml so all <w:abstractNum> elements precede all <w:num> elements.");
+        const apply = canApply("wml", "critical");
+        if (apply)
+          numMutated = true;
+        pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "<w:abstractNum> element appeared after <w:num> (Word requires all abstractNum definitions before num definitions).", "Reordered numbering.xml so all <w:abstractNum> elements precede all <w:num> elements.", undefined, undefined, apply);
       }
       if (seenTrailingBeforeCore) {
-        numMutated = true;
-        pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "Trailing numbering element (e.g. <w:numIdMacAtCleanup>) appeared before <w:abstractNum>/<w:num>.", "Moved trailing numbering element(s) to the end of <w:numbering> per CT_Numbering XSD.");
+        const apply = canApply("wml", "critical");
+        if (apply)
+          numMutated = true;
+        pushDiag("critical", "wml", "ECMA-376 §17.9.17 (CT_Numbering)", "word/numbering.xml", "Trailing numbering element (e.g. <w:numIdMacAtCleanup>) appeared before <w:abstractNum>/<w:num>.", "Moved trailing numbering element(s) to the end of <w:numbering> per CT_Numbering XSD.", undefined, undefined, apply);
       }
       const validAbstractIds = new Set;
       const dedupAbstract = [];
@@ -4682,8 +4828,10 @@ button.accent {
             const tcElems = tc.children.filter((c) => c.kind === "element");
             const lastElem = tcElems[tcElems.length - 1];
             if (!lastElem || localName(lastElem.name) !== "p") {
-              tc.children.push(makeElement("w:p"));
-              pushDiag("critical", "wml", "ECMA-376 §17.4.66 (CT_Tc)", part, `Table cell in row ${rowIdx + 1} did not end with a <w:p> element (causes fatal Word "unreadable content" error).`, "Appended mandatory trailing <w:p/> inside <w:tc>.", `<w:tc>...${lastElem ? `<${lastElem.name}/>` : "(empty)"}</w:tc>`, `<w:tc>...<w:p/></w:tc>`);
+              const apply = canApply("wml", "critical");
+              if (apply)
+                tc.children.push(makeElement("w:p"));
+              pushDiag("critical", "wml", "ECMA-376 §17.4.66 (CT_Tc)", part, `Table cell in row ${rowIdx + 1} did not end with a <w:p> element (causes fatal Word "unreadable content" error).`, "Appended mandatory trailing <w:p/> inside <w:tc>.", `<w:tc>...${lastElem ? `<${lastElem.name}/>` : "(empty)"}</w:tc>`, `<w:tc>...<w:p/></w:tc>`, apply);
             }
           }
           if (rowCols > maxCols)
@@ -4856,9 +5004,14 @@ button.accent {
         return nextPicId++;
       };
       const sanitizeDrawingsInNode = (parent) => {
+        let mutated = false;
         const nextChildren = [];
         for (const ch of parent.children) {
           if (ch.kind !== "element") {
+            nextChildren.push(ch);
+            continue;
+          }
+          if (ch.ln === "Fallback") {
             nextChildren.push(ch);
             continue;
           }
@@ -4890,17 +5043,19 @@ button.accent {
               }
             }
             if (brokenReason) {
-              markDirty(part);
-              pushDiag("critical", "media", "ECMA-376 §20.1.8.13 (a:blip)", part, `<w:drawing> references broken figure (${brokenReason}).`, "Replaced broken <w:drawing> with descriptive placeholder text to prevent Word/PDF crash.");
-              nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
+              const apply = canApply("media", "critical");
+              pushDiag("critical", "media", "ECMA-376 §20.1.8.13 (a:blip)", part, `<w:drawing> references broken figure (${brokenReason}).`, "Replaced broken <w:drawing> with descriptive placeholder text to prevent Word/PDF crash.", undefined, undefined, apply);
+              if (apply) {
+                markDirty(part);
+                mutated = true;
+                nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
+                continue;
+              }
+              nextChildren.push(ch);
               continue;
             }
             for (const anchor of findAll(ch, "anchor")) {
               const requiredAnchorAttrs = [
-                ["distT", "0"],
-                ["distB", "0"],
-                ["distL", "114300"],
-                ["distR", "114300"],
                 ["simplePos", "0"],
                 ["relativeHeight", "251658240"],
                 ["behindDoc", "0"],
@@ -4910,20 +5065,30 @@ button.accent {
               ];
               const missingAttrs = [];
               for (const [k, defVal] of requiredAnchorAttrs) {
-                if (!anchor.attrs.has(k)) {
-                  anchor.attrs.set(k, defVal);
+                if (!anchor.attrs.has(k))
                   missingAttrs.push(`${k}="${defVal}"`);
-                }
               }
               if (missingAttrs.length > 0) {
-                pushDiag("critical", "media", "ECMA-376 §20.4.2.3 (wp:anchor)", part, `Floating figure <wp:anchor> was missing required ECMA-376 attribute(s): ${missingAttrs.join(", ")} (causes Word "unreadable content" error).`, "Populated canonical defaults for all missing <wp:anchor> attributes.");
+                const apply = canApply("media", "critical");
+                if (apply) {
+                  for (const [k, defVal] of requiredAnchorAttrs) {
+                    if (!anchor.attrs.has(k))
+                      anchor.attrs.set(k, defVal);
+                  }
+                  markDirty(part);
+                }
+                pushDiag("critical", "media", "ECMA-376 §20.4.2.3 (wp:anchor)", part, `Floating figure <wp:anchor> was missing required ECMA-376 attribute(s): ${missingAttrs.join(", ")} (causes Word "unreadable content" error).`, "Populated canonical defaults for missing required <wp:anchor> attributes.", undefined, undefined, apply);
               }
               if (!criticalOnly) {
                 for (const posOff of findAll(anchor, "posOffset")) {
                   const rawOff = parseInt(getTextContent(posOff).trim(), 10);
                   if (!Number.isNaN(rawOff) && (rawOff < -914400 || rawOff > maxContentCxEmu * 2)) {
-                    posOff.children = [makeText("0")];
-                    pushDiag("warning", "media", "ECMA-376 §20.4.2.12 (wp:posOffset)", part, `Floating figure <wp:posOffset> was far off-page (${rawOff} EMU).`, "Reset off-page coordinate to 0 EMU so figure is visible.");
+                    const apply = canApply("media", "warning");
+                    if (apply) {
+                      posOff.children = [makeText("0")];
+                      markDirty(part);
+                    }
+                    pushDiag("warning", "media", "ECMA-376 §20.4.2.12 (wp:posOffset)", part, `Floating figure <wp:posOffset> was far off-page (${rawOff} EMU).`, "Reset off-page coordinate to 0 EMU so figure is visible.", undefined, undefined, apply);
                   }
                 }
               }
@@ -4932,9 +5097,13 @@ button.accent {
               const rawId = getAttr(docPr, "id") ?? "";
               const numId = parseInt(rawId, 10);
               if (!/^\d+$/.test(rawId) || numId <= 0 || usedDocPrIds.has(numId)) {
+                const apply = canApply("media", "critical");
                 const assigned = allocDocPrId();
-                docPr.attrs.set("id", String(assigned));
-                pushDiag("critical", "media", "ECMA-376 §20.4.2.5 (wp:docPr)", part, `Duplicate or invalid DrawingML <wp:docPr id="${rawId}"/> (triggers Word "unreadable content" error).`, `Reassigned unique positive integer id="${assigned}".`, `<wp:docPr id="${rawId}"/>`, `<wp:docPr id="${assigned}"/>`);
+                if (apply) {
+                  docPr.attrs.set("id", String(assigned));
+                  markDirty(part);
+                }
+                pushDiag("critical", "media", "ECMA-376 §20.4.2.5 (wp:docPr)", part, `Duplicate or invalid DrawingML <wp:docPr id="${rawId}"/> (triggers Word "unreadable content" error).`, `Reassigned unique positive integer id="${assigned}".`, `<wp:docPr id="${rawId}"/>`, `<wp:docPr id="${assigned}"/>`, apply);
               } else {
                 usedDocPrIds.add(numId);
               }
@@ -5014,7 +5183,8 @@ button.accent {
             nextChildren.push(ch);
           }
         }
-        parent.children = nextChildren;
+        if (mutated)
+          parent.children = nextChildren;
       };
       if (hasDrawings) {
         sanitizeDrawingsInNode(doc);
@@ -5698,23 +5868,31 @@ button.accent {
                 }
               }
               if (isLikelyExternalUri(displayText)) {
+                const apply = canApply("crossref", "critical");
                 const sanitized = sanitizeExternalUri(displayText);
                 const newId = nextRelId(partRels);
-                const newRel = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
-                partRels.push(newRel);
-                relById.set(newId, newRel);
-                markDirty(relsPathForPart(part));
-                ch.attrs.set("r:id", newId);
-                pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> pointed to a missing relationship, but its display text is URL '${displayText}'.`, `Synthesized External relationship ${newId} -> '${sanitized.uri}' and rebound hyperlink.`, undefined, undefined, true, hlCtx);
-                hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired", note: "Recovered URL from display text" });
+                if (apply) {
+                  const newRel = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
+                  partRels.push(newRel);
+                  relById.set(newId, newRel);
+                  markDirty(relsPathForPart(part));
+                  ch.attrs.set("r:id", newId);
+                }
+                pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> pointed to a missing relationship, but its display text is URL '${displayText}'.`, `Synthesized External relationship ${newId} -> '${sanitized.uri}' and rebound hyperlink.`, undefined, undefined, apply, hlCtx);
+                hyperlinks.push({ part, kind: "external", rId: apply ? newId : rid, target: apply ? sanitized.uri : `<missing:${rid}>`, displayText, status: apply ? "repaired" : "unwrapped", note: apply ? "Recovered URL from display text" : "Skipped (unchecked)" });
                 keepIfMutated(ch);
                 continue;
               }
-              pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> ('${displayText.slice(0, 40)}') references nonexistent relationship '${rid}' (causes Word corruption error).`, "Unwrapped dead <w:hyperlink> element while preserving all formatted runs.", undefined, undefined, true, hlCtx);
-              hyperlinks.push({ part, kind: "external", rId: rid, target: `<missing:${rid}>`, displayText, status: "unwrapped", note: "Dangling r:id removed" });
-              const arr = ensureNext(i);
-              for (let k = 0;k < ch.children.length; k++)
-                arr.push(ch.children[k]);
+              const applyUnwrap = canApply("crossref", "critical");
+              pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> ('${displayText.slice(0, 40)}') references nonexistent relationship '${rid}' (causes Word corruption error).`, "Unwrapped dead <w:hyperlink> element while preserving all formatted runs.", undefined, undefined, applyUnwrap, hlCtx);
+              hyperlinks.push({ part, kind: "external", rId: rid, target: `<missing:${rid}>`, displayText, status: "unwrapped", note: applyUnwrap ? "Dangling r:id removed" : "Skipped (unchecked)" });
+              if (applyUnwrap) {
+                const arr = ensureNext(i);
+                for (let k = 0;k < ch.children.length; k++)
+                  arr.push(ch.children[k]);
+              } else {
+                keepIfMutated(ch);
+              }
               continue;
             }
             if (anchor) {
@@ -6018,13 +6196,16 @@ button.accent {
             searchPhrase,
             wordFixHint: searchPhrase ? `In Word, press Ctrl/Cmd+F for "${searchPhrase}", press Alt+F9 (Option+F9 on Mac) to show field codes, and delete or re-insert the broken { ${instrStr.slice(0, 40) || "field"} }.` : `In Word, press Alt+F9 (Option+F9 on Mac) and search for "${instrStr.slice(0, 40)}" to locate and re-insert this broken field.`
           };
-          if (unclosed.separateIdx < 0) {
-            unclosed.separateIdx = targetCont.children.length;
-            targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+          const applyClose = canApply("crossref", "critical");
+          if (applyClose) {
+            if (unclosed.separateIdx < 0) {
+              unclosed.separateIdx = targetCont.children.length;
+              targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+            }
+            targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
           }
-          targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
-          pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, `Unclosed complex field${instrStr ? ` '{ ${instrStr.slice(0, 60)} }'` : ""} (<w:fldChar w:fldCharType="begin"/> missing closing end).`, criticalOnly ? "Minimally appended closing <w:fldChar end/> without altering surrounding formatting or text." : "Inserted missing field separate/end markers and evaluated field value.", instrStr ? `{ ${instrStr.slice(0, 80)} ... (unclosed)` : undefined, instrStr ? `{ ${instrStr.slice(0, 80)} } (closed)` : undefined, true, fieldCtx);
-          if (!criticalOnly) {
+          pushDiag("critical", "crossref", "ECMA-376 §17.16.18 (w:fldChar)", part, `Unclosed complex field${instrStr ? ` '{ ${instrStr.slice(0, 60)} }'` : ""} (<w:fldChar w:fldCharType="begin"/> missing closing end).`, criticalOnly ? "Minimally appended closing <w:fldChar end/> without altering surrounding formatting or text." : "Inserted missing field separate/end markers and evaluated field value.", instrStr ? `{ ${instrStr.slice(0, 80)} ... (unclosed)` : undefined, instrStr ? `{ ${instrStr.slice(0, 80)} } (closed)` : undefined, applyClose, fieldCtx);
+          if (applyClose && !criticalOnly) {
             evaluateAndRepairField(unclosed, targetCont.children, part, unclosed.openParaOrder, coreMeta, resolveReferenceTarget, hyperlinks, crossRefs, pushDiag, markDirty);
           }
         }
@@ -10371,21 +10552,56 @@ ${xrefOffset}
   }
 
   // src/engine.ts
-  async function diagnoseAndRepairDocx(inputBytes, filename = "document.docx", options = {}) {
-    const mode = options.mode ?? "critical";
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  function toIdSet(ids) {
+    if (!ids)
+      return;
+    return ids instanceof Set ? ids : new Set(ids);
+  }
+  function sameOptionalSet(a, b) {
+    if (a === b)
+      return true;
+    if (!a || !b || a.size !== b.size)
+      return false;
+    for (const id of a) {
+      if (!b.has(id))
+        return false;
+    }
+    return true;
+  }
+  async function runCoreStages(inputBytes, filter) {
     const diagnostics = [];
     const zipEntries = await parseAndSalvageZip(inputBytes, diagnostics);
+    for (const d of diagnostics) {
+      if (d.layer === "zip") {
+        d.selectable = d.repaired && d.severity !== "info";
+        if (filter.enabledIds && d.selectable) {
+          d.repaired = filter.enabledIds.has(d.id);
+        }
+      }
+    }
     const entries = new Map;
     for (const [name, info] of zipEntries.entries()) {
       entries.set(name, info.data);
     }
-    const opc = repairOpcPackage(entries, diagnostics, mode);
-    const wml = repairWordprocessingML(opc, entries, diagnostics, mode);
-    const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
+    const opc = repairOpcPackage(entries, diagnostics, filter);
+    const wml = repairWordprocessingML(opc, entries, diagnostics, filter);
+    return { diagnostics, entries, opc, wml };
+  }
+  async function diagnoseAndRepairDocx(inputBytes, filename = "document.docx", options = {}) {
+    const mode = options.mode ?? "critical";
+    const docxIds = toIdSet(options.docxRepairIds);
+    const pdfIds = toIdSet(options.pdfRepairIds) ?? docxIds;
+    const docxFilter = { mode, enabledIds: docxIds };
+    const pdfFilter = { mode, enabledIds: pdfIds };
+    const sameFilters = sameOptionalSet(docxIds, pdfIds);
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const passA = await runCoreStages(inputBytes, docxFilter);
+    const { opc, wml, entries, diagnostics } = passA;
+    const passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
+    const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
     const pdfResult = await generateNativePdf(model);
     const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
-    if (mode === "full" && mainDoc && pdfResult.bookmarkPages.size > 0) {
+    if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
       for (const fs of findAll(mainDoc, "fldSimple")) {
         const instr = (getAttr(fs, "w:instr") ?? "").trim();
         const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
@@ -10490,7 +10706,25 @@ ${xrefOffset}
       repairedXml.set("[Content_Types].xml", ctXml);
       finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
     }
-    const fixedDocxBytes = await buildCanonicalZip(finalEntries);
+    const modifiedDocxParts = Array.from(opc.dirtyParts).sort();
+    const anyZipApplied = diagnostics.some((d) => d.layer === "zip" && d.repaired);
+    const fixedDocxBytes = docxIds !== undefined && docxIds.size === 0 && modifiedDocxParts.length === 0 && !anyZipApplied ? new Uint8Array(inputBytes) : await buildCanonicalZip(finalEntries);
+    const pdfDiagById = new Map;
+    for (const d of passB.diagnostics)
+      pdfDiagById.set(d.id, d);
+    const appliedDocxIds = [];
+    const appliedPdfIds = [];
+    for (const d of diagnostics) {
+      const dPdf = pdfDiagById.get(d.id);
+      d.appliedToDocx = d.repaired;
+      d.appliedToPdf = dPdf ? dPdf.repaired : d.repaired;
+      if (d.selectable === undefined)
+        d.selectable = d.severity !== "info";
+      if (d.appliedToDocx)
+        appliedDocxIds.push(d.id);
+      if (d.appliedToPdf)
+        appliedPdfIds.push(d.id);
+    }
     const renderedHtml = renderDocModelToHtml(model, {
       bookmarkPages: pdfResult.bookmarkPages,
       totalPages: pdfResult.pageCount
@@ -10504,7 +10738,10 @@ ${xrefOffset}
       part: filename.replace(/\.docx$/i, "") + ".pdf",
       message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
       fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
-      repaired: true
+      repaired: true,
+      selectable: false,
+      appliedToDocx: false,
+      appliedToPdf: true
     });
     const bySeverity = { critical: 0, error: 0, warning: 0, info: 0 };
     let repairedCount = 0;
@@ -10551,6 +10788,9 @@ ${xrefOffset}
       filename,
       mode,
       diagnostics,
+      modifiedDocxParts,
+      appliedDocxIds,
+      appliedPdfIds,
       bookmarks: wml.bookmarks,
       hyperlinks: wml.hyperlinks,
       crossRefs: wml.crossRefs,
@@ -10852,6 +11092,9 @@ ${xrefOffset}
     lastBytes: null,
     lastFilename: null,
     repairMode: "critical",
+    selectedDocxIds: new Set,
+    selectedPdfIds: new Set,
+    usingCustomSelection: false,
     busy: false,
     error: null,
     activeTab: "preview",
@@ -10911,12 +11154,20 @@ $2$3`);
     state.repairMode = mode;
     state.lastBytes = bytes;
     state.lastFilename = filename;
+    const hasExplicitIds = Boolean(options?.docxRepairIds || options?.pdfRepairIds);
+    state.usingCustomSelection = hasExplicitIds;
     state.busy = true;
     state.error = null;
     render();
     try {
-      const res = await diagnoseAndRepairDocx(bytes, filename, { mode });
+      const res = await diagnoseAndRepairDocx(bytes, filename, {
+        mode,
+        docxRepairIds: options?.docxRepairIds,
+        pdfRepairIds: options?.pdfRepairIds
+      });
       state.result = res;
+      state.selectedDocxIds = new Set(res.appliedDocxIds);
+      state.selectedPdfIds = new Set(res.appliedPdfIds);
       state.selectedPart = res.repairedXml.has("word/document.xml") ? "word/document.xml" : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
       return res;
     } catch (err) {
@@ -10926,6 +11177,21 @@ $2$3`);
       state.busy = false;
       render();
     }
+  }
+  async function applyCustomSelection(nextDocxIds, nextPdfIds, toast) {
+    if (!state.lastBytes || !state.lastFilename)
+      return null;
+    state.selectedDocxIds = new Set(nextDocxIds);
+    state.selectedPdfIds = new Set(nextPdfIds);
+    state.usingCustomSelection = true;
+    const res = await processBytes(state.lastBytes, state.lastFilename, {
+      mode: state.repairMode,
+      docxRepairIds: state.selectedDocxIds,
+      pdfRepairIds: state.selectedPdfIds
+    });
+    if (toast)
+      showToast(toast);
+    return res;
   }
   async function openFile(file) {
     const buf = await file.arrayBuffer();
@@ -11006,19 +11272,23 @@ $2$3`);
   }
   function renderSummaryBar(r) {
     const s = r.stats;
-    const modeLabel = r.mode === "critical" ? "Critical-Only (Safe · formatting untouched)" : "Full Repair";
+    const docxCount = r.appliedDocxIds.length;
+    const pdfCount = r.appliedPdfIds.length;
+    const partsNote = r.modifiedDocxParts.length === 0 ? "0 .docx parts modified (100% original)" : `${r.modifiedDocxParts.length} .docx part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified`;
+    const modeLabel = state.usingCustomSelection ? "Custom Selection" : r.mode === "critical" ? "Critical-Only (Safe)" : "Full Repair";
     return `
   <section class="summary-bar">
     <div class="file-meta">
       <span class="file-name">${esc(r.filename)}</span>
-      <span class="pill ${r.mode === "critical" ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
-      <span class="pill pill-ok">✓ ${s.repairedCount} repaired</span>
+      <span class="pill ${r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
+      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} (${partsNote})</span>
+      <span class="pill pill-info">.pdf: ${pdfCount} fix${pdfCount === 1 ? "" : "es"}</span>
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
-      <span class="pill pill-neutral">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.tableCount} tbl · ${s.hyperlinkCount} links · ${s.crossRefCount} xrefs · ${s.bookmarkCount} bms</span>
+      <button type="button" class="btn-mini" id="btnPickRepairs">Pick &amp; Choose Repairs</button>
     </div>
-    <span class="elapsed-meta">Repaired + PDF in ${s.elapsedMs} ms</span>
+    <span class="elapsed-meta">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.elapsedMs} ms</span>
   </section>`;
   }
   function renderTabsBar(r) {
@@ -11077,8 +11347,25 @@ $2$3`);
     });
     const sevBtn = (s, label) => `<button data-active="${state.filterSeverity === s ? "true" : "false"}" data-fsev="${s}">${label}</button>`;
     const layBtn = (l, label) => `<button data-active="${state.filterLayer === l ? "true" : "false"}" data-flay="${l}">${label}</button>`;
+    const modPartsLabel = r.modifiedDocxParts.length === 0 ? "0 parts modified — exported .docx is 100% byte-for-byte original" : `Exported .docx modifies only: ${r.modifiedDocxParts.join(", ")} (all other parts copied byte-for-byte)`;
     return `
   <div class="panel-container">
+    <div class="selection-bar">
+      <div class="selection-group">
+        <span class="filter-label">Apply to .docx (${r.appliedDocxIds.length}):</span>
+        <button type="button" class="btn-mini" data-preset="docx-none">None (0)</button>
+        <button type="button" class="btn-mini" data-preset="docx-critical">Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="docx-all">All</button>
+      </div>
+      <div class="selection-group">
+        <span class="filter-label">Apply to .pdf (${r.appliedPdfIds.length}):</span>
+        <button type="button" class="btn-mini" data-preset="pdf-sync">Match .docx</button>
+        <button type="button" class="btn-mini" data-preset="pdf-none">None (0)</button>
+        <button type="button" class="btn-mini" data-preset="pdf-critical">Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="pdf-all">All</button>
+      </div>
+      <div class="selection-parts mono">${esc(modPartsLabel)}</div>
+    </div>
     <div class="filter-row">
       <span class="filter-label">Severity:</span>
       ${sevBtn("all", "All")}
@@ -11099,17 +11386,29 @@ $2$3`);
     <table class="diag-table">
       <thead>
         <tr>
+          <th class="col-check" title="Apply this repair to Export Fixed .docx">.docx</th>
+          <th class="col-check" title="Apply this repair to Preview &amp; Export Fixed .pdf">.pdf</th>
           <th>ID</th>
           <th>Severity</th>
           <th>Layer / Part</th>
-          <th>ECMA-376 Rule &amp; Issue</th>
-          <th>Autonomous Repair Applied</th>
+          <th>Where in Word &amp; Issue</th>
+          <th>Repair Status</th>
         </tr>
       </thead>
       <tbody>
-        ${filtered.map((d) => `
-          <tr>
-            <td class="mono">${esc(d.id)}</td>
+        ${filtered.map((d) => {
+      const canToggle = d.selectable !== false && d.layer !== "pdf" && d.severity !== "info";
+      const inDocx = Boolean(d.appliedToDocx);
+      const inPdf = Boolean(d.appliedToPdf);
+      return `
+          <tr class="${!inDocx && !inPdf && canToggle ? "diag-row-skipped" : ""}">
+            <td class="col-check">
+              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .docx" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
+            </td>
+            <td class="col-check">
+              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .pdf" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
+            </td>
+            <td class="mono" style="white-space:nowrap">${esc(d.id)}</td>
             <td>${severityPill(d.severity)}</td>
             <td>
               <span class="pill pill-neutral">${esc(d.layer.toUpperCase())}</span>
@@ -11127,11 +11426,16 @@ $2$3`);
               ${d.beforeSnippet ? `<div class="snippet">Before: ${esc(d.beforeSnippet)}</div>` : ""}
             </td>
             <td>
-              <div><span class="pill ${d.repaired ? "pill-ok" : "pill-warn"}">${d.repaired ? "Repaired" : "Reported"}</span></div>
+              <div class="status-pills">
+                ${inDocx ? `<span class="pill pill-ok">.docx ✓</span>` : canToggle ? `<span class="pill pill-neutral">.docx off</span>` : ""}
+                ${inPdf ? `<span class="pill pill-info">.pdf ✓</span>` : canToggle ? `<span class="pill pill-neutral">.pdf off</span>` : ""}
+                ${!canToggle ? `<span class="pill pill-info">Info</span>` : ""}
+              </div>
               <div style="margin-top:4px">${esc(d.fixApplied)}</div>
               ${d.afterSnippet ? `<div class="snippet">After: ${esc(d.afterSnippet)}</div>` : ""}
             </td>
-          </tr>`).join("")}
+          </tr>`;
+    }).join("")}
       </tbody>
     </table>
   </div>`;
@@ -11255,12 +11559,63 @@ $2$3`);
     bindEvents();
   }
   function bindEvents() {
+    document.getElementById("btnPickRepairs")?.addEventListener("click", () => {
+      state.activeTab = "diagnostics";
+      render();
+    });
+    document.querySelectorAll("[data-toggle-docx]").forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        const id = chk.dataset.toggleDocx;
+        const nextDocx = new Set(state.selectedDocxIds);
+        if (chk.checked)
+          nextDocx.add(id);
+        else
+          nextDocx.delete(id);
+        await applyCustomSelection(nextDocx, state.selectedPdfIds, `${chk.checked ? "Enabled" : "Disabled"} ${id} for .docx`);
+      });
+    });
+    document.querySelectorAll("[data-toggle-pdf]").forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        const id = chk.dataset.togglePdf;
+        const nextPdf = new Set(state.selectedPdfIds);
+        if (chk.checked)
+          nextPdf.add(id);
+        else
+          nextPdf.delete(id);
+        await applyCustomSelection(state.selectedDocxIds, nextPdf, `${chk.checked ? "Enabled" : "Disabled"} ${id} for .pdf`);
+      });
+    });
+    document.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.result)
+          return;
+        const preset = btn.dataset.preset;
+        const selectable = state.result.diagnostics.filter((d) => d.selectable !== false && d.layer !== "pdf" && d.severity !== "info");
+        const allIds = new Set(selectable.map((d) => d.id));
+        const critIds = new Set(selectable.filter((d) => d.severity === "critical").map((d) => d.id));
+        if (preset === "docx-none")
+          await applyCustomSelection(new Set, state.selectedPdfIds, ".docx: 0 repairs selected (original bytes)");
+        else if (preset === "docx-critical")
+          await applyCustomSelection(critIds, state.selectedPdfIds, `.docx: ${critIds.size} critical repair(s) selected`);
+        else if (preset === "docx-all")
+          await applyCustomSelection(allIds, state.selectedPdfIds, `.docx: all ${allIds.size} repair(s) selected`);
+        else if (preset === "pdf-sync")
+          await applyCustomSelection(state.selectedDocxIds, new Set(state.selectedDocxIds), ".pdf selection matched to .docx");
+        else if (preset === "pdf-none")
+          await applyCustomSelection(state.selectedDocxIds, new Set, ".pdf: 0 repairs selected");
+        else if (preset === "pdf-critical")
+          await applyCustomSelection(state.selectedDocxIds, critIds, `.pdf: ${critIds.size} critical repair(s) selected`);
+        else if (preset === "pdf-all")
+          await applyCustomSelection(state.selectedDocxIds, allIds, `.pdf: all ${allIds.size} repair(s) selected`);
+      });
+    });
     document.querySelectorAll("[data-mode]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const nextMode = btn.dataset.mode;
-        if (nextMode === state.repairMode)
+        if (nextMode === state.repairMode && !state.usingCustomSelection)
           return;
         state.repairMode = nextMode;
+        state.usingCustomSelection = false;
         if (state.lastBytes && state.lastFilename) {
           await processBytes(state.lastBytes, state.lastFilename, { mode: nextMode });
           showToast(nextMode === "critical" ? "Switched to Critical-Only (Safe) mode" : "Switched to Full Repair mode");

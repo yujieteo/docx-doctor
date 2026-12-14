@@ -1,4 +1,15 @@
-import type { ContentTypes, Diagnostic, Relationship, RepairMode } from "./types";
+import type { ContentTypes, Diagnostic, Relationship, RepairMode, Severity } from "./types";
+
+export interface RepairFilter {
+  mode: RepairMode;
+  enabledIds?: ReadonlySet<string>;
+}
+
+export function isRepairEnabled(filter: RepairFilter, diagId: string, severity: Severity): boolean {
+  if (filter.enabledIds) return filter.enabledIds.has(diagId);
+  if (filter.mode === "critical") return severity === "critical";
+  return true;
+}
 import {
   childElements,
   firstChild,
@@ -405,10 +416,14 @@ function buildRelUsageIndex(ownerDoc: XmlElement, ownerPart: string): Map<string
 export function repairOpcPackage(
   entries: Map<string, Uint8Array>,
   diagnostics: Diagnostic[],
-  mode: RepairMode = "critical",
+  modeOrFilter: RepairMode | RepairFilter = "critical",
 ): OpcRepairOutput {
-  const criticalOnly = mode === "critical";
+  const filter: RepairFilter =
+    typeof modeOrFilter === "string" ? { mode: modeOrFilter } : modeOrFilter;
   let diagIdx = diagnostics.filter((d) => d.layer === "opc").length;
+  const peekId = () => `OPC-${String(diagIdx + 1).padStart(3, "0")}`;
+  const canApply = (severity: Severity): boolean => isRepairEnabled(filter, peekId(), severity);
+
   const pushDiag = (
     severity: Diagnostic["severity"],
     rule: string,
@@ -417,8 +432,9 @@ export function repairOpcPackage(
     fixApplied: string,
     beforeSnippet?: string,
     afterSnippet?: string,
-    extra?: { location?: string; contextText?: string; searchPhrase?: string; wordFixHint?: string; repaired?: boolean },
+    extra?: { location?: string; contextText?: string; searchPhrase?: string; wordFixHint?: string; repaired?: boolean; selectable?: boolean },
   ) => {
+    const repaired = extra?.repaired ?? true;
     diagnostics.push({
       id: `OPC-${String(++diagIdx).padStart(3, "0")}`,
       severity,
@@ -430,8 +446,9 @@ export function repairOpcPackage(
       searchPhrase: extra?.searchPhrase,
       wordFixHint: extra?.wordFixHint,
       message,
-      fixApplied,
-      repaired: extra?.repaired ?? true,
+      fixApplied: repaired ? fixApplied : `Skipped (unchecked) — would apply: ${fixApplied}`,
+      repaired,
+      selectable: extra?.selectable ?? true,
       beforeSnippet,
       afterSnippet,
     });
@@ -454,20 +471,41 @@ export function repairOpcPackage(
   for (const [partName, bytes] of entries.entries()) {
     if (!isXmlPart(partName)) continue;
     originalXml.set(partName, decodeUtf8(bytes));
+    const beforeDiagLen = diagnostics.length;
     const parsed = parseAndRepairXml(bytes, partName, diagnostics);
     if (parsed.hadIssues) {
-      dirtyParts.add(partName);
+      let anyXmlApplied = false;
+      for (let di = beforeDiagLen; di < diagnostics.length; di++) {
+        const d = diagnostics[di];
+        if (d.layer === "xml" && d.part === partName) {
+          const applyXml = isRepairEnabled(filter, d.id, d.severity);
+          d.repaired = applyXml;
+          d.selectable = d.severity !== "info";
+          if (!applyXml) {
+            d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
+          } else {
+            anyXmlApplied = true;
+          }
+        }
+      }
+      if (anyXmlApplied) {
+        dirtyParts.add(partName);
+      }
     }
     if (parsed.root) {
       xmlDocs.set(partName, parsed.root);
     } else {
-      dirtyParts.add(partName);
+      const apply = canApply("critical");
+      if (apply) dirtyParts.add(partName);
       pushDiag(
         "critical",
         "ECMA-376 Part 2 §9.1",
         partName,
         `XML part '${partName}' contained no recoverable root element.`,
         "Part will be regenerated if core or removed if non-essential.",
+        undefined,
+        undefined,
+        { repaired: apply },
       );
     }
   }
@@ -556,30 +594,43 @@ export function repairOpcPackage(
         let targetMode = el.attrs.get("TargetMode")?.trim() as "External" | "Internal" | undefined;
 
         if (!id) {
-          id = nextRelId(list);
-          relsMutated = true;
-          pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${id}'.`);
+          const apply = canApply("error");
+          const genId = nextRelId(list);
+          if (apply) {
+            id = genId;
+            relsMutated = true;
+          }
+          pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, "Relationship missing Id attribute.", `Assigned generated Id '${genId}'.`, undefined, undefined, { repaired: apply });
         }
         if (seenIds.has(id)) {
+          const apply = canApply("critical");
           const newId = nextRelId(list);
-          renamedMap.set(id, newId);
-          relsMutated = true;
+          if (apply) {
+            renamedMap.set(id, newId);
+            relsMutated = true;
+            id = newId;
+          }
           pushDiag(
             "critical",
             "ECMA-376 Part 2 §9.3",
             rPath,
             `Duplicate Relationship Id '${id}' detected.`,
             `Reassigned duplicate to '${newId}'.`,
+            undefined,
+            undefined,
+            { repaired: apply },
           );
-          id = newId;
         }
         seenIds.add(id);
 
         if (!type) {
-          relsMutated = true;
-          pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.");
-          removedSet.add(id);
-          continue;
+          const apply = canApply("error");
+          pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Relationship '${id}' is missing required Type URI.`, "Removed malformed relationship.", undefined, undefined, { repaired: apply });
+          if (apply) {
+            relsMutated = true;
+            removedSet.add(id);
+            continue;
+          }
         }
 
         const isHyperlinkRel = type === REL_TYPES.hyperlink || /\/hyperlink$/i.test(type);
@@ -601,7 +652,7 @@ export function repairOpcPackage(
             : `Check external hyperlink "${target}" in Word (right-click → Edit Hyperlink).`;
 
           if (targetMode !== "External") {
-            relsMutated = true;
+            const apply = canApply("critical");
             pushDiag(
               "critical",
               "ECMA-376 Part 2 §9.3.2.2",
@@ -610,12 +661,15 @@ export function repairOpcPackage(
               `Added TargetMode="External" to relationship '${id}'.`,
               `<Relationship Id="${id}" Target="${target}"/>`,
               `<Relationship Id="${id}" Target="${target}" TargetMode="External"/>`,
-              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply },
             );
-            targetMode = "External";
+            if (apply) {
+              relsMutated = true;
+              targetMode = "External";
+            }
           }
           if (!target) {
-            relsMutated = true;
+            const apply = canApply("error");
             pushDiag(
               "error",
               "ECMA-376 Part 2 §9.3",
@@ -624,14 +678,17 @@ export function repairOpcPackage(
               "Removed broken relationship.",
               undefined,
               undefined,
-              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply },
             );
-            removedSet.add(id);
-            continue;
+            if (apply) {
+              relsMutated = true;
+              removedSet.add(id);
+              continue;
+            }
           }
           const sanitized = sanitizeExternalUri(target);
           if (sanitized.changed) {
-            relsMutated = true;
+            const apply = canApply("critical");
             pushDiag(
               "critical",
               "ECMA-376 Part 2 §9.3 / RFC 3986",
@@ -640,27 +697,34 @@ export function repairOpcPackage(
               `Percent-encoded Target to '${sanitized.uri}'.`,
               target,
               sanitized.uri,
-              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint },
+              { location: usage?.location, contextText: ctxLine, searchPhrase: usage?.searchPhrase, wordFixHint: hint, repaired: apply },
             );
-            target = sanitized.uri;
+            if (apply) {
+              relsMutated = true;
+              target = sanitized.uri;
+            }
           }
-          list.push({ id, type, target, targetMode: "External" });
+          list.push({ id, type, target, targetMode });
         } else {
           // Internal relationship (handle percent-encoded OPC targets like media/Figure%201.png!)
           if (target.includes("\\")) {
+            const apply = canApply("error");
             const fixed = target.replace(/\\/g, "/");
-            relsMutated = true;
-            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`);
-            target = fixed;
+            pushDiag("error", "ECMA-376 Part 2 §9.3", rPath, `Internal relationship '${id}' uses Windows backslashes ('${target}').`, `Normalized Target to '${fixed}'.`, undefined, undefined, { repaired: apply });
+            if (apply) {
+              relsMutated = true;
+              target = fixed;
+            }
           }
           const resolved = resolveOpcTarget(rPath, target);
           const decodedResolved = safeDecodeOpcPath(resolved);
           if (!entries.has(resolved) && !entries.has(decodedResolved)) {
             const caseHit = lowerToActual.get(resolved.toLowerCase()) ?? lowerToActual.get(decodedResolved.toLowerCase());
             if (caseHit) {
+              const apply = canApply("warning");
               const baseDir = owningDirFromRelsPath(rPath);
               const fixedRel = baseDir && caseHit.startsWith(baseDir + "/") ? caseHit.slice(baseDir.length + 1) : `/${caseHit}`;
-              if (!criticalOnly) {
+              if (apply) {
                 relsMutated = true;
                 target = fixedRel;
               }
@@ -669,14 +733,14 @@ export function repairOpcPackage(
                 "ECMA-376 Part 2 §9.1.1",
                 rPath,
                 `Relationship '${id}' target '${target}' had case mismatch against package part '${caseHit}'.`,
-                criticalOnly ? "Audit only in Critical-Only mode (no change applied)." : `Updated Target to '${fixedRel}'.`,
+                `Updated Target to '${fixedRel}'.`,
                 undefined,
                 undefined,
-                { repaired: !criticalOnly },
+                { repaired: apply },
               );
             } else {
+              const apply = canApply("critical");
               const usage = getRelUsage(rPath, id);
-              relsMutated = true;
               pushDiag(
                 "critical",
                 "ECMA-376 Part 2 §9.3",
@@ -689,10 +753,14 @@ export function repairOpcPackage(
                   location: usage?.location,
                   contextText: usage?.paraSnippet ? `Paragraph text: "${usage.paraSnippet}"` : undefined,
                   searchPhrase: usage?.searchPhrase,
+                  repaired: apply,
                 },
               );
-              removedSet.add(id);
-              continue;
+              if (apply) {
+                relsMutated = true;
+                removedSet.add(id);
+                continue;
+              }
             }
           }
           list.push({ id, type, target });
@@ -728,14 +796,13 @@ export function repairOpcPackage(
   ];
   for (const op of optionalRootParts) {
     if (entries.has(op.path) && !rootRels.some((r) => safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", r.target)).toLowerCase() === op.path.toLowerCase())) {
-      if (!criticalOnly) {
-        const id = nextRelId(rootRels);
+      const apply = canApply("warning");
+      const id = nextRelId(rootRels);
+      if (apply) {
         rootRels.push({ id, type: op.type, target: op.path });
         dirtyParts.add("_rels/.rels");
-        pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' was not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`);
-      } else {
-        pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' is not linked from '_rels/.rels'.`, "Skipped in Critical-Only mode (safe — no metadata modified).", undefined, undefined, { repaired: false });
       }
+      pushDiag("warning", "ECMA-376 Part 2 §9.3", "_rels/.rels", `Orphaned metadata part '${op.path}' is not linked from '_rels/.rels'.`, `Linked '${op.path}' as ${id}.`, undefined, undefined, { repaired: apply });
     }
   }
 
@@ -758,29 +825,22 @@ export function repairOpcPackage(
     if (entries.has(cand.path)) {
       const alreadyLinked = docRels.some((r) => !r.targetMode && safeDecodeOpcPath(resolveOpcTarget(docRelsPath, r.target)).toLowerCase() === cand.path.toLowerCase());
       if (!alreadyLinked) {
-        if (!criticalOnly) {
-          const id = nextRelId(docRels);
+        const apply = canApply("warning");
+        const id = nextRelId(docRels);
+        if (apply) {
           docRels.push({ id, type: cand.type, target: cand.relTarget });
           dirtyParts.add(docRelsPath);
-          pushDiag(
-            "warning",
-            "ECMA-376 Part 2 §9.3",
-            docRelsPath,
-            `Part '${cand.path}' exists in archive but was unlinked from '${docRelsPath}'.`,
-            `Added relationship ${id} -> '${cand.relTarget}'.`,
-          );
-        } else {
-          pushDiag(
-            "warning",
-            "ECMA-376 Part 2 §9.3",
-            docRelsPath,
-            `Part '${cand.path}' exists in archive but is unlinked from '${docRelsPath}'.`,
-            "Skipped in Critical-Only mode (safe).",
-            undefined,
-            undefined,
-            { repaired: false },
-          );
         }
+        pushDiag(
+          "warning",
+          "ECMA-376 Part 2 §9.3",
+          docRelsPath,
+          `Part '${cand.path}' exists in archive but is unlinked from '${docRelsPath}'.`,
+          `Added relationship ${id} -> '${cand.relTarget}'.`,
+          undefined,
+          undefined,
+          { repaired: apply },
+        );
       }
     }
   }
@@ -822,15 +882,21 @@ export function repairOpcPackage(
           !lowerToActual.has(relPath.toLowerCase()) &&
           !lowerToActual.has(decodedRelPath.toLowerCase())
         ) {
-          ctMutated = true;
+          const apply = canApply("warning");
           pushDiag(
             "warning",
             "ECMA-376 Part 2 §10.1.2.3",
             "[Content_Types].xml",
             `Stale <Override PartName="${pn}"> references a part not present in the archive.`,
             `Removed stale Override for '${pn}'.`,
+            undefined,
+            undefined,
+            { repaired: apply },
           );
-          continue;
+          if (apply) {
+            ctMutated = true;
+            continue;
+          }
         }
         ct.overrides.set(pn, mime);
       }
@@ -849,15 +915,21 @@ export function repairOpcPackage(
   }
   for (const ext of requiredExts) {
     if (!ct.defaults.has(ext)) {
+      const apply = !ctDoc || canApply("critical");
       const mime = DEFAULT_EXT_MIME[ext] ?? "application/octet-stream";
-      ct.defaults.set(ext, mime);
-      ctMutated = true;
+      if (apply) {
+        ct.defaults.set(ext, mime);
+        ctMutated = true;
+      }
       pushDiag(
-        "error",
+        "critical",
         "ECMA-376 Part 2 §10.1.2.2",
         "[Content_Types].xml",
-        `Missing <Default Extension="${ext}"> content type mapping.`,
+        `Missing <Default Extension="${ext}"> content type mapping (causes Word open failure).`,
         `Added Default mapping '${ext}' -> '${mime}'.`,
+        undefined,
+        undefined,
+        { repaired: apply },
       );
     }
   }
@@ -879,17 +951,24 @@ export function repairOpcPackage(
         const isAllowedDocVariant =
           /^word\/document\.xml$/i.test(name) && existing !== undefined && VALID_DOC_MAIN_MIMES.has(existing);
         if (existing !== spec.contentType && !isAllowedDocVariant) {
-          ctMutated = true;
+          const sev: Severity = existing ? "warning" : "critical";
+          const apply = !ctDoc || canApply(sev);
+          if (apply) {
+            ctMutated = true;
+            ct.overrides.set(pn, spec.contentType);
+          }
           pushDiag(
-            existing ? "warning" : "error",
+            sev,
             "ECMA-376 Part 2 §10.1.2.3",
             "[Content_Types].xml",
             existing
               ? `Override ContentType for '${pn}' was '${existing}', expected '${spec.contentType}'.`
               : `Missing required <Override> ContentType entry for '${pn}'.`,
             `Set Override '${pn}' -> '${spec.contentType}'.`,
+            undefined,
+            undefined,
+            { repaired: apply },
           );
-          ct.overrides.set(pn, spec.contentType);
         }
         break;
       }

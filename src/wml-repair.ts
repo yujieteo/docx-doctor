@@ -1,7 +1,8 @@
-import type { BookmarkInfo, CrossRefAudit, Diagnostic, HyperlinkAudit, Relationship, RepairMode } from "./types";
+import type { BookmarkInfo, CrossRefAudit, Diagnostic, HyperlinkAudit, Relationship, RepairMode, Severity } from "./types";
 import { extMatchesFormat, inspectAndRepairMedia, type MediaInspection } from "./media";
 import {
   isLikelyExternalUri,
+  isRepairEnabled,
   nextRelId,
   REL_TYPES,
   relsPathForPart,
@@ -9,6 +10,7 @@ import {
   safeDecodeOpcPath,
   sanitizeExternalUri,
   type OpcRepairOutput,
+  type RepairFilter,
 } from "./opc";
 import {
   childElements,
@@ -154,12 +156,22 @@ export function repairWordprocessingML(
   opc: OpcRepairOutput,
   entries: Map<string, Uint8Array>,
   diagnostics: Diagnostic[],
-  mode: RepairMode = "critical",
+  modeOrFilter: RepairMode | RepairFilter = "critical",
 ): WmlRepairResult {
-  const criticalOnly = mode === "critical";
+  const filter: RepairFilter =
+    typeof modeOrFilter === "string" ? { mode: modeOrFilter } : modeOrFilter;
+  const criticalOnly = filter.mode === "critical";
   let wmlCounter = diagnostics.filter((d) => d.layer === "wml").length;
   let xrefCounter = diagnostics.filter((d) => d.layer === "crossref").length;
   let mediaCounter = diagnostics.filter((d) => d.layer === "media").length;
+
+  const peekId = (layer: "wml" | "crossref" | "media") => {
+    const prefix = layer === "wml" ? "WML" : layer === "crossref" ? "XREF" : "MED";
+    const num = layer === "wml" ? wmlCounter + 1 : layer === "crossref" ? xrefCounter + 1 : mediaCounter + 1;
+    return `${prefix}-${String(num).padStart(3, "0")}`;
+  };
+  const canApply = (layer: "wml" | "crossref" | "media", severity: Severity): boolean =>
+    isRepairEnabled(filter, peekId(layer), severity);
 
   const markDirty = (part: string) => {
     opc.dirtyParts.add(part);
@@ -170,6 +182,7 @@ export function repairWordprocessingML(
     contextText?: string;
     searchPhrase?: string;
     wordFixHint?: string;
+    selectable?: boolean;
   }
 
   const pushDiag = (
@@ -200,8 +213,9 @@ export function repairWordprocessingML(
       searchPhrase: ctx?.searchPhrase,
       wordFixHint: ctx?.wordFixHint,
       message,
-      fixApplied,
+      fixApplied: repaired ? fixApplied : (fixApplied.startsWith("Skipped") || fixApplied.startsWith("Audit") ? fixApplied : `Skipped (unchecked) — would apply: ${fixApplied}`),
       repaired,
+      selectable: ctx?.selectable ?? severity !== "info",
       beforeSnippet,
       afterSnippet,
     });
@@ -211,8 +225,6 @@ export function repairWordprocessingML(
     if (criticalOnly) return false;
     const chs = el.children;
     if (chs.length <= 1) return false;
-    // Unknown/Word 2010+ extension elements (w14:*, w15:*, w16:*) rank AFTER standard ECMA-376
-    // elements (0..rankMap.size-1) and BEFORE *PrChange (9999), preserving their relative order!
     const fallbackRank = rankMap.size + 100;
     let outOfOrder = false;
     let prev = -1;
@@ -230,6 +242,7 @@ export function repairWordprocessingML(
     }
     if (!outOfOrder || elemCount <= 1) return false;
 
+    const apply = canApply("wml", "error");
     const elems: XmlElement[] = [];
     for (let i = 0; i < chs.length; i++) {
       const c = chs[i];
@@ -238,8 +251,10 @@ export function repairWordprocessingML(
     const before = elems.map((e) => e.name).join(", ");
     const indexed = elems.map((e, i) => ({ e, i, r: rankMap.get(e.ln) ?? fallbackRank }));
     indexed.sort((a, b) => (a.r !== b.r ? a.r - b.r : a.i - b.i));
-    el.children = indexed.map((x) => x.e);
     const after = indexed.map((x) => x.e.name).join(", ");
+    if (apply) {
+      el.children = indexed.map((x) => x.e);
+    }
     pushDiag(
       "error",
       "wml",
@@ -249,8 +264,9 @@ export function repairWordprocessingML(
       `Reordered <${el.name}> children to match canonical XSD sequence.`,
       before,
       after,
+      apply,
     );
-    return true;
+    return apply;
   };
 
   const repairBordersEl = (bdrContainer: XmlElement | undefined, part: string) => {
@@ -346,8 +362,11 @@ export function repairWordprocessingML(
   for (const [partName, bytes] of entries.entries()) {
     if (!/^word\/media\//i.test(partName)) continue;
     const insp = inspectAndRepairMedia(bytes);
-    if (insp.repairedBytes && !criticalOnly) {
-      entries.set(partName, insp.repairedBytes);
+    if (insp.repairedBytes) {
+      const apply = !criticalOnly && canApply("media", "error");
+      if (apply) {
+        entries.set(partName, insp.repairedBytes);
+      }
       pushDiag(
         "error",
         "media",
@@ -355,22 +374,14 @@ export function repairWordprocessingML(
         partName,
         insp.repairNote!,
         `Repaired binary image payload (${bytes.length} -> ${insp.repairedBytes.length} bytes).`,
-      );
-    } else if (insp.repairedBytes && criticalOnly) {
-      pushDiag(
-        "error",
-        "media",
-        "Binary Image Forensics",
-        partName,
-        insp.repairNote!,
-        "Audit only in Critical-Only mode (switch to Full Repair to patch truncated media).",
         undefined,
         undefined,
-        false,
+        apply,
       );
     }
     if (!insp.valid) {
-      corruptMediaPaths.add(partName);
+      const apply = canApply("media", "critical");
+      if (apply) corruptMediaPaths.add(partName);
       pushDiag(
         "critical",
         "media",
@@ -378,6 +389,9 @@ export function repairWordprocessingML(
         partName,
         `Embedded media '${partName}' is corrupted or unreadable: ${insp.errorReason}`,
         "Marked media unreadable; referencing drawings will be safely replaced to prevent Word/PDF crashes.",
+        undefined,
+        undefined,
+        apply,
       );
     } else {
       // Check for extension vs actual magic-byte mismatch (e.g. JPEG saved as .png!)
@@ -467,7 +481,8 @@ export function repairWordprocessingML(
         const nextId = bo ? getAttr(bo, "w:val") : undefined;
         if (!nextId) break;
         if (visited.has(nextId)) {
-          cur.children = cur.children.filter((c) => c !== bo);
+          const apply = canApply("wml", "critical");
+          if (apply) cur.children = cur.children.filter((c) => c !== bo);
           pushDiag(
             "critical",
             "wml",
@@ -475,6 +490,9 @@ export function repairWordprocessingML(
             "word/styles.xml",
             `Circular style inheritance detected: '${Array.from(visited).join(" -> ")} -> ${nextId}'.`,
             `Broke cycle by removing <w:basedOn w:val="${nextId}"/> from style '${getAttr(cur, "w:styleId")}'.`,
+            undefined,
+            undefined,
+            apply,
           );
           break;
         }
@@ -541,7 +559,8 @@ export function repairWordprocessingML(
     }
 
     if (seenNumBeforeAbstract) {
-      numMutated = true;
+      const apply = canApply("wml", "critical");
+      if (apply) numMutated = true;
       pushDiag(
         "critical",
         "wml",
@@ -549,10 +568,14 @@ export function repairWordprocessingML(
         "word/numbering.xml",
         "<w:abstractNum> element appeared after <w:num> (Word requires all abstractNum definitions before num definitions).",
         "Reordered numbering.xml so all <w:abstractNum> elements precede all <w:num> elements.",
+        undefined,
+        undefined,
+        apply,
       );
     }
     if (seenTrailingBeforeCore) {
-      numMutated = true;
+      const apply = canApply("wml", "critical");
+      if (apply) numMutated = true;
       pushDiag(
         "critical",
         "wml",
@@ -560,6 +583,9 @@ export function repairWordprocessingML(
         "word/numbering.xml",
         "Trailing numbering element (e.g. <w:numIdMacAtCleanup>) appeared before <w:abstractNum>/<w:num>.",
         "Moved trailing numbering element(s) to the end of <w:numbering> per CT_Numbering XSD.",
+        undefined,
+        undefined,
+        apply,
       );
     }
 
@@ -1055,7 +1081,8 @@ export function repairWordprocessingML(
           const tcElems = tc.children.filter((c): c is XmlElement => c.kind === "element");
           const lastElem = tcElems[tcElems.length - 1];
           if (!lastElem || localName(lastElem.name) !== "p") {
-            tc.children.push(makeElement("w:p"));
+            const apply = canApply("wml", "critical");
+            if (apply) tc.children.push(makeElement("w:p"));
             pushDiag(
               "critical",
               "wml",
@@ -1065,6 +1092,7 @@ export function repairWordprocessingML(
               "Appended mandatory trailing <w:p/> inside <w:tc>.",
               `<w:tc>...${lastElem ? `<${lastElem.name}/>` : "(empty)"}</w:tc>`,
               `<w:tc>...<w:p/></w:tc>`,
+              apply,
             );
           }
         }
@@ -1268,9 +1296,15 @@ export function repairWordprocessingML(
     };
 
     const sanitizeDrawingsInNode = (parent: XmlElement) => {
+      let mutated = false;
       const nextChildren: XmlNode[] = [];
       for (const ch of parent.children) {
         if (ch.kind !== "element") {
+          nextChildren.push(ch);
+          continue;
+        }
+        // Skip <mc:Fallback> so Choice/Fallback pairs never collide on wp:docPr IDs or get double-edited
+        if (ch.ln === "Fallback") {
           nextChildren.push(ch);
           continue;
         }
@@ -1304,7 +1338,7 @@ export function repairWordprocessingML(
           }
 
           if (brokenReason) {
-            markDirty(part);
+            const apply = canApply("media", "critical");
             pushDiag(
               "critical",
               "media",
@@ -1312,40 +1346,60 @@ export function repairWordprocessingML(
               part,
               `<w:drawing> references broken figure (${brokenReason}).`,
               "Replaced broken <w:drawing> with descriptive placeholder text to prevent Word/PDF crash.",
+              undefined,
+              undefined,
+              apply,
             );
-            nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
+            if (apply) {
+              markDirty(part);
+              mutated = true;
+              nextChildren.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(`[Figure unavailable: ${brokenReason}]`)]));
+              continue;
+            }
+            nextChildren.push(ch);
             continue;
           }
 
-          // Repair floating <wp:anchor> missing required ECMA-376 attributes & off-page positions
+          // Repair floating <wp:anchor> missing ONLY genuinely required ECMA-376 CT_Anchor attributes
+          // (distT/distB/distL/distR are OPTIONAL in dml-wordprocessingDrawing.xsd — never inject them!)
           for (const anchor of findAll(ch, "anchor")) {
             const requiredAnchorAttrs: Array<[string, string]> = [
-              ["distT", "0"], ["distB", "0"], ["distL", "114300"], ["distR", "114300"],
               ["simplePos", "0"], ["relativeHeight", "251658240"], ["behindDoc", "0"],
               ["locked", "0"], ["layoutInCell", "1"], ["allowOverlap", "1"],
             ];
             const missingAttrs: string[] = [];
             for (const [k, defVal] of requiredAnchorAttrs) {
-              if (!anchor.attrs.has(k)) {
-                anchor.attrs.set(k, defVal);
-                missingAttrs.push(`${k}="${defVal}"`);
-              }
+              if (!anchor.attrs.has(k)) missingAttrs.push(`${k}="${defVal}"`);
             }
             if (missingAttrs.length > 0) {
+              const apply = canApply("media", "critical");
+              if (apply) {
+                for (const [k, defVal] of requiredAnchorAttrs) {
+                  if (!anchor.attrs.has(k)) anchor.attrs.set(k, defVal);
+                }
+                markDirty(part);
+              }
               pushDiag(
                 "critical",
                 "media",
                 "ECMA-376 §20.4.2.3 (wp:anchor)",
                 part,
                 `Floating figure <wp:anchor> was missing required ECMA-376 attribute(s): ${missingAttrs.join(", ")} (causes Word "unreadable content" error).`,
-                "Populated canonical defaults for all missing <wp:anchor> attributes.",
+                "Populated canonical defaults for missing required <wp:anchor> attributes.",
+                undefined,
+                undefined,
+                apply,
               );
             }
             if (!criticalOnly) {
               for (const posOff of findAll(anchor, "posOffset")) {
                 const rawOff = parseInt(getTextContent(posOff).trim(), 10);
                 if (!Number.isNaN(rawOff) && (rawOff < -914400 || rawOff > maxContentCxEmu * 2)) {
-                  posOff.children = [makeText("0")];
+                  const apply = canApply("media", "warning");
+                  if (apply) {
+                    posOff.children = [makeText("0")];
+                    markDirty(part);
+                  }
                   pushDiag(
                     "warning",
                     "media",
@@ -1353,6 +1407,9 @@ export function repairWordprocessingML(
                     part,
                     `Floating figure <wp:posOffset> was far off-page (${rawOff} EMU).`,
                     "Reset off-page coordinate to 0 EMU so figure is visible.",
+                    undefined,
+                    undefined,
+                    apply,
                   );
                 }
               }
@@ -1364,8 +1421,12 @@ export function repairWordprocessingML(
             const rawId = getAttr(docPr, "id") ?? "";
             const numId = parseInt(rawId, 10);
             if (!/^\d+$/.test(rawId) || numId <= 0 || usedDocPrIds.has(numId)) {
+              const apply = canApply("media", "critical");
               const assigned = allocDocPrId();
-              docPr.attrs.set("id", String(assigned));
+              if (apply) {
+                docPr.attrs.set("id", String(assigned));
+                markDirty(part);
+              }
               pushDiag(
                 "critical",
                 "media",
@@ -1375,6 +1436,7 @@ export function repairWordprocessingML(
                 `Reassigned unique positive integer id="${assigned}".`,
                 `<wp:docPr id="${rawId}"/>`,
                 `<wp:docPr id="${assigned}"/>`,
+                apply,
               );
             } else {
               usedDocPrIds.add(numId);
@@ -1497,7 +1559,7 @@ export function repairWordprocessingML(
           nextChildren.push(ch);
         }
       }
-      parent.children = nextChildren;
+      if (mutated) parent.children = nextChildren;
     };
     if (hasDrawings) {
       sanitizeDrawingsInNode(doc);
@@ -2277,13 +2339,16 @@ export function repairWordprocessingML(
             }
 
             if (isLikelyExternalUri(displayText)) {
+              const apply = canApply("crossref", "critical");
               const sanitized = sanitizeExternalUri(displayText);
               const newId = nextRelId(partRels);
-              const newRel: Relationship = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
-              partRels.push(newRel);
-              relById.set(newId, newRel);
-              markDirty(relsPathForPart(part));
-              ch.attrs.set("r:id", newId);
+              if (apply) {
+                const newRel: Relationship = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
+                partRels.push(newRel);
+                relById.set(newId, newRel);
+                markDirty(relsPathForPart(part));
+                ch.attrs.set("r:id", newId);
+              }
               pushDiag(
                 "critical",
                 "crossref",
@@ -2293,14 +2358,15 @@ export function repairWordprocessingML(
                 `Synthesized External relationship ${newId} -> '${sanitized.uri}' and rebound hyperlink.`,
                 undefined,
                 undefined,
-                true,
+                apply,
                 hlCtx,
               );
-              hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired", note: "Recovered URL from display text" });
+              hyperlinks.push({ part, kind: "external", rId: apply ? newId : rid, target: apply ? sanitized.uri : `<missing:${rid}>`, displayText, status: apply ? "repaired" : "unwrapped", note: apply ? "Recovered URL from display text" : "Skipped (unchecked)" });
               keepIfMutated(ch);
               continue;
             }
 
+            const applyUnwrap = canApply("crossref", "critical");
             pushDiag(
               "critical",
               "crossref",
@@ -2310,12 +2376,16 @@ export function repairWordprocessingML(
               "Unwrapped dead <w:hyperlink> element while preserving all formatted runs.",
               undefined,
               undefined,
-              true,
+              applyUnwrap,
               hlCtx,
             );
-            hyperlinks.push({ part, kind: "external", rId: rid, target: `<missing:${rid}>`, displayText, status: "unwrapped", note: "Dangling r:id removed" });
-            const arr = ensureNext(i);
-            for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+            hyperlinks.push({ part, kind: "external", rId: rid, target: `<missing:${rid}>`, displayText, status: "unwrapped", note: applyUnwrap ? "Dangling r:id removed" : "Skipped (unchecked)" });
+            if (applyUnwrap) {
+              const arr = ensureNext(i);
+              for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+            } else {
+              keepIfMutated(ch);
+            }
             continue;
           }
 
@@ -2679,11 +2749,14 @@ export function repairWordprocessingML(
             : `In Word, press Alt+F9 (Option+F9 on Mac) and search for "${instrStr.slice(0, 40)}" to locate and re-insert this broken field.`,
         };
 
-        if (unclosed.separateIdx < 0) {
-          unclosed.separateIdx = targetCont.children.length;
-          targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+        const applyClose = canApply("crossref", "critical");
+        if (applyClose) {
+          if (unclosed.separateIdx < 0) {
+            unclosed.separateIdx = targetCont.children.length;
+            targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "separate" })]));
+          }
+          targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
         }
-        targetCont.children.push(makeElement("w:r", {}, [makeElement("w:fldChar", { "w:fldCharType": "end" })]));
         pushDiag(
           "critical",
           "crossref",
@@ -2695,10 +2768,10 @@ export function repairWordprocessingML(
             : "Inserted missing field separate/end markers and evaluated field value.",
           instrStr ? `{ ${instrStr.slice(0, 80)} ... (unclosed)` : undefined,
           instrStr ? `{ ${instrStr.slice(0, 80)} } (closed)` : undefined,
-          true,
+          applyClose,
           fieldCtx,
         );
-        if (!criticalOnly) {
+        if (applyClose && !criticalOnly) {
           evaluateAndRepairField(
             unclosed,
             targetCont.children,

@@ -2,10 +2,14 @@ export type Severity = "critical" | "error" | "warning" | "info";
 
 export type Layer = "zip" | "xml" | "opc" | "wml" | "crossref" | "media" | "pdf";
 
-export type RepairMode = "critical" | "full";
+export type RepairMode = "critical" | "full" | "custom";
 
 export interface RepairOptions {
   mode?: RepairMode;
+  /** Exact set of diagnostic IDs to apply to the exported .docx (overrides mode for .docx). */
+  docxRepairIds?: ReadonlySet<string> | string[];
+  /** Exact set of diagnostic IDs to apply to the rendered HTML & exported .pdf (defaults to same as .docx). */
+  pdfRepairIds?: ReadonlySet<string> | string[];
 }
 
 export interface Diagnostic {
@@ -21,6 +25,12 @@ export interface Diagnostic {
   message: string;
   fixApplied: string;
   repaired: boolean;
+  /** Whether this diagnostic can be toggled on/off by the user (false for info summaries / unrepairable items). */
+  selectable?: boolean;
+  /** Whether this repair was applied to the exported .docx. */
+  appliedToDocx?: boolean;
+  /** Whether this repair was applied to the rendered HTML & exported .pdf. */
+  appliedToPdf?: boolean;
   beforeSnippet?: string;
   afterSnippet?: string;
 }
@@ -116,6 +126,9 @@ export interface RepairResult {
   filename: string;
   mode: RepairMode;
   diagnostics: Diagnostic[];
+  modifiedDocxParts: string[];
+  appliedDocxIds: string[];
+  appliedPdfIds: string[];
   bookmarks: BookmarkInfo[];
   hyperlinks: HyperlinkAudit[];
   crossRefs: CrossRefAudit[];

@@ -960,6 +960,14 @@ async def main():
                 verify_docx_with_oracles(d7, "torture-critical-only")
                 verify_pdf_with_oracles(p7, "torture-critical-only", True, True, True)
 
+                # Capture live Chrome screenshot of the Pick-and-Choose Diagnostics tab!
+                await cdp.eval_js("document.querySelector('[data-tab=\"diagnostics\"]')?.click()")
+                await asyncio.sleep(0.25)
+                shot_diag = await cdp.call("Page.captureScreenshot", {"format": "png"})
+                diag_shot_path = ROOT / "test-artifacts" / "diagnostics-pick-choose.png"
+                diag_shot_path.write_bytes(base64.b64decode(shot_diag["data"]))
+                print(f"  [OK] Captured Diagnostics pick-and-choose screenshot -> {diag_shot_path}")
+
                 # Render PDF pages (Case 5 + Case 6) to PNG via pypdfium2 for visual inspection!
                 try:
                     import pypdfium2 as pdfium

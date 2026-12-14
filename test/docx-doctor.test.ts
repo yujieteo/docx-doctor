@@ -862,5 +862,71 @@ describe("docx-doctor forensic repair & export suite", () => {
 
     const round2 = await diagnoseAndRepairDocx(res.fixedDocxBytes, "user-real-doc-fixed.docx");
     expect(round2.diagnostics.filter((d) => d.severity === "critical").length).toBe(0);
+
+    // Pick-and-Choose Test A: Apply ONLY the external URI fix (uriDiag.id) to .docx,
+    // while applying BOTH critical fixes to .pdf!
+    const pickRes = await diagnoseAndRepairDocx(zip, "user-real-doc.docx", {
+      mode: "critical",
+      docxRepairIds: [uriDiag.id],
+      pdfRepairIds: [uriDiag.id, fldDiag.id],
+    });
+    expect(pickRes.modifiedDocxParts).toEqual(["word/_rels/document.xml.rels"]);
+    // word/document.xml & word/styles.xml MUST be 100% byte-for-byte identical to original!
+    expect(pickRes.packageEntries.get("word/document.xml")).toEqual(encodeUtf8(docXml));
+    expect(pickRes.packageEntries.get("word/styles.xml")).toEqual(encodeUtf8(stylesXml));
+    expect(pickRes.appliedDocxIds).toEqual([uriDiag.id]);
+    expect(pickRes.appliedPdfIds).toEqual([uriDiag.id, fldDiag.id]);
+    const pdfOut = decodeUtf8(pickRes.fixedPdfBytes);
+    expect(pdfOut).toContain("https://example.org/Report%20%5BFinal%5D%20v2.pdf");
+
+    // Pick-and-Choose Test B: Uncheck ALL repairs for .docx -> exported .docx is 100% byte-for-byte original input!
+    const noneRes = await diagnoseAndRepairDocx(zip, "user-real-doc.docx", {
+      mode: "critical",
+      docxRepairIds: [],
+      pdfRepairIds: [uriDiag.id],
+    });
+    expect(noneRes.modifiedDocxParts).toEqual([]);
+    expect(noneRes.fixedDocxBytes).toEqual(zip);
+    expect(noneRes.appliedDocxIds).toEqual([]);
+    expect(noneRes.appliedPdfIds).toEqual([uriDiag.id]);
+  });
+
+  test("preserves embedded macOS Word PDF vector media losslessly without replacing drawings", async () => {
+    const fakePdfMedia = encodeUtf8("%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n");
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/vector.pdf"/>
+</Relationships>`;
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="pdf" ContentType="application/pdf"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="MacPdfVec"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>`;
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/media/vector.pdf", fakePdfMedia],
+      ]),
+    );
+    const res = await diagnoseAndRepairDocx(zip, "mac-word-pdf-figure.docx");
+    expect(res.diagnostics.filter((d) => d.severity !== "info").length).toBe(0);
+    expect(res.modifiedDocxParts).toEqual([]);
+    expect(res.packageEntries.get("word/document.xml")).toEqual(encodeUtf8(docXml));
+    expect(res.packageEntries.get("word/media/vector.pdf")).toEqual(fakePdfMedia);
   });
 });

@@ -1,11 +1,46 @@
 import type { Diagnostic, PackageStats, RepairMode, RepairOptions, RepairResult, Severity } from "./types";
 import { buildDocModel } from "./model";
-import { repairOpcPackage, serializeContentTypes, serializeRels } from "./opc";
+import { repairOpcPackage, serializeContentTypes, serializeRels, type RepairFilter } from "./opc";
 import { generateNativePdf } from "./pdf";
 import { buildStandaloneDocumentHtml, renderDocModelToHtml } from "./renderer";
 import { repairWordprocessingML } from "./wml-repair";
 import { findAll, getAttr, getTextContent, localName, makeText, serializeXml } from "./xml";
 import { buildCanonicalZip, encodeUtf8, parseAndSalvageZip } from "./zip";
+
+function toIdSet(ids?: ReadonlySet<string> | string[]): ReadonlySet<string> | undefined {
+  if (!ids) return undefined;
+  return ids instanceof Set ? ids : new Set(ids);
+}
+
+function sameOptionalSet(a?: ReadonlySet<string>, b?: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
+
+async function runCoreStages(inputBytes: Uint8Array, filter: RepairFilter) {
+  const diagnostics: Diagnostic[] = [];
+  const zipEntries = await parseAndSalvageZip(inputBytes, diagnostics);
+  // Tag ZIP diagnostics with selectable flag based on filter
+  for (const d of diagnostics) {
+    if (d.layer === "zip") {
+      d.selectable = d.repaired && d.severity !== "info";
+      if (filter.enabledIds && d.selectable) {
+        d.repaired = filter.enabledIds.has(d.id);
+      }
+    }
+  }
+  const entries = new Map<string, Uint8Array>();
+  for (const [name, info] of zipEntries.entries()) {
+    entries.set(name, info.data);
+  }
+  const opc = repairOpcPackage(entries, diagnostics, filter);
+  const wml = repairWordprocessingML(opc, entries, diagnostics, filter);
+  return { diagnostics, entries, opc, wml };
+}
 
 export async function diagnoseAndRepairDocx(
   inputBytes: Uint8Array,
@@ -13,30 +48,28 @@ export async function diagnoseAndRepairDocx(
   options: RepairOptions = {},
 ): Promise<RepairResult> {
   const mode: RepairMode = options.mode ?? "critical";
+  const docxIds = toIdSet(options.docxRepairIds);
+  const pdfIds = toIdSet(options.pdfRepairIds) ?? docxIds;
+  const docxFilter: RepairFilter = { mode, enabledIds: docxIds };
+  const pdfFilter: RepairFilter = { mode, enabledIds: pdfIds };
+  const sameFilters = sameOptionalSet(docxIds, pdfIds);
+
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const diagnostics: Diagnostic[] = [];
 
-  // Stage 1: Binary PKZIP forensics & salvage
-  const zipEntries = await parseAndSalvageZip(inputBytes, diagnostics);
-  const entries = new Map<string, Uint8Array>();
-  for (const [name, info] of zipEntries.entries()) {
-    entries.set(name, info.data);
-  }
+  // Pass A: Build .docx package with docxFilter
+  const passA = await runCoreStages(inputBytes, docxFilter);
+  const { opc, wml, entries, diagnostics } = passA;
 
-  // Stage 2 & 3: Raw XML lexical sanitization/tag-balancing + OPC graph repair
-  const opc = repairOpcPackage(entries, diagnostics, mode);
+  // Pass B (only if user selected a different set of repairs for .pdf vs .docx!)
+  const passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
 
-  // Stage 4: WordprocessingML semantic, schema, table, DrawingML, bookmark, hyperlink & cross-ref repair
-  const wml = repairWordprocessingML(opc, entries, diagnostics, mode);
-
-  // Stage 5: Build resolved Document Model & Native Vector PDF (two-pass computes exact page numbers!)
-  const model = buildDocModel(opc, entries, wml.bookmarks, wml.headingAnchors, wml.mediaInfo);
+  // Stage 5: Build resolved Document Model & Native Vector PDF from passB (PDF selection)
+  const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
   const pdfResult = await generateNativePdf(model);
 
-  // Stamp computed PAGEREF page numbers back into document.xml ONLY in Full Repair mode
-  // (in Critical-Only mode, never overwrite Word's cached pagination or dirty word/document.xml!)
+  // Stamp computed PAGEREF page numbers back into document.xml ONLY in Full Repair mode with no custom restriction
   const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
-  if (mode === "full" && mainDoc && pdfResult.bookmarkPages.size > 0) {
+  if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
     for (const fs of findAll(mainDoc, "fldSimple")) {
       const instr = (getAttr(fs, "w:instr") ?? "").trim();
       const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
@@ -51,7 +84,6 @@ export async function diagnoseAndRepairDocx(
         }
       }
     }
-    // Also update complex PAGEREF fields (including nested inside <w:hyperlink> in TOCs!)
     const stampPagerefsInContainer = (container: import("./xml").XmlElement) => {
       let activePagerefTarget: string | null = null;
       let inResult = false;
@@ -104,14 +136,12 @@ export async function diagnoseAndRepairDocx(
   const repairedXml = new Map<string, string>();
   const finalEntries = new Map<string, Uint8Array>();
 
-  // Copy non-XML entries (media, embedded workbooks, fonts, bins, etc.) verbatim
   for (const [name, data] of entries.entries()) {
     if (!name.toLowerCase().endsWith(".xml") && !name.toLowerCase().endsWith(".rels")) {
       finalEntries.set(name, data);
     }
   }
 
-  // XML parts (except [Content_Types].xml & .rels): byte-for-byte preservation when untouched!
   for (const [name, root] of opc.xmlDocs.entries()) {
     if (name === "[Content_Types].xml" || name.toLowerCase().endsWith(".rels")) continue;
     const origBytes = entries.get(name);
@@ -125,7 +155,6 @@ export async function diagnoseAndRepairDocx(
     }
   }
 
-  // .rels parts: byte-for-byte preservation when untouched!
   for (const [rPath, list] of opc.rels.entries()) {
     const origBytes = entries.get(rPath);
     if (!opc.dirtyParts.has(rPath) && origBytes) {
@@ -138,7 +167,6 @@ export async function diagnoseAndRepairDocx(
     }
   }
 
-  // [Content_Types].xml: byte-for-byte preservation when untouched!
   const origCtBytes = entries.get("[Content_Types].xml");
   if (!opc.dirtyParts.has("[Content_Types].xml") && origCtBytes) {
     finalEntries.set("[Content_Types].xml", origCtBytes);
@@ -149,7 +177,27 @@ export async function diagnoseAndRepairDocx(
     finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
   }
 
-  const fixedDocxBytes = await buildCanonicalZip(finalEntries);
+  const modifiedDocxParts = Array.from(opc.dirtyParts).sort();
+  const anyZipApplied = diagnostics.some((d) => d.layer === "zip" && d.repaired);
+  // If user unchecked EVERY repair for .docx (0 modified parts & 0 ZIP fixes), return original bytes verbatim!
+  const fixedDocxBytes =
+    docxIds !== undefined && docxIds.size === 0 && modifiedDocxParts.length === 0 && !anyZipApplied
+      ? new Uint8Array(inputBytes)
+      : await buildCanonicalZip(finalEntries);
+
+  // Merge appliedToDocx & appliedToPdf flags onto unified diagnostics list
+  const pdfDiagById = new Map<string, Diagnostic>();
+  for (const d of passB.diagnostics) pdfDiagById.set(d.id, d);
+  const appliedDocxIds: string[] = [];
+  const appliedPdfIds: string[] = [];
+  for (const d of diagnostics) {
+    const dPdf = pdfDiagById.get(d.id);
+    d.appliedToDocx = d.repaired;
+    d.appliedToPdf = dPdf ? dPdf.repaired : d.repaired;
+    if (d.selectable === undefined) d.selectable = d.severity !== "info";
+    if (d.appliedToDocx) appliedDocxIds.push(d.id);
+    if (d.appliedToPdf) appliedPdfIds.push(d.id);
+  }
 
   // Render high-fidelity HTML with exact computed PAGEREF / NUMPAGES numbers
   const renderedHtml = renderDocModelToHtml(model, {
@@ -158,7 +206,7 @@ export async function diagnoseAndRepairDocx(
   });
   const standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
 
-  // Record PDF export summary diagnostic (info)
+  // Record PDF export summary diagnostic (info, not toggleable)
   diagnostics.push({
     id: "PDF-001",
     severity: "info",
@@ -168,6 +216,9 @@ export async function diagnoseAndRepairDocx(
     message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
     fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
     repaired: true,
+    selectable: false,
+    appliedToDocx: false,
+    appliedToPdf: true,
   });
 
   const bySeverity: Record<Severity, number> = { critical: 0, error: 0, warning: 0, info: 0 };
@@ -214,6 +265,9 @@ export async function diagnoseAndRepairDocx(
     filename,
     mode,
     diagnostics,
+    modifiedDocxParts,
+    appliedDocxIds,
+    appliedPdfIds,
     bookmarks: wml.bookmarks,
     hyperlinks: wml.hyperlinks,
     crossRefs: wml.crossRefs,
