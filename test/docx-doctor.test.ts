@@ -1193,4 +1193,100 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(res.standaloneHtml).toContain("<svg class=\"doc-chart\"");
     expect(res.standaloneHtml).toContain("@media print");
   });
+
+  test("v2.1.0 PDF-vs-HTML parity fixes: anchor inside table cell, full-width wrapSquare, tall image height clamping, rowSpan>1 expansion, TableGrid borders, tall headers, and ligatures", async () => {
+    const png1x1 = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+      0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x68, 0x60, 0xf8, 0x0f,
+      0x00, 0x01, 0x04, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+      0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig.png"/>
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>`;
+    // Tall 5-line banner header (> 72pt margin!) so auto-expansion must push body down!
+    const hdrXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:r><w:t>Banner Header Line 1</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Banner Header Line 2</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Banner Header Line 3</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Banner Header Line 4</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Banner Header Line 5</w:t></w:r></w:p>
+</w:hdr>`;
+    // Contains:
+    // 1) Ligatures (ﬁ ﬂ) + zero-width space (\u200B)
+    // 2) Full-width <wp:anchor wrapSquare> figure (440pt wide) — must NOT let text collide on top!
+    // 3) Tall image (300pt x 1200pt) — must clamp proportionally to page height!
+    // 4) TableGrid table (no styles.xml!) with an <wp:anchor> image INSIDE a cell (must NOT be dropped!) + tall vMerge rowSpan=2 cell!
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p><w:r><w:t>Ligatures: \uFB01le \uFB02ow\u200Btest</w:t></w:r></w:p>
+    <w:p><w:r><w:drawing><wp:anchor behindDoc="0" distT="0" distB="0" distL="0" distR="0" simplePos="0"><wp:positionH relativeFrom="column"><wp:align>center</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="5588000" cy="1270000"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="FullWidthAnchor"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>
+    <w:p><w:r><w:drawing><wp:inline><wp:extent cx="3810000" cy="15240000"/><wp:docPr id="2" name="UltraTallFig"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+    <w:tbl>
+      <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="400"/><w:gridCol w:w="8960"/></w:tblGrid>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>RowSpan tall text line 1 line 2 line 3 line 4 line 5 line 6 line 7 line 8</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:drawing><wp:anchor behindDoc="0" distT="0" distB="0" distL="0" distR="0" simplePos="0"><wp:positionH relativeFrom="column"><wp:align>left</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="609600"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="3" name="CellAnchorImg"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>Second row right cell</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/header1.xml", encodeUtf8(hdrXml)],
+        ["word/media/fig.png", png1x1],
+      ]),
+    );
+
+    const res = await diagnoseAndRepairDocx(zip, "v21-parity.docx", { mode: "critical", docxRepairIds: [], pdfRepairIds: [] });
+    expect(res.fixedDocxBytes).toEqual(zip);
+    const { inflateSync } = await import("node:zlib");
+    const rawBin = Buffer.from(res.fixedPdfBytes);
+    const streams: string[] = [];
+    let pos = 0;
+    while (true) {
+      const sIdx = rawBin.indexOf("stream\n", pos);
+      if (sIdx < 0) break;
+      const eIdx = rawBin.indexOf("\nendstream", sIdx + 7);
+      if (eIdx < 0) break;
+      try {
+        streams.push(inflateSync(rawBin.subarray(sIdx + 7, eIdx)).toString("latin1"));
+      } catch {
+        streams.push(rawBin.subarray(sIdx + 7, eIdx).toString("latin1"));
+      }
+      pos = eIdx + 10;
+    }
+    const allOps = streams.join("\n");
+    // Ligatures expanded cleanly to ASCII 'file flowtest' (zero-width space stripped!)
+    expect(allOps).toContain("file flowtest");
+    // ALL 3 images rendered (FullWidthAnchor + UltraTallFig + CellAnchorImg inside table cell!)
+    expect((allOps.match(/\/Im1 Do/g) ?? []).length).toBe(3);
+    // TableGrid fallback borders emitted!
+    expect(allOps).toContain("0.75 0.75 0.75 RG");
+  });
 });

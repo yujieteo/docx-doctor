@@ -8576,10 +8576,15 @@ button.accent {
       tableCount++;
       const tblPr = firstChild(tbl, "tblPr");
       const tblStyleEl = tblPr ? firstChild(tblPr, "tblStyle") : undefined;
-      const tblStyle = resolveTableStyle(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
+      const tblStyleId = tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined;
+      const tblStyle = resolveTableStyle(tblStyleId);
       const look = parseTableLook(tblPr);
       const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
-      const tblBorders = { ...tblStyle?.borders ?? {}, ...directBorders };
+      let tblBorders = { ...tblStyle?.borders ?? {}, ...directBorders };
+      if (tblStyleId && /grid/i.test(tblStyleId) && !tblBorders.top && !tblBorders.bottom && !tblBorders.left && !tblBorders.right && !tblBorders.insideH && !tblBorders.insideV) {
+        const gb = { style: "single", widthPt: 0.5, color: "#BFBFBF" };
+        tblBorders = { top: gb, bottom: gb, left: gb, right: gb, insideH: gb, insideV: gb };
+      }
       const borderEntries = [tblBorders.top, tblBorders.bottom, tblBorders.left, tblBorders.right, tblBorders.insideH, tblBorders.insideV].filter(Boolean);
       const hasExplicitBorders = borderEntries.length > 0;
       const isBorderless = hasExplicitBorders && borderEntries.every((b) => b.style === "none" || b.widthPt <= 0);
@@ -10025,11 +10030,41 @@ button.accent {
         }
         continue;
       }
-      if (cp === 173)
+      if (cp === 173 || cp === 8203 || cp === 8204 || cp === 8205 || cp === 8288 || cp === 65279)
         continue;
-      if (cp === 8208 || cp === 8209) {
+      if (cp >= 8192 && cp <= 8202 || cp === 8239 || cp === 8287) {
+        const w = isMono ? 600 : Math.round(table[0] * (cp === 8201 || cp === 8239 ? 0.65 : 1));
+        pushByteSeg("winansi", 32, " ", w);
+        continue;
+      }
+      if (cp === 12288) {
+        const w = isMono ? 600 : table[0] * 2;
+        pushByteSeg("winansi", 32, " ", w);
+        continue;
+      }
+      if (cp === 8208 || cp === 8209 || cp === 8210) {
         const w = isMono ? 600 : table[45 - 32];
         pushByteSeg("winansi", 45, "-", w);
+        continue;
+      }
+      if (cp === 8213) {
+        pushByteSeg("winansi", 151, "—", isMono ? 600 : 900);
+        continue;
+      }
+      if (cp === 8242) {
+        pushByteSeg("winansi", 39, "'", isMono ? 600 : table[39 - 32]);
+        continue;
+      }
+      if (cp === 8243) {
+        pushByteSeg("winansi", 34, '"', isMono ? 600 : table[34 - 32]);
+        continue;
+      }
+      if (cp >= 64256 && cp <= 64260) {
+        const lig = cp === 64256 ? "ff" : cp === 64257 ? "fi" : cp === 64258 ? "fl" : cp === 64259 ? "ffi" : "ffl";
+        for (let k = 0;k < lig.length; k++) {
+          const lc = lig.charCodeAt(k);
+          pushByteSeg("winansi", lc, lig[k], isMono ? 600 : table[lc - 32]);
+        }
         continue;
       }
       if (cp >= 32 && cp <= 126) {
@@ -10195,13 +10230,53 @@ button.accent {
     }
     return hex + ">";
   }
+  function jpegHasExifRotation(bytes) {
+    if (bytes.length < 16 || bytes[0] !== 255 || bytes[1] !== 216)
+      return false;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 2;
+    while (off + 4 < bytes.length && off < 65536) {
+      if (bytes[off] !== 255)
+        break;
+      const marker = bytes[off + 1];
+      if (marker === 218 || marker === 217)
+        break;
+      const segLen = view.getUint16(off + 2, false);
+      if (segLen < 2 || off + 2 + segLen > bytes.length)
+        break;
+      if (marker === 225 && segLen > 16) {
+        if (bytes[off + 4] === 69 && bytes[off + 5] === 120 && bytes[off + 6] === 105 && bytes[off + 7] === 102) {
+          const tiff = off + 10;
+          const le = bytes[tiff] === 73 && bytes[tiff + 1] === 73;
+          const ifdOff = tiff + view.getUint32(tiff + 4, le);
+          if (ifdOff + 2 <= off + 2 + segLen) {
+            const entries = view.getUint16(ifdOff, le);
+            for (let i = 0;i < entries && ifdOff + 2 + (i + 1) * 12 <= off + 2 + segLen; i++) {
+              const eOff = ifdOff + 2 + i * 12;
+              if (view.getUint16(eOff, le) === 274) {
+                const orient = view.getUint16(eOff + 8, le);
+                return orient >= 2 && orient <= 8;
+              }
+            }
+          }
+        }
+      }
+      off += 2 + segLen;
+    }
+    return false;
+  }
   async function preparePdfImage(bytes, mime, name, maxDisplayWPt = 500, maxDisplayHPt = 650) {
     const insp = inspectAndRepairMedia(bytes);
     if (!insp.valid)
       return null;
     const effectiveBytes = insp.repairedBytes ?? bytes;
-    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0 && !insp.jpegProgressive) {
-      const cs = insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
+    if (!insp.browserRenderable) {
+      return null;
+    }
+    const maxPxW = Math.max(180, Math.min(2400, Math.ceil(maxDisplayWPt * 200 / 72)));
+    const maxPxH = Math.max(180, Math.min(2400, Math.ceil(maxDisplayHPt * 200 / 72)));
+    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0 && !insp.jpegProgressive && insp.jpegComponents !== 4 && insp.width <= maxPxW * 1.35 && insp.height <= maxPxH * 1.35 && !jpegHasExifRotation(effectiveBytes)) {
+      const cs = insp.jpegComponents === 1 ? "/DeviceGray" : "/DeviceRGB";
       return {
         name,
         width: insp.width,
@@ -10211,9 +10286,6 @@ button.accent {
         data: effectiveBytes,
         compressed: false
       };
-    }
-    if (!insp.browserRenderable) {
-      return null;
     }
     if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
       try {
@@ -10239,24 +10311,36 @@ button.accent {
             canvas.height = h;
             const ctx = canvas.getContext("2d");
             if (ctx) {
+              ctx.fillStyle = "#FFFFFF";
+              ctx.fillRect(0, 0, w, h);
               ctx.drawImage(img, 0, 0, w, h);
+              if (insp.format === "jpeg" || insp.format === "webp") {
+                const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+                const comma = dataUrl.indexOf(",");
+                if (comma > 0 && dataUrl.startsWith("data:image/jpeg;base64,")) {
+                  const bin = atob(dataUrl.slice(comma + 1));
+                  const jpegBytes = new Uint8Array(bin.length);
+                  for (let k = 0;k < bin.length; k++)
+                    jpegBytes[k] = bin.charCodeAt(k);
+                  return {
+                    name,
+                    width: w,
+                    height: h,
+                    isJpeg: true,
+                    colorSpace: "/DeviceRGB",
+                    data: jpegBytes,
+                    compressed: false
+                  };
+                }
+              }
               const rgba = ctx.getImageData(0, 0, w, h).data;
               const rgb = new Uint8Array(w * h * 3);
-              const alpha = new Uint8Array(w * h);
-              let hasTransparency = false;
               for (let i = 0, p = 0;i < w * h; i++, p += 4) {
                 rgb[i * 3] = rgba[p];
                 rgb[i * 3 + 1] = rgba[p + 1];
                 rgb[i * 3 + 2] = rgba[p + 2];
-                alpha[i] = rgba[p + 3];
-                if (rgba[p + 3] < 255)
-                  hasTransparency = true;
               }
               const compRgb = await deflateZlib(rgb);
-              let compAlpha;
-              if (hasTransparency) {
-                compAlpha = await deflateZlib(alpha) ?? alpha;
-              }
               return {
                 name,
                 width: w,
@@ -10264,9 +10348,7 @@ button.accent {
                 isJpeg: false,
                 colorSpace: "/DeviceRGB",
                 data: compRgb ?? rgb,
-                compressed: !!compRgb,
-                alphaData: hasTransparency ? compAlpha : undefined,
-                alphaCompressed: hasTransparency ? compAlpha !== alpha : undefined
+                compressed: !!compRgb
               };
             }
           }
@@ -10569,9 +10651,10 @@ button.accent {
     const nextDefault = Math.ceil((curMarginX + 1.5) / step) * step - indentLeftPt;
     return { advancePt: Math.max(6, Math.min(areaWidth, nextDefault) - curRelX), leader: "none" };
   }
-  function tokenizeParagraphAtoms(p, imageMap, resolveDynamicText) {
+  function tokenizeParagraphAtoms(p, imageMap, resolveDynamicText, allowSideFloat = false, availBoxW = 468) {
     const atoms = [];
     const floatAtoms = [];
+    const hasVisibleText = p.inlines.some((i) => i.kind === "text" && !i.style.vanish && i.text.trim().length > 0 || i.kind === "math");
     for (const inl of p.inlines) {
       if (inl.kind === "bookmark") {
         if (inl.edge === "start" && inl.name) {
@@ -10621,7 +10704,8 @@ button.accent {
           placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
           link: inl.link
         };
-        if (inl.anchor && (inl.anchor.behindDoc || inl.anchor.wrap === "none" || inl.anchor.wrap === "square" || inl.anchor.wrap === "tight")) {
+        const canSideWrap = allowSideFloat && inl.anchor && (inl.anchor.behindDoc || (inl.anchor.wrap === "square" || inl.anchor.wrap === "tight") && hasVisibleText && atom.widthPt <= availBoxW * 0.62);
+        if (canSideWrap) {
           floatAtoms.push(atom);
         } else {
           atoms.push(atom);
@@ -10711,7 +10795,7 @@ button.accent {
     }
     return { inlineAtoms: atoms, floatAtoms };
   }
-  function wrapAtoms(atoms, firstLineMaxW, contLineMaxW, defaultFontPt, lineHeightMul, lineRule = "auto", lineValPt = 0, tabStops = [], defaultTabStopPt = 36, indentLeftPt = 0, lineBoxForY) {
+  function wrapAtoms(atoms, firstLineMaxW, contLineMaxW, defaultFontPt, lineHeightMul, lineRule = "auto", lineValPt = 0, tabStops = [], defaultTabStopPt = 36, indentLeftPt = 0, lineBoxForY, maxVisualHPt = 620) {
     const lines = [];
     let cur = [];
     let curW = 0;
@@ -10791,12 +10875,15 @@ button.accent {
         maxF = Math.max(maxF, atom.heightPt);
         continue;
       }
-      if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
-        const scale = availW / atom.imgW;
-        atom.imgW = availW;
-        atom.imgH = atom.imgH * scale;
-        atom.widthPt = atom.imgW;
-        atom.heightPt = atom.imgH;
+      if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH) {
+        const safeMaxH = Math.max(72, maxVisualHPt);
+        if (atom.imgW > availW || atom.imgH > safeMaxH) {
+          const scale = Math.min(availW / atom.imgW, safeMaxH / atom.imgH);
+          atom.imgW = atom.imgW * scale;
+          atom.imgH = atom.imgH * scale;
+          atom.widthPt = atom.imgW;
+          atom.heightPt = atom.imgH;
+        }
       }
       if (atom.kind === "word" && atom.text && atom.widthPt > availW && cur.length === 0 && atom.profile && atom.fontSizePt) {
         let rem = atom.text;
@@ -10963,6 +11050,37 @@ button.accent {
         }
         return out;
       };
+      const estimateHeaderFooterH = (blocks, areaW) => {
+        let total = 0;
+        for (const blk of blocks) {
+          if (blk.kind === "paragraph") {
+            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, (_fk, _ft, fb) => fb ?? "1");
+            const lines = wrapAtoms(inlineAtoms, areaW, areaW, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt, 0, undefined, 160);
+            total += lines.reduce((s, l) => s + l.heightPt, 0);
+          } else {
+            for (const row of blk.rows) {
+              let maxH = Math.max(16, row.heightPt ?? 16);
+              for (const cell of row.cells) {
+                if (!cell.skipped) {
+                  let ch = cell.padTopPt + cell.padBottomPt;
+                  for (const cb of cell.blocks) {
+                    if (cb.kind === "paragraph") {
+                      const { inlineAtoms } = tokenizeParagraphAtoms(cb, imageMap, (_fk, _ft, fb) => fb ?? "1");
+                      const cw = Math.max(40, cell.widthPt - cell.padLeftPt - cell.padRightPt);
+                      const lines = wrapAtoms(inlineAtoms, cw, cw, Math.min(10.5, cb.style.runDefaults.fontSizePt), 1.15, cb.style.lineRule, cb.style.lineValPt, cb.style.tabStops, model.defaultTabStopPt, 0, undefined, 140);
+                      ch += lines.reduce((s, l) => s + l.heightPt, 0);
+                    }
+                  }
+                  if (ch > maxH)
+                    maxH = ch;
+                }
+              }
+              total += maxH;
+            }
+          }
+        }
+        return Math.min(180, total);
+      };
       const startPageForSection = (sec, sectionPageIndex) => {
         curSec = sec;
         curColBounds = computeColBounds(sec);
@@ -10971,13 +11089,23 @@ button.accent {
         if (model.pageBackgroundColor) {
           bgOps.push(`q ${hexToRgbStr(model.pageBackgroundColor)} rg 0 0 ${fmt(sec.widthPt)} ${fmt(sec.heightPt)} re f Q`);
         }
+        const areaW = Math.max(100, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
+        const isFirst = sectionPageIndex === 0;
+        const pNumEst = sec.pgNumStart !== undefined ? sec.pgNumStart + sectionPageIndex : pages.length + 1;
+        const isEven = pNumEst % 2 === 0;
+        const activeHdr = sec.titlePg && isFirst ? sec.firstHeaderBlocks : model.evenAndOddHeaders && isEven && sec.evenHeaderBlocks.length > 0 ? sec.evenHeaderBlocks : sec.headerBlocks;
+        const activeFtr = sec.titlePg && isFirst ? sec.firstFooterBlocks : model.evenAndOddHeaders && isEven && sec.evenFooterBlocks.length > 0 ? sec.evenFooterBlocks : sec.footerBlocks;
+        const hdrH = activeHdr.length > 0 ? estimateHeaderFooterH(activeHdr, areaW) : 0;
+        const ftrH = activeFtr.length > 0 ? estimateHeaderFooterH(activeFtr, areaW) : 0;
+        const effMarginTop = hdrH > 0 ? Math.max(sec.marginTopPt, Math.max(14, sec.headerDistPt) + hdrH + 8) : sec.marginTopPt;
+        const effMarginBottom = ftrH > 0 ? Math.max(sec.marginBottomPt, Math.max(18, sec.footerDistPt) + ftrH + 8) : sec.marginBottomPt;
         curPage = {
           sec,
           sectionPageIndex,
           widthPt: sec.widthPt,
           heightPt: sec.heightPt,
-          marginTopPt: sec.marginTopPt,
-          marginBottomPt: sec.marginBottomPt,
+          marginTopPt: effMarginTop,
+          marginBottomPt: effMarginBottom,
           marginLeftPt: sec.marginLeftPt,
           marginRightPt: sec.marginRightPt,
           headerDistPt: sec.headerDistPt,
@@ -10993,14 +11121,14 @@ button.accent {
           footnoteReservedH: 0
         };
         pages.push(curPage);
-        cursorY = sec.marginTopPt;
+        cursorY = effMarginTop;
         prevParaSpaceAfter = 0;
         prevParaStyleId = undefined;
       };
       const advanceColumnOrPage = () => {
         if (curColIdx + 1 < curColBounds.length) {
           curColIdx++;
-          cursorY = curSec.marginTopPt;
+          cursorY = curPage.marginTopPt;
           prevParaSpaceAfter = 0;
           prevParaStyleId = undefined;
         } else {
@@ -11190,9 +11318,9 @@ button.accent {
           fnH += 14;
         page.footnoteReservedH += Math.min(180, fnH);
       };
-      const emitWrappedLine = (page, targetOps, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true, listMarkerStyle) => {
+      const emitWrappedLine = (page, targetOps, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true, listMarkerStyle, minMarkerX, areaWidthAlreadyAdjustedForFirstLine = false) => {
         const lineLeftBase = areaLeft + (line.isFirstLine && !listMarker ? firstLineIndent : 0);
-        const effectiveAreaW = areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
+        const effectiveAreaW = areaWidthAlreadyAdjustedForFirstLine ? areaWidth : areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
         let startX = lineLeftBase;
         let extraSpace = 0;
         if (align === "center") {
@@ -11213,7 +11341,8 @@ button.accent {
           const mSize = mStyle.fontSizePt;
           const mW = measureWordTextPt(listMarker, mProf, mSize);
           const hang = paraStyle.firstLinePt < 0 ? paraStyle.firstLinePt : -Math.max(14, mW + 6);
-          const markerX = Math.max(page.marginLeftPt * 0.4, areaLeft + hang);
+          const clampMinX = minMarkerX !== undefined ? minMarkerX : page.marginLeftPt * 0.4;
+          const markerX = Math.max(clampMinX, areaLeft + hang);
           emitEncodedWord(targetOps, page, listMarker, mProf, mSize, mStyle, markerX, pdfBaselineY);
         }
         let x = startX;
@@ -11436,7 +11565,11 @@ button.accent {
         const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
         const leftPadExtra = hasLeftBdr ? 8 : st.shading ? 4 : 0;
         const rightPadExtra = hasRightBdr ? 6 : st.shading ? 4 : 0;
-        const { inlineAtoms, floatAtoms } = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
+        const { inlineAtoms, floatAtoms } = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText, allowPageBreak, boxWidth);
+        let effParaAlign = st.align;
+        if (inlineAtoms.length === 1 && (inlineAtoms[0].kind === "image" || inlineAtoms[0].kind === "placeholder") && inlineAtoms[0].anchor?.posHAlign) {
+          effParaAlign = inlineAtoms[0].anchor.posHAlign;
+        }
         if (allowPageBreak && floatAtoms.length > 0) {
           for (const fa of floatAtoms) {
             placeFloatingAtom(fa, sec, boxLeft, boxWidth, localY);
@@ -11474,8 +11607,8 @@ button.accent {
             availW: isFirst && !p.listMarker ? Math.max(36, aw - st.firstLinePt) : aw
           };
         } : undefined;
-        const areaLeft = baseAreaLeft;
-        const lines = wrapAtoms(inlineAtoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, st.indentLeftPt, lineBoxForY);
+        const maxPrintableH = Math.max(96, sec.heightPt - curPage.marginTopPt - curPage.marginBottomPt - 20);
+        const lines = wrapAtoms(inlineAtoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, st.indentLeftPt, lineBoxForY, maxPrintableH);
         const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
         const availColH = pageEffectiveBottomY(curPage) - sec.marginTopPt;
         if (allowPageBreak && localY > sec.marginTopPt + 2) {
@@ -11560,7 +11693,8 @@ button.accent {
             lineTargetOps.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(curLineBdrLeft)} ${fmt(bgPdfY)} ${fmt(curLineBdrRight - curLineBdrLeft)} ${fmt(line.heightPt)} re f Q`);
           }
           tryRecordParaAnchor(localY);
-          emitWrappedLine(curPage, lineTargetOps, line, curLineAreaLeft, lineEffAreaW, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle);
+          const usingLineAvail = onOrigPage && line.availWidthPt !== undefined;
+          emitWrappedLine(curPage, lineTargetOps, line, curLineAreaLeft, lineEffAreaW, localY, effParaAlign, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle, allowPageBreak ? undefined : boxLeft, usingLineAvail);
           if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
             const lyTop = curPage.heightPt - localY;
             const lyBot = lyTop - line.heightPt;
@@ -11608,6 +11742,26 @@ button.accent {
           const sc = targetW / sumW;
           for (let i = 0;i < colWidths.length; i++)
             colWidths[i] *= sc;
+        }
+        if (colWidths.length >= 2 && colWidths.length <= 10) {
+          const minColW = Math.min(36, targetW / colWidths.length * 0.65);
+          let deficit = 0;
+          let slackSum = 0;
+          for (let i = 0;i < colWidths.length; i++) {
+            if (colWidths[i] < minColW)
+              deficit += minColW - colWidths[i];
+            else
+              slackSum += colWidths[i] - minColW;
+          }
+          if (deficit > 1 && slackSum > deficit) {
+            for (let i = 0;i < colWidths.length; i++) {
+              if (colWidths[i] < minColW) {
+                colWidths[i] = minColW;
+              } else {
+                colWidths[i] -= deficit * ((colWidths[i] - minColW) / slackSum);
+              }
+            }
+          }
         }
         return colWidths;
       };
@@ -11687,9 +11841,36 @@ button.accent {
           }
           return maxH;
         });
+        for (let rIdx2 = 0;rIdx2 < tbl.rows.length; rIdx2++) {
+          let cIdx2 = 0;
+          for (const cell of tbl.rows[rIdx2].cells) {
+            let cw = 0;
+            for (let k = 0;k < cell.colSpan; k++)
+              cw += colWidths[cIdx2 + k] ?? 60;
+            if (!cell.skipped && cell.rowSpan > 1) {
+              const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+              const neededH = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
+              const endRow = Math.min(tbl.rows.length - 1, rIdx2 + cell.rowSpan - 1);
+              let spanSum = 0;
+              for (let s = rIdx2;s <= endRow; s++)
+                spanSum += rowHeights[s];
+              if (neededH > spanSum) {
+                rowHeights[endRow] += neededH - spanSum;
+              }
+            }
+            cIdx2 += cell.colSpan;
+          }
+        }
         const headerRows = tbl.rows.map((r, i) => ({ r, i })).filter((x) => x.r.isHeader);
         const headerTotalH = headerRows.reduce((s, h) => s + rowHeights[h.i], 0);
         let localY = allowPageBreak ? cursorY + (prevParaSpaceAfter > 0 ? prevParaSpaceAfter : 4) : boxStartY ?? cursorY;
+        if (allowPageBreak && curPage.exclusions.length > 0) {
+          for (const ex of curPage.exclusions) {
+            if (localY + 12 > ex.topY && localY < ex.bottomY) {
+              localY = Math.max(localY, ex.bottomY + 4);
+            }
+          }
+        }
         if (allowPageBreak) {
           prevParaSpaceAfter = 0;
           prevParaStyleId = undefined;
@@ -12063,11 +12244,26 @@ button.accent {
             }
           }
         };
+        const measureHFBlocksHeight = (blocks) => {
+          let total = 0;
+          for (const blk of blocks) {
+            if (blk.kind === "paragraph") {
+              const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
+              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+              total += lines.reduce((s, l) => s + l.heightPt, 0);
+            } else {
+              total += measureTableHeight(blk, areaWidth);
+            }
+          }
+          return total;
+        };
         if (hdrBlocks.length > 0) {
           renderHFBlocks(hdrBlocks, Math.max(14, pg.headerDistPt));
         }
         if (ftrBlocks.length > 0) {
-          renderHFBlocks(ftrBlocks, pg.heightPt - Math.max(24, pg.footerDistPt + 14));
+          const ftrH = Math.min(120, Math.max(12, measureHFBlocksHeight(ftrBlocks)));
+          const ftrTopY = Math.max(pg.heightPt - pg.marginBottomPt + 4, pg.heightPt - Math.max(18, pg.footerDistPt) - ftrH);
+          renderHFBlocks(ftrBlocks, Math.min(pg.heightPt - ftrH - 8, ftrTopY));
         }
       });
       return { pages, anchors, bookmarkPages };
@@ -13555,7 +13751,7 @@ ${xrefOffset}
   }
 
   // src/main.ts
-  var APP_VERSION = "2.0.0";
+  var APP_VERSION = "2.1.0";
   var activeRunSeq = 0;
   function sameSet(a, b) {
     if (a.size !== b.size)

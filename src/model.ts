@@ -1956,10 +1956,20 @@ export function buildDocModel(
     tableCount++;
     const tblPr = firstChild(tbl, "tblPr");
     const tblStyleEl = tblPr ? firstChild(tblPr, "tblStyle") : undefined;
-    const tblStyle = resolveTableStyle(tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined);
+    const tblStyleId = tblStyleEl ? getAttr(tblStyleEl, "w:val") : undefined;
+    const tblStyle = resolveTableStyle(tblStyleId);
     const look = parseTableLook(tblPr);
     const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
-    const tblBorders: BoxBorders = { ...(tblStyle?.borders ?? {}), ...directBorders };
+    let tblBorders: BoxBorders = { ...(tblStyle?.borders ?? {}), ...directBorders };
+    // Word built-in TableGrid fallback when styles.xml omits explicit TableGrid borders
+    if (
+      tblStyleId &&
+      /grid/i.test(tblStyleId) &&
+      !tblBorders.top && !tblBorders.bottom && !tblBorders.left && !tblBorders.right && !tblBorders.insideH && !tblBorders.insideV
+    ) {
+      const gb: BorderSpec = { style: "single", widthPt: 0.5, color: "#BFBFBF" };
+      tblBorders = { top: gb, bottom: gb, left: gb, right: gb, insideH: gb, insideV: gb };
+    }
     const borderEntries = [tblBorders.top, tblBorders.bottom, tblBorders.left, tblBorders.right, tblBorders.insideH, tblBorders.insideV].filter(Boolean) as BorderSpec[];
     const hasExplicitBorders = borderEntries.length > 0;
     const isBorderless = hasExplicitBorders && borderEntries.every((b) => b.style === "none" || b.widthPt <= 0);

@@ -110,6 +110,40 @@ interface PdfImageResource {
   alphaCompressed?: boolean;
 }
 
+function jpegHasExifRotation(bytes: Uint8Array): boolean {
+  // Fast APP1 (0xFFE1) EXIF orientation scan: returns true if EXIF Orientation tag (0x0112) is 2..8
+  if (bytes.length < 16 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 2;
+  while (off + 4 < bytes.length && off < 65536) {
+    if (bytes[off] !== 0xff) break;
+    const marker = bytes[off + 1];
+    if (marker === 0xda || marker === 0xd9) break;
+    const segLen = view.getUint16(off + 2, false);
+    if (segLen < 2 || off + 2 + segLen > bytes.length) break;
+    if (marker === 0xe1 && segLen > 16) {
+      // "Exif\0\0"
+      if (bytes[off + 4] === 0x45 && bytes[off + 5] === 0x78 && bytes[off + 6] === 0x69 && bytes[off + 7] === 0x66) {
+        const tiff = off + 10;
+        const le = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
+        const ifdOff = tiff + view.getUint32(tiff + 4, le);
+        if (ifdOff + 2 <= off + 2 + segLen) {
+          const entries = view.getUint16(ifdOff, le);
+          for (let i = 0; i < entries && ifdOff + 2 + (i + 1) * 12 <= off + 2 + segLen; i++) {
+            const eOff = ifdOff + 2 + i * 12;
+            if (view.getUint16(eOff, le) === 0x0112) {
+              const orient = view.getUint16(eOff + 8, le);
+              return orient >= 2 && orient <= 8;
+            }
+          }
+        }
+      }
+    }
+    off += 2 + segLen;
+  }
+  return false;
+}
+
 async function preparePdfImage(
   bytes: Uint8Array,
   mime: string,
@@ -121,11 +155,25 @@ async function preparePdfImage(
   if (!insp.valid) return null;
   const effectiveBytes = insp.repairedBytes ?? bytes;
 
-  // 1. Direct lossless JPEG passthrough (/Filter /DCTDecode) with exact ColorSpace!
-  //    (Avoids re-encoding JPEGs and keeps 35MB photo-heavy docs ultra-fast!)
-  if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0 && !insp.jpegProgressive) {
-    const cs: PdfImageResource["colorSpace"] =
-      insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
+  if (!insp.browserRenderable) {
+    return null;
+  }
+
+  // Fast lossless /DCTDecode passthrough for standard non-rotated RGB/Grayscale JPEGs within 200-DPI budget!
+  // Route CMYK (4-comp), Progressive, EXIF-rotated, or oversized >2400px JPEGs through Canvas for exact browser parity!
+  const maxPxW = Math.max(180, Math.min(2400, Math.ceil((maxDisplayWPt * 200) / 72)));
+  const maxPxH = Math.max(180, Math.min(2400, Math.ceil((maxDisplayHPt * 200) / 72)));
+  if (
+    insp.format === "jpeg" &&
+    insp.width > 0 &&
+    insp.height > 0 &&
+    !insp.jpegProgressive &&
+    insp.jpegComponents !== 4 &&
+    insp.width <= maxPxW * 1.35 &&
+    insp.height <= maxPxH * 1.35 &&
+    !jpegHasExifRotation(effectiveBytes)
+  ) {
+    const cs: PdfImageResource["colorSpace"] = insp.jpegComponents === 1 ? "/DeviceGray" : "/DeviceRGB";
     return {
       name,
       width: insp.width,
@@ -137,13 +185,7 @@ async function preparePdfImage(
     };
   }
 
-  // Non-browser vector formats (EMF/WMF/TIFF/PDF) -> clean framed placeholder unless browser can render
-  if (!insp.browserRenderable) {
-    return null;
-  }
-
-  // 2. Browser Canvas decode (PNG, GIF, BMP, WebP, SVG, and Progressive JPEG)
-  //    Smart 200-DPI cap relative to display size prevents RAM spikes on 35MB docs while staying print-sharp!
+  // Browser Canvas decode (PNG, GIF, BMP, WebP, SVG, plus EXIF-rotated / CMYK / Progressive / Oversized JPEGs)!
   if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
     try {
       const blob = new Blob([effectiveBytes as unknown as BlobPart], { type: insp.mime || mime });
@@ -168,23 +210,39 @@ async function preparePdfImage(
           canvas.height = h;
           const ctx = canvas.getContext("2d");
           if (ctx) {
+            // Composite onto crisp white so transparent PNG logos/diagrams NEVER show black halos or black boxes!
+            ctx.fillStyle = "#FFFFFF";
+            ctx.fillRect(0, 0, w, h);
             ctx.drawImage(img, 0, 0, w, h);
+
+            // Photos (JPEG/WebP): re-encode as compact sRGB JPEG (/DCTDecode) with EXIF baked in!
+            if (insp.format === "jpeg" || insp.format === "webp") {
+              const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+              const comma = dataUrl.indexOf(",");
+              if (comma > 0 && dataUrl.startsWith("data:image/jpeg;base64,")) {
+                const bin = atob(dataUrl.slice(comma + 1));
+                const jpegBytes = new Uint8Array(bin.length);
+                for (let k = 0; k < bin.length; k++) jpegBytes[k] = bin.charCodeAt(k);
+                return {
+                  name,
+                  width: w,
+                  height: h,
+                  isJpeg: true,
+                  colorSpace: "/DeviceRGB",
+                  data: jpegBytes,
+                  compressed: false,
+                };
+              }
+            }
+
             const rgba = ctx.getImageData(0, 0, w, h).data;
             const rgb = new Uint8Array(w * h * 3);
-            const alpha = new Uint8Array(w * h);
-            let hasTransparency = false;
             for (let i = 0, p = 0; i < w * h; i++, p += 4) {
               rgb[i * 3] = rgba[p];
               rgb[i * 3 + 1] = rgba[p + 1];
               rgb[i * 3 + 2] = rgba[p + 2];
-              alpha[i] = rgba[p + 3];
-              if (rgba[p + 3] < 255) hasTransparency = true;
             }
             const compRgb = await deflateZlib(rgb);
-            let compAlpha: Uint8Array | undefined;
-            if (hasTransparency) {
-              compAlpha = (await deflateZlib(alpha)) ?? alpha;
-            }
             return {
               name,
               width: w,
@@ -193,8 +251,6 @@ async function preparePdfImage(
               colorSpace: "/DeviceRGB",
               data: compRgb ?? rgb,
               compressed: !!compRgb,
-              alphaData: hasTransparency ? compAlpha : undefined,
-              alphaCompressed: hasTransparency ? compAlpha !== alpha : undefined,
             };
           }
         }
@@ -202,11 +258,11 @@ async function preparePdfImage(
         URL.revokeObjectURL(url);
       }
     } catch {
-      // Fall through to JPEG passthrough if progressive JPEG failed canvas, or fallback swatch
+      // Fall through to JPEG passthrough or headless fallback swatch
     }
   }
 
-  // Progressive JPEG fallback when running headless without DOM Canvas (Bun tests)
+  // Headless / Node / Bun JPEG passthrough fallback when Canvas is unavailable
   if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0) {
     const cs: PdfImageResource["colorSpace"] =
       insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
@@ -639,9 +695,15 @@ function tokenizeParagraphAtoms(
   p: ParagraphBlock,
   imageMap: Map<string, PdfImageResource>,
   resolveDynamicText: (fieldKind?: string, fieldTarget?: string, fallback?: string) => string,
+  allowSideFloat = false,
+  availBoxW = 468,
 ): { inlineAtoms: LayoutAtom[]; floatAtoms: LayoutAtom[] } {
   const atoms: LayoutAtom[] = [];
   const floatAtoms: LayoutAtom[] = [];
+  // Check whether this paragraph has visible sibling text (a figure-only paragraph with <wp:anchor> MUST flow in-line so it pushes subsequent paragraphs & tables cleanly below it!)
+  const hasVisibleText = p.inlines.some(
+    (i) => (i.kind === "text" && !i.style.vanish && i.text.trim().length > 0) || i.kind === "math",
+  );
 
   for (const inl of p.inlines) {
     if (inl.kind === "bookmark") {
@@ -694,8 +756,18 @@ function tokenizeParagraphAtoms(
             placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
             link: inl.link,
           };
-      // Floating behindDoc / wrapNone / wrapSquare / wrapTight go to floating queue!
-      if (inl.anchor && (inl.anchor.behindDoc || inl.anchor.wrap === "none" || inl.anchor.wrap === "square" || inl.anchor.wrap === "tight")) {
+      // ONLY float <wp:anchor> when:
+      // 1) inside main flow (NEVER drop floating images inside table cells!), AND
+      // 2) either behindDoc watermark/backdrop, OR a genuine side-by-side square/tight float (<= 62% of box width) with sibling text!
+      // Wide figures (>62% width), figure-only paragraphs, wrapTopAndBottom, and wrapNone flow cleanly inline so ZERO text/tables EVER print on top of figures!
+      const canSideWrap =
+        allowSideFloat &&
+        inl.anchor &&
+        (inl.anchor.behindDoc ||
+          ((inl.anchor.wrap === "square" || inl.anchor.wrap === "tight") &&
+            hasVisibleText &&
+            atom.widthPt <= availBoxW * 0.62));
+      if (canSideWrap) {
         floatAtoms.push(atom);
       } else {
         atoms.push(atom);
@@ -808,6 +880,7 @@ function wrapAtoms(
   defaultTabStopPt = 36,
   indentLeftPt = 0,
   lineBoxForY?: (relY: number, isFirst: boolean) => { leftOffsetPt: number; availW: number },
+  maxVisualHPt = 620,
 ): WrappedLine[] {
   const lines: WrappedLine[] = [];
   let cur: LayoutAtom[] = [];
@@ -895,13 +968,16 @@ function wrapAtoms(
       continue;
     }
 
-    // Clamp oversized image / chart / placeholder to available column width proportionally
-    if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
-      const scale = availW / atom.imgW;
-      atom.imgW = availW;
-      atom.imgH = atom.imgH * scale;
-      atom.widthPt = atom.imgW;
-      atom.heightPt = atom.imgH;
+    // Clamp oversized image / chart / placeholder proportionally to BOTH available column width AND printable page height!
+    if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH) {
+      const safeMaxH = Math.max(72, maxVisualHPt);
+      if (atom.imgW > availW || atom.imgH > safeMaxH) {
+        const scale = Math.min(availW / atom.imgW, safeMaxH / atom.imgH);
+        atom.imgW = atom.imgW * scale;
+        atom.imgH = atom.imgH * scale;
+        atom.widthPt = atom.imgW;
+        atom.heightPt = atom.imgH;
+      }
     }
 
     // Break very long single word if wider than line
@@ -1083,6 +1159,38 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       return out;
     };
 
+    const estimateHeaderFooterH = (blocks: DocBlock[], areaW: number): number => {
+      let total = 0;
+      for (const blk of blocks) {
+        if (blk.kind === "paragraph") {
+          const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, (_fk, _ft, fb) => fb ?? "1");
+          const lines = wrapAtoms(inlineAtoms, areaW, areaW, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt, 0, undefined, 160);
+          total += lines.reduce((s, l) => s + l.heightPt, 0);
+        } else {
+          // Table in header/footer: sum rough row heights
+          for (const row of blk.rows) {
+            let maxH = Math.max(16, row.heightPt ?? 16);
+            for (const cell of row.cells) {
+              if (!cell.skipped) {
+                let ch = cell.padTopPt + cell.padBottomPt;
+                for (const cb of cell.blocks) {
+                  if (cb.kind === "paragraph") {
+                    const { inlineAtoms } = tokenizeParagraphAtoms(cb, imageMap, (_fk, _ft, fb) => fb ?? "1");
+                    const cw = Math.max(40, cell.widthPt - cell.padLeftPt - cell.padRightPt);
+                    const lines = wrapAtoms(inlineAtoms, cw, cw, Math.min(10.5, cb.style.runDefaults.fontSizePt), 1.15, cb.style.lineRule, cb.style.lineValPt, cb.style.tabStops, model.defaultTabStopPt, 0, undefined, 140);
+                    ch += lines.reduce((s, l) => s + l.heightPt, 0);
+                  }
+                }
+                if (ch > maxH) maxH = ch;
+              }
+            }
+            total += maxH;
+          }
+        }
+      }
+      return Math.min(180, total);
+    };
+
     const startPageForSection = (sec: DocSection, sectionPageIndex: number) => {
       curSec = sec;
       curColBounds = computeColBounds(sec);
@@ -1091,13 +1199,35 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       if (model.pageBackgroundColor) {
         bgOps.push(`q ${hexToRgbStr(model.pageBackgroundColor)} rg 0 0 ${fmt(sec.widthPt)} ${fmt(sec.heightPt)} re f Q`);
       }
+      const areaW = Math.max(100, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
+      const isFirst = sectionPageIndex === 0;
+      const pNumEst = sec.pgNumStart !== undefined ? sec.pgNumStart + sectionPageIndex : pages.length + 1;
+      const isEven = pNumEst % 2 === 0;
+      const activeHdr =
+        sec.titlePg && isFirst
+          ? sec.firstHeaderBlocks
+          : model.evenAndOddHeaders && isEven && sec.evenHeaderBlocks.length > 0
+            ? sec.evenHeaderBlocks
+            : sec.headerBlocks;
+      const activeFtr =
+        sec.titlePg && isFirst
+          ? sec.firstFooterBlocks
+          : model.evenAndOddHeaders && isEven && sec.evenFooterBlocks.length > 0
+            ? sec.evenFooterBlocks
+            : sec.footerBlocks;
+      // Match Word automatic header/footer expansion so tall banner headers NEVER overlap body text!
+      const hdrH = activeHdr.length > 0 ? estimateHeaderFooterH(activeHdr, areaW) : 0;
+      const ftrH = activeFtr.length > 0 ? estimateHeaderFooterH(activeFtr, areaW) : 0;
+      const effMarginTop = hdrH > 0 ? Math.max(sec.marginTopPt, Math.max(14, sec.headerDistPt) + hdrH + 8) : sec.marginTopPt;
+      const effMarginBottom = ftrH > 0 ? Math.max(sec.marginBottomPt, Math.max(18, sec.footerDistPt) + ftrH + 8) : sec.marginBottomPt;
+
       curPage = {
         sec,
         sectionPageIndex,
         widthPt: sec.widthPt,
         heightPt: sec.heightPt,
-        marginTopPt: sec.marginTopPt,
-        marginBottomPt: sec.marginBottomPt,
+        marginTopPt: effMarginTop,
+        marginBottomPt: effMarginBottom,
         marginLeftPt: sec.marginLeftPt,
         marginRightPt: sec.marginRightPt,
         headerDistPt: sec.headerDistPt,
@@ -1113,7 +1243,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         footnoteReservedH: 0,
       };
       pages.push(curPage);
-      cursorY = sec.marginTopPt;
+      cursorY = effMarginTop;
       prevParaSpaceAfter = 0;
       prevParaStyleId = undefined;
     };
@@ -1121,7 +1251,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
     const advanceColumnOrPage = () => {
       if (curColIdx + 1 < curColBounds.length) {
         curColIdx++;
-        cursorY = curSec.marginTopPt;
+        cursorY = curPage.marginTopPt;
         prevParaSpaceAfter = 0;
         prevParaStyleId = undefined;
       } else {
@@ -1343,9 +1473,13 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       paraStyle?: ParagraphBlock["style"],
       allowPageBreakRecord = true,
       listMarkerStyle?: ResolvedRunStyle,
+      minMarkerX?: number,
+      areaWidthAlreadyAdjustedForFirstLine = false,
     ) => {
       const lineLeftBase = areaLeft + (line.isFirstLine && !listMarker ? firstLineIndent : 0);
-      const effectiveAreaW = areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
+      const effectiveAreaW = areaWidthAlreadyAdjustedForFirstLine
+        ? areaWidth
+        : areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
       let startX = lineLeftBase;
       let extraSpace = 0;
 
@@ -1363,14 +1497,15 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       const baselineFromTop = topY + Math.max(line.maxFontPt * 0.88, line.heightPt - line.maxFontPt * 0.24);
       const pdfBaselineY = page.heightPt - baselineFromTop;
 
-      // Draw list marker on first line honoring Word's exact hanging indent!
+      // Draw list marker on first line honoring Word's exact hanging indent (clamped inside cells so bullets NEVER bleed into adjacent columns!)
       if (line.isFirstLine && listMarker && paraStyle) {
         const mStyle = listMarkerStyle ?? paraStyle.runDefaults;
         const mProf = resolveFontProfile(mStyle.fontFamily, mStyle.bold, mStyle.italic);
         const mSize = mStyle.fontSizePt;
         const mW = measureWordTextPt(listMarker, mProf, mSize);
         const hang = paraStyle.firstLinePt < 0 ? paraStyle.firstLinePt : -Math.max(14, mW + 6);
-        const markerX = Math.max(page.marginLeftPt * 0.4, areaLeft + hang);
+        const clampMinX = minMarkerX !== undefined ? minMarkerX : page.marginLeftPt * 0.4;
+        const markerX = Math.max(clampMinX, areaLeft + hang);
         emitEncodedWord(targetOps, page, listMarker, mProf, mSize, mStyle, markerX, pdfBaselineY);
       }
 
@@ -1635,9 +1770,19 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       const leftPadExtra = hasLeftBdr ? 8 : st.shading ? 4 : 0;
       const rightPadExtra = hasRightBdr ? 6 : st.shading ? 4 : 0;
 
-      const { inlineAtoms, floatAtoms } = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
+      const { inlineAtoms, floatAtoms } = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText, allowPageBreak, boxWidth);
 
-      // Place any floating <wp:anchor> drawings anchored to this paragraph!
+      // If a paragraph is a single block-level anchored figure with center/right posHAlign, honor its alignment!
+      let effParaAlign = st.align;
+      if (
+        inlineAtoms.length === 1 &&
+        (inlineAtoms[0].kind === "image" || inlineAtoms[0].kind === "placeholder") &&
+        inlineAtoms[0].anchor?.posHAlign
+      ) {
+        effParaAlign = inlineAtoms[0].anchor.posHAlign;
+      }
+
+      // Place any genuine side-wrapping / behindDoc floating <wp:anchor> drawings anchored to this paragraph!
       if (allowPageBreak && floatAtoms.length > 0) {
         for (const fa of floatAtoms) {
           placeFloatingAtom(fa, sec, boxLeft, boxWidth, localY);
@@ -1679,7 +1824,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
             };
           }
         : undefined;
-      const areaLeft = baseAreaLeft;
+      const maxPrintableH = Math.max(96, sec.heightPt - curPage.marginTopPt - curPage.marginBottomPt - 20);
       const lines = wrapAtoms(
         inlineAtoms,
         firstLineMaxW,
@@ -1692,6 +1837,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         model.defaultTabStopPt,
         st.indentLeftPt,
         lineBoxForY,
+        maxPrintableH,
       );
 
       const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
@@ -1795,6 +1941,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
 
         tryRecordParaAnchor(localY);
+        const usingLineAvail = onOrigPage && line.availWidthPt !== undefined;
         emitWrappedLine(
           curPage,
           lineTargetOps,
@@ -1802,12 +1949,14 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           curLineAreaLeft,
           lineEffAreaW,
           localY,
-          st.align,
+          effParaAlign,
           st.firstLinePt,
           p.listMarker,
           st,
           allowPageBreak,
           p.listMarkerStyle,
+          allowPageBreak ? undefined : boxLeft,
+          usingLineAvail,
         );
         if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
           const lyTop = curPage.heightPt - localY;
@@ -1856,6 +2005,25 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
       if (Math.abs(targetW - sumW) > 1 && sumW > 0) {
         const sc = targetW / sumW;
         for (let i = 0; i < colWidths.length; i++) colWidths[i] *= sc;
+      }
+      // Word AutoFit minimum-column-width guard: prevent ultra-narrow tblGrid columns (<34pt) from shredding words vertically!
+      if (colWidths.length >= 2 && colWidths.length <= 10) {
+        const minColW = Math.min(36, (targetW / colWidths.length) * 0.65);
+        let deficit = 0;
+        let slackSum = 0;
+        for (let i = 0; i < colWidths.length; i++) {
+          if (colWidths[i] < minColW) deficit += minColW - colWidths[i];
+          else slackSum += colWidths[i] - minColW;
+        }
+        if (deficit > 1 && slackSum > deficit) {
+          for (let i = 0; i < colWidths.length; i++) {
+            if (colWidths[i] < minColW) {
+              colWidths[i] = minColW;
+            } else {
+              colWidths[i] -= deficit * ((colWidths[i] - minColW) / slackSum);
+            }
+          }
+        }
       }
       return colWidths;
     };
@@ -1945,9 +2113,37 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         return maxH;
       });
 
+      // Second pass for vertically merged cells (rowSpan > 1): ensure spanned rows are tall enough so text NEVER spills out!
+      for (let rIdx2 = 0; rIdx2 < tbl.rows.length; rIdx2++) {
+        let cIdx2 = 0;
+        for (const cell of tbl.rows[rIdx2].cells) {
+          let cw = 0;
+          for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx2 + k] ?? 60;
+          if (!cell.skipped && cell.rowSpan > 1) {
+            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            const neededH = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
+            const endRow = Math.min(tbl.rows.length - 1, rIdx2 + cell.rowSpan - 1);
+            let spanSum = 0;
+            for (let s = rIdx2; s <= endRow; s++) spanSum += rowHeights[s];
+            if (neededH > spanSum) {
+              rowHeights[endRow] += neededH - spanSum;
+            }
+          }
+          cIdx2 += cell.colSpan;
+        }
+      }
+
       const headerRows = tbl.rows.map((r, i) => ({ r, i })).filter((x) => x.r.isHeader);
       const headerTotalH = headerRows.reduce((s, h) => s + rowHeights[h.i], 0);
       let localY = allowPageBreak ? cursorY + (prevParaSpaceAfter > 0 ? prevParaSpaceAfter : 4) : (boxStartY ?? cursorY);
+      // Clear any active floating image exclusions on curPage so tables NEVER draw on top of floating figures!
+      if (allowPageBreak && curPage.exclusions.length > 0) {
+        for (const ex of curPage.exclusions) {
+          if (localY + 12 > ex.topY && localY < ex.bottomY) {
+            localY = Math.max(localY, ex.bottomY + 4);
+          }
+        }
+      }
       if (allowPageBreak) {
         prevParaSpaceAfter = 0;
         prevParaStyleId = undefined;
@@ -2385,11 +2581,27 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
       };
 
+      const measureHFBlocksHeight = (blocks: DocBlock[]): number => {
+        let total = 0;
+        for (const blk of blocks) {
+          if (blk.kind === "paragraph") {
+            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
+            const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+            total += lines.reduce((s, l) => s + l.heightPt, 0);
+          } else {
+            total += measureTableHeight(blk, areaWidth);
+          }
+        }
+        return total;
+      };
+
       if (hdrBlocks.length > 0) {
         renderHFBlocks(hdrBlocks, Math.max(14, pg.headerDistPt));
       }
       if (ftrBlocks.length > 0) {
-        renderHFBlocks(ftrBlocks, pg.heightPt - Math.max(24, pg.footerDistPt + 14));
+        const ftrH = Math.min(120, Math.max(12, measureHFBlocksHeight(ftrBlocks)));
+        const ftrTopY = Math.max(pg.heightPt - pg.marginBottomPt + 4, pg.heightPt - Math.max(18, pg.footerDistPt) - ftrH);
+        renderHFBlocks(ftrBlocks, Math.min(pg.heightPt - ftrH - 8, ftrTopY));
       }
     });
 

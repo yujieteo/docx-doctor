@@ -343,10 +343,41 @@ export function segmentTextByEncoding(text: string, profile: FontMetricProfile):
       }
       continue;
     }
-    if (cp === 0x00ad) continue; // soft hyphen
-    if (cp === 0x2010 || cp === 0x2011) {
+    if (cp === 0x00ad || cp === 0x200b || cp === 0x200c || cp === 0x200d || cp === 0x2060 || cp === 0xfeff) continue; // zero-width / soft hyphen
+    if ((cp >= 0x2000 && cp <= 0x200a) || cp === 0x202f || cp === 0x205f) {
+      const w = isMono ? 600 : Math.round(table[0] * (cp === 0x2009 || cp === 0x202f ? 0.65 : 1.0));
+      pushByteSeg("winansi", 0x20, " ", w);
+      continue;
+    }
+    if (cp === 0x3000) {
+      const w = isMono ? 600 : table[0] * 2;
+      pushByteSeg("winansi", 0x20, " ", w);
+      continue;
+    }
+    if (cp === 0x2010 || cp === 0x2011 || cp === 0x2012) {
       const w = isMono ? 600 : table[0x2d - 32];
       pushByteSeg("winansi", 0x2d, "-", w);
+      continue;
+    }
+    if (cp === 0x2015) {
+      pushByteSeg("winansi", 0x97, "\u2014", isMono ? 600 : 900);
+      continue;
+    }
+    if (cp === 0x2032) {
+      pushByteSeg("winansi", 0x27, "'", isMono ? 600 : table[0x27 - 32]);
+      continue;
+    }
+    if (cp === 0x2033) {
+      pushByteSeg("winansi", 0x22, '"', isMono ? 600 : table[0x22 - 32]);
+      continue;
+    }
+    // Typographic Latin ligatures -> clean vector ASCII letters instead of blurry sprites
+    if (cp >= 0xfb00 && cp <= 0xfb04) {
+      const lig = cp === 0xfb00 ? "ff" : cp === 0xfb01 ? "fi" : cp === 0xfb02 ? "fl" : cp === 0xfb03 ? "ffi" : "ffl";
+      for (let k = 0; k < lig.length; k++) {
+        const lc = lig.charCodeAt(k);
+        pushByteSeg("winansi", lc, lig[k], isMono ? 600 : table[lc - 32]);
+      }
       continue;
     }
     if (cp >= 0x20 && cp <= 0x7e) {
