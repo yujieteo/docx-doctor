@@ -4,7 +4,7 @@ import { buildTortureCorruptDocx, buildTruncatedZipDocx } from "./samples";
 import type { Diagnostic, RepairMode, RepairOptions, RepairResult } from "./types";
 import { crc32 } from "./zip";
 
-const APP_VERSION = "1.5.2";
+const APP_VERSION = "2.0.0";
 
 type TabId = "preview" | "diagnostics" | "links" | "package";
 
@@ -98,6 +98,44 @@ function downloadBlob(bytes: Uint8Array | string, filename: string, mime: string
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+function printStandaloneHtml(html: string) {
+  const existing = document.getElementById("docxDoctorPrintFrame");
+  if (existing) existing.remove();
+  const iframe = document.createElement("iframe");
+  iframe.id = "docxDoctorPrintFrame";
+  iframe.style.position = "fixed";
+  iframe.style.right = "0";
+  iframe.style.bottom = "0";
+  iframe.style.width = "0";
+  iframe.style.height = "0";
+  iframe.style.border = "0";
+  iframe.style.visibility = "hidden";
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+  if (!doc || !iframe.contentWindow) {
+    iframe.remove();
+    showToast("Print dialog unavailable in this browser context.");
+    return;
+  }
+  doc.open();
+  doc.write(html);
+  doc.close();
+  // Wait for embedded images/SVG to settle before triggering native Print / Save as PDF
+  const triggerPrint = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } finally {
+      setTimeout(() => iframe.remove(), 60000);
+    }
+  };
+  if (doc.readyState === "complete") {
+    setTimeout(triggerPrint, 80);
+  } else {
+    iframe.onload = () => setTimeout(triggerPrint, 80);
+  }
 }
 
 function formatXmlPretty(xml: string): string {
@@ -266,7 +304,8 @@ function renderTopbar(): string {
               ? `Export Original .docx (unmodified · ${fmtBytes(r.stats.repairedDocxBytes)})`
               : `Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})`
         }</button>
-        <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""}>Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""} title="Direct offline vector PDF 1.7 with calibrated Word font metrics, clickable links, outlines, charts, and page-bottom footnotes">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnPrintPdf" ${state.busy ? "disabled" : ""} title="Open native browser Print / Save as PDF using your installed system Word fonts (Calibri, Cambria, CJK) with exact @page dimensions">Print / System-Font PDF</button>
         <button id="btnDlHtml" ${state.busy ? "disabled" : ""}>Export .html</button>
         <button id="btnDlReport" ${state.busy ? "disabled" : ""}>Report .json</button>
       `
@@ -864,6 +903,11 @@ function bindEvents() {
     const outName = `${baseNameNoExt(r.filename)}-fixed.pdf`;
     downloadBlob(r.fixedPdfBytes, outName, "application/pdf");
     showToast(`Exported ${outName} (${fmtBytes(r.fixedPdfBytes.length)})`);
+  });
+
+  document.getElementById("btnPrintPdf")?.addEventListener("click", () => {
+    printStandaloneHtml(r.standaloneHtml);
+    showToast("Opened system-font Print / Save as PDF dialog");
   });
 
   document.getElementById("btnDlHtml")?.addEventListener("click", () => {

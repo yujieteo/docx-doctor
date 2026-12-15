@@ -33,6 +33,7 @@ export interface ResolvedRunStyle {
   bold: boolean;
   italic: boolean;
   underline: string | null; // single, double, dotted, dashed, wave
+  underlineColor?: string | null;
   strike: boolean;
   dstrike: boolean;
   caps: boolean;
@@ -42,6 +43,9 @@ export interface ResolvedRunStyle {
   highlight: string | null; // #RRGGBB
   shading: string | null; // #RRGGBB
   vanish: boolean;
+  letterSpacingPt?: number;
+  charScalePct?: number;
+  positionPt?: number;
 }
 
 export interface TabStopSpec {
@@ -59,6 +63,8 @@ export interface ResolvedParaStyle {
   spaceBeforePt: number;
   spaceAfterPt: number;
   lineHeight: number; // multiplier e.g. 1.15
+  lineRule: "auto" | "exact" | "atLeast";
+  lineValPt: number; // pt value when lineRule is exact or atLeast
   indentLeftPt: number;
   indentRightPt: number;
   firstLinePt: number; // negative for hanging
@@ -67,7 +73,47 @@ export interface ResolvedParaStyle {
   tabStops: TabStopSpec[];
   pageBreakBefore: boolean;
   keepNext: boolean;
+  keepLines: boolean;
+  widowControl: boolean;
+  contextualSpacing: boolean;
   runDefaults: ResolvedRunStyle;
+}
+
+export interface ImageCropSpec {
+  left: number;   // 0..1 fraction
+  top: number;    // 0..1 fraction
+  right: number;  // 0..1 fraction
+  bottom: number; // 0..1 fraction
+}
+
+export interface AnchorSpec {
+  behindDoc: boolean;
+  wrap: "inline" | "topAndBottom" | "square" | "tight" | "none";
+  posHRel: "page" | "margin" | "column";
+  posHAlign?: "left" | "center" | "right";
+  posHOffsetPt?: number;
+  posVRel: "page" | "margin" | "paragraph" | "line";
+  posVAlign?: "top" | "center" | "bottom";
+  posVOffsetPt?: number;
+  distLPt: number;
+  distRPt: number;
+  distTPt: number;
+  distBPt: number;
+}
+
+export interface ChartSeriesModel {
+  name: string;
+  values: number[];
+  color: string;
+}
+
+export interface ChartModel {
+  chartType: "bar" | "column" | "line" | "pie" | "area";
+  title: string;
+  categories: string[];
+  series: ChartSeriesModel[];
+  widthPt: number;
+  heightPt: number;
 }
 
 export interface DocLink {
@@ -115,6 +161,13 @@ export type DocInline =
       heightPt: number;
       alt: string;
       link?: DocLink;
+      crop?: ImageCropSpec;
+      anchor?: AnchorSpec;
+      rotationDeg?: number;
+    }
+  | {
+      kind: "chart";
+      chart: ChartModel;
     }
   | {
       kind: "footnoteRef";
@@ -159,6 +212,8 @@ export interface TableCellModel {
 export interface TableRowModel {
   isHeader: boolean;
   cantSplit: boolean;
+  heightPt?: number;
+  heightRule?: "auto" | "exact" | "atLeast";
   cells: TableCellModel[];
 }
 
@@ -166,12 +221,31 @@ export interface TableBlock {
   kind: "table";
   colWidthsPt: number[];
   totalWidthPt: number;
+  tableWidthPt?: number;
+  tableWidthPct?: number; // 0..100
+  indentLeftPt: number;
   align: "left" | "center" | "right";
   borders: BoxBorders;
+  hasExplicitBorders: boolean;
+  isBorderless: boolean;
+  isTextBox?: boolean;
+  roundedPt?: number;
   rows: TableRowModel[];
 }
 
 export type DocBlock = ParagraphBlock | TableBlock;
+
+export interface SectionColumns {
+  count: number;
+  spacePt: number;
+  widthsPt?: number[];
+  sep: boolean;
+}
+
+export interface PageBordersSpec extends BoxBorders {
+  offsetFrom: "page" | "text";
+  spacePt: number;
+}
 
 export interface DocSection {
   widthPt: number;
@@ -183,8 +257,17 @@ export interface DocSection {
   headerDistPt: number;
   footerDistPt: number;
   breakType: string;
+  columns: SectionColumns;
+  titlePg: boolean;
+  pgNumStart?: number;
+  pgNumFmt?: string;
+  pageBorders?: PageBordersSpec;
   headerBlocks: DocBlock[];
   footerBlocks: DocBlock[];
+  firstHeaderBlocks: DocBlock[];
+  firstFooterBlocks: DocBlock[];
+  evenHeaderBlocks: DocBlock[];
+  evenFooterBlocks: DocBlock[];
   blocks: DocBlock[];
 }
 
@@ -212,6 +295,9 @@ export interface DocMetadata {
 
 export interface DocModel {
   metadata: DocMetadata;
+  defaultTabStopPt: number;
+  evenAndOddHeaders: boolean;
+  pageBackgroundColor: string | null;
   sections: DocSection[];
   footnotes: NoteModel[];
   endnotes: NoteModel[];
@@ -250,7 +336,9 @@ const DEFAULT_PARA_STYLE: ResolvedParaStyle = {
   align: "left",
   spaceBeforePt: 0,
   spaceAfterPt: 6,
-  lineHeight: 1.25,
+  lineHeight: 1.15,
+  lineRule: "auto",
+  lineValPt: 0,
   indentLeftPt: 0,
   indentRightPt: 0,
   firstLinePt: 0,
@@ -259,6 +347,9 @@ const DEFAULT_PARA_STYLE: ResolvedParaStyle = {
   tabStops: [],
   pageBreakBefore: false,
   keepNext: false,
+  keepLines: false,
+  widowControl: true,
+  contextualSpacing: false,
   runDefaults: { ...DEFAULT_RUN_STYLE },
 };
 
@@ -508,6 +599,23 @@ function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined, them
   if (u) {
     const uv = (getAttr(u, "w:val") ?? "single").toLowerCase();
     out.underline = uv === "none" ? null : uv;
+    const uCol = resolveColorFromEl(u, theme);
+    if (uCol) out.underlineColor = uCol;
+  }
+  const spacingEl = firstChild(rPr, "spacing");
+  if (spacingEl) {
+    const sv = parseFloat(getAttr(spacingEl, "w:val") ?? "");
+    if (Number.isFinite(sv)) out.letterSpacingPt = sv / 20;
+  }
+  const wEl = firstChild(rPr, "w");
+  if (wEl) {
+    const wv = parseFloat(getAttr(wEl, "w:val") ?? "");
+    if (Number.isFinite(wv) && wv >= 20 && wv <= 400) out.charScalePct = wv;
+  }
+  const posEl = firstChild(rPr, "position");
+  if (posEl) {
+    const pv = parseFloat(getAttr(posEl, "w:val") ?? "");
+    if (Number.isFinite(pv)) out.positionPt = pv / 2; // half-points
   }
   const strike = parseBoolToggle(firstChild(rPr, "strike"));
   if (strike !== undefined) out.strike = strike;
@@ -584,8 +692,19 @@ function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined, th
     const line = parseFloat(getAttr(sp, "w:line") ?? "");
     const rule = (getAttr(sp, "w:lineRule") ?? "auto").toLowerCase();
     if (Number.isFinite(line) && line > 0) {
-      if (rule === "auto") out.lineHeight = Math.max(1.0, Math.min(3.0, line / 240));
-      else out.lineHeight = Math.max(1.0, Math.min(3.0, (line / 20) / Math.max(8, out.runDefaults.fontSizePt)));
+      if (rule === "exact") {
+        out.lineRule = "exact";
+        out.lineValPt = Math.max(6, line / 20);
+        out.lineHeight = Math.max(0.85, Math.min(3.5, out.lineValPt / Math.max(8, out.runDefaults.fontSizePt)));
+      } else if (rule === "atleast") {
+        out.lineRule = "atLeast";
+        out.lineValPt = Math.max(6, line / 20);
+        out.lineHeight = Math.max(1.0, Math.min(3.5, out.lineValPt / Math.max(8, out.runDefaults.fontSizePt)));
+      } else {
+        out.lineRule = "auto";
+        out.lineValPt = 0;
+        out.lineHeight = Math.max(0.95, Math.min(3.5, line / 240));
+      }
     }
   }
 
@@ -616,12 +735,16 @@ function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined, th
   if (tabsEl) {
     for (const t of childElements(tabsEl, "tab")) {
       const valRaw = (getAttr(t, "w:val") ?? "left").toLowerCase();
-      if (valRaw === "clear") continue;
       const posPt = twipsToPt(getAttr(t, "w:pos"), 0);
+      if (valRaw === "clear") {
+        out.tabStops = out.tabStops.filter((ts) => Math.abs(ts.posPt - posPt) > 1);
+        continue;
+      }
       if (posPt > 0) {
         const val = valRaw === "right" ? "right" : valRaw === "center" ? "center" : valRaw === "decimal" ? "decimal" : "left";
         const ldrRaw = (getAttr(t, "w:leader") ?? "none").toLowerCase();
         const leader = ldrRaw === "dot" ? "dot" : ldrRaw === "hyphen" ? "hyphen" : ldrRaw === "underscore" ? "underscore" : "none";
+        out.tabStops = out.tabStops.filter((ts) => Math.abs(ts.posPt - posPt) > 1);
         out.tabStops.push({ posPt, val, leader });
       }
     }
@@ -635,6 +758,18 @@ function applyParaProps(base: ResolvedParaStyle, pPr: XmlElement | undefined, th
   if (firstChild(pPr, "keepNext")) {
     const v = parseBoolToggle(firstChild(pPr, "keepNext"));
     if (v !== undefined) out.keepNext = v;
+  }
+  if (firstChild(pPr, "keepLines")) {
+    const v = parseBoolToggle(firstChild(pPr, "keepLines"));
+    if (v !== undefined) out.keepLines = v;
+  }
+  if (firstChild(pPr, "widowControl")) {
+    const v = parseBoolToggle(firstChild(pPr, "widowControl"));
+    if (v !== undefined) out.widowControl = v;
+  }
+  if (firstChild(pPr, "contextualSpacing")) {
+    const v = parseBoolToggle(firstChild(pPr, "contextualSpacing"));
+    if (v !== undefined) out.contextualSpacing = v;
   }
 
   const ol = firstChild(pPr, "outlineLvl");
@@ -673,7 +808,7 @@ function toAlpha(num: number): string {
   return res;
 }
 
-function formatNumValue(n: number, fmt: string): string {
+export function formatNumValue(n: number, fmt: string): string {
   switch (fmt) {
     case "lowerLetter": return toAlpha(n).toLowerCase();
     case "upperLetter": return toAlpha(n);
@@ -684,6 +819,178 @@ function formatNumValue(n: number, fmt: string): string {
     case "none": return "";
     default: return String(n);
   }
+}
+
+function parseAnchorFromDrawing(drawingEl: XmlElement): AnchorSpec | undefined {
+  const anchorEl = firstChild(drawingEl, "anchor");
+  if (!anchorEl) return undefined;
+  const behindDoc = (getAttr(anchorEl, "behindDoc") ?? "0") === "1";
+  const distLPt = (parseFloat(getAttr(anchorEl, "distL") ?? "114300") || 0) / 12700;
+  const distRPt = (parseFloat(getAttr(anchorEl, "distR") ?? "114300") || 0) / 12700;
+  const distTPt = (parseFloat(getAttr(anchorEl, "distT") ?? "0") || 0) / 12700;
+  const distBPt = (parseFloat(getAttr(anchorEl, "distB") ?? "0") || 0) / 12700;
+
+  let wrap: AnchorSpec["wrap"] = "topAndBottom";
+  if (firstChild(anchorEl, "wrapNone")) wrap = "none";
+  else if (firstChild(anchorEl, "wrapSquare")) wrap = "square";
+  else if (firstChild(anchorEl, "wrapTight") || firstChild(anchorEl, "wrapThrough")) wrap = "tight";
+  else if (firstChild(anchorEl, "wrapTopAndBottom")) wrap = "topAndBottom";
+
+  const posH = firstChild(anchorEl, "positionH");
+  let posHRel: AnchorSpec["posHRel"] = "column";
+  let posHAlign: AnchorSpec["posHAlign"];
+  let posHOffsetPt: number | undefined;
+  if (posH) {
+    const rf = (getAttr(posH, "relativeFrom") ?? "column").toLowerCase();
+    posHRel = rf === "page" ? "page" : rf === "margin" ? "margin" : "column";
+    const al = firstChild(posH, "align");
+    const off = firstChild(posH, "posOffset");
+    if (al) {
+      const av = getTextContent(al).trim().toLowerCase();
+      if (av === "left" || av === "center" || av === "right") posHAlign = av;
+    } else if (off) {
+      const v = parseFloat(getTextContent(off).trim());
+      if (Number.isFinite(v)) posHOffsetPt = v / 12700;
+    }
+  }
+
+  const posV = firstChild(anchorEl, "positionV");
+  let posVRel: AnchorSpec["posVRel"] = "paragraph";
+  let posVAlign: AnchorSpec["posVAlign"];
+  let posVOffsetPt: number | undefined;
+  if (posV) {
+    const rf = (getAttr(posV, "relativeFrom") ?? "paragraph").toLowerCase();
+    posVRel = rf === "page" ? "page" : rf === "margin" ? "margin" : rf === "line" ? "line" : "paragraph";
+    const al = firstChild(posV, "align");
+    const off = firstChild(posV, "posOffset");
+    if (al) {
+      const av = getTextContent(al).trim().toLowerCase();
+      if (av === "top" || av === "center" || av === "bottom") posVAlign = av;
+    } else if (off) {
+      const v = parseFloat(getTextContent(off).trim());
+      if (Number.isFinite(v)) posVOffsetPt = v / 12700;
+    }
+  }
+
+  return { behindDoc, wrap, posHRel, posHAlign, posHOffsetPt, posVRel, posVAlign, posVOffsetPt, distLPt, distRPt, distTPt, distBPt };
+}
+
+function parseCropFromDrawing(drawingEl: XmlElement): ImageCropSpec | undefined {
+  const srcRect = findAll(drawingEl, "srcRect")[0];
+  if (!srcRect) return undefined;
+  const parsePct = (attr: string) => {
+    const v = parseFloat(getAttr(srcRect, attr) ?? "0");
+    return Number.isFinite(v) && v > 0 && v < 95000 ? v / 100000 : 0;
+  };
+  const left = parsePct("l");
+  const top = parsePct("t");
+  const right = parsePct("r");
+  const bottom = parsePct("b");
+  if (left === 0 && top === 0 && right === 0 && bottom === 0) return undefined;
+  if (left + right >= 0.95 || top + bottom >= 0.95) return undefined;
+  return { left, top, right, bottom };
+}
+
+function parseChartXml(chartDoc: XmlElement, widthPt: number, heightPt: number, theme: ThemeContext): ChartModel | null {
+  const plotArea = findAll(chartDoc, "plotArea")[0];
+  if (!plotArea) return null;
+
+  let chartType: ChartModel["chartType"] = "column";
+  let chartEl =
+    findAll(plotArea, "barChart")[0] ??
+    findAll(plotArea, "bar3DChart")[0] ??
+    findAll(plotArea, "lineChart")[0] ??
+    findAll(plotArea, "line3DChart")[0] ??
+    findAll(plotArea, "pieChart")[0] ??
+    findAll(plotArea, "pie3DChart")[0] ??
+    findAll(plotArea, "doughnutChart")[0] ??
+    findAll(plotArea, "areaChart")[0];
+  if (!chartEl) return null;
+
+  const cln = localName(chartEl.name).toLowerCase();
+  if (cln.includes("bar")) {
+    const barDir = firstChild(chartEl, "barDir");
+    chartType = (barDir ? getAttr(barDir, "val") : "col") === "bar" ? "bar" : "column";
+  } else if (cln.includes("line")) {
+    chartType = "line";
+  } else if (cln.includes("pie") || cln.includes("doughnut")) {
+    chartType = "pie";
+  } else if (cln.includes("area")) {
+    chartType = "area";
+  }
+
+  // Extract chart title
+  const titleEl = findAll(chartDoc, "title")[0];
+  const title = titleEl ? findAll(titleEl, "t").map((t) => getTextContent(t)).join("").trim() : "";
+
+  const palette = [
+    theme.colors.get("accent1") ?? "#4472C4",
+    theme.colors.get("accent2") ?? "#ED7D31",
+    theme.colors.get("accent3") ?? "#A5A5A5",
+    theme.colors.get("accent4") ?? "#FFC000",
+    theme.colors.get("accent5") ?? "#5B9BD5",
+    theme.colors.get("accent6") ?? "#70AD47",
+  ];
+
+  const categories: string[] = [];
+  const series: ChartSeriesModel[] = [];
+
+  for (const ser of childElements(chartEl, "ser")) {
+    const tx = firstChild(ser, "tx");
+    let serName = `Series ${series.length + 1}`;
+    if (tx) {
+      const vEl = findAll(tx, "v")[0];
+      if (vEl && getTextContent(vEl).trim()) serName = getTextContent(vEl).trim();
+    }
+    // Extract categories from first series that provides them
+    if (categories.length === 0) {
+      const cat = firstChild(ser, "cat");
+      if (cat) {
+        for (const pt of findAll(cat, "pt")) {
+          const v = firstChild(pt, "v");
+          categories.push(v ? getTextContent(v).trim() : "");
+        }
+      }
+    }
+    // Extract numeric values
+    const valEl = firstChild(ser, "val");
+    const values: number[] = [];
+    if (valEl) {
+      for (const pt of findAll(valEl, "pt")) {
+        const v = firstChild(pt, "v");
+        const num = parseFloat(v ? getTextContent(v).trim() : "0");
+        values.push(Number.isFinite(num) ? num : 0);
+      }
+    }
+    // Optional explicit series color
+    const spPr = firstChild(ser, "spPr");
+    const sf = spPr ? firstChild(spPr, "solidFill") : undefined;
+    const srgb = sf ? firstChild(sf, "srgbClr") : undefined;
+    const sch = sf ? firstChild(sf, "schemeClr") : undefined;
+    const color =
+      (srgb ? parseColorVal(getAttr(srgb, "val")) : null) ??
+      (sch ? resolveThemeColor(theme, getAttr(sch, "val")) : null) ??
+      palette[series.length % palette.length];
+
+    if (values.length > 0) {
+      series.push({ name: serName, values, color });
+    }
+  }
+
+  if (series.length === 0) return null;
+  if (categories.length === 0) {
+    const maxLen = Math.max(...series.map((s) => s.values.length));
+    for (let i = 0; i < maxLen; i++) categories.push(String(i + 1));
+  }
+
+  return {
+    chartType,
+    title,
+    categories,
+    series,
+    widthPt: widthPt > 0 ? widthPt : 380,
+    heightPt: heightPt > 0 ? heightPt : 220,
+  };
 }
 
 interface NumLevelDef {
@@ -789,6 +1096,23 @@ export function buildDocModel(
     ? safeDecodeOpcPath(resolveOpcTarget(relsPathForPart(opc.mainDocumentPath), themeRel.target))
     : "word/theme/theme1.xml";
   const theme = parseThemeXml(opc.xmlDocs.get(themePath) ?? opc.xmlDocs.get("word/theme/theme1.xml"));
+
+  // 1c. Parse word/settings.xml (defaultTabStop, evenAndOddHeaders) & <w:background>
+  let defaultTabStopPt = 36; // Word default = 0.5 inch = 720 twips = 36 pt
+  let evenAndOddHeaders = false;
+  const settingsDoc = opc.xmlDocs.get("word/settings.xml");
+  if (settingsDoc) {
+    const dts = firstChild(settingsDoc, "defaultTabStop");
+    if (dts) {
+      const pt = twipsToPt(getAttr(dts, "w:val"), 36);
+      if (pt >= 6 && pt <= 288) defaultTabStopPt = pt;
+    }
+    const eoh = firstChild(settingsDoc, "evenAndOddHeaders");
+    if (eoh) evenAndOddHeaders = parseBoolToggle(eoh) ?? true;
+  }
+  const mainDocPre = opc.xmlDocs.get(opc.mainDocumentPath);
+  const bgEl = mainDocPre ? firstChild(mainDocPre, "background") : undefined;
+  const pageBackgroundColor = bgEl ? resolveColorFromEl(bgEl, theme) : null;
 
   // 2. Parse styles.xml into style cascade resolver (paragraphs, runs, AND full conditional table styles!)
   const stylesDoc = opc.xmlDocs.get("word/styles.xml");
@@ -1020,6 +1344,7 @@ export function buildDocModel(
   const abstractLevels = new Map<string, Map<number, NumLevelDef>>();
   const numToAbstract = new Map<string, string>();
   const numCounters = new Map<string, number[]>(); // numId -> counters[0..8]
+  const numStartOverrides = new Map<string, Map<number, number>>();
   const numDoc = opc.xmlDocs.get("word/numbering.xml");
   if (numDoc) {
     for (const an of childElements(numDoc, "abstractNum")) {
@@ -1054,7 +1379,22 @@ export function buildDocModel(
       const nid = getAttr(nm, "w:numId");
       const aidEl = firstChild(nm, "abstractNumId");
       const aid = aidEl ? getAttr(aidEl, "w:val") : undefined;
-      if (nid && aid) numToAbstract.set(nid, aid);
+      if (nid && aid) {
+        numToAbstract.set(nid, aid);
+        for (const lo of childElements(nm, "lvlOverride")) {
+          const ilvl = parseInt(getAttr(lo, "w:ilvl") ?? "0", 10);
+          const so = firstChild(lo, "startOverride");
+          const sv = so ? parseInt(getAttr(so, "w:val") ?? "", 10) : NaN;
+          if (!Number.isNaN(ilvl) && !Number.isNaN(sv)) {
+            let m = numStartOverrides.get(nid);
+            if (!m) {
+              m = new Map();
+              numStartOverrides.set(nid, m);
+            }
+            m.set(ilvl, sv);
+          }
+        }
+      }
     }
   }
 
@@ -1072,12 +1412,13 @@ export function buildDocModel(
       indentLeftPt: (ilvl + 1) * 24,
       hangingPt: 18,
     };
+    const startVal = numStartOverrides.get(numId)?.get(ilvl) ?? def.start;
     let counters = numCounters.get(numId);
     if (!counters) {
       counters = new Array<number>(9).fill(0);
       numCounters.set(numId, counters);
     }
-    if (counters[ilvl] === 0) counters[ilvl] = def.start;
+    if (counters[ilvl] === 0) counters[ilvl] = startVal;
     else counters[ilvl]++;
     // Reset deeper levels
     for (let k = ilvl + 1; k < 9; k++) counters[k] = 0;
@@ -1199,6 +1540,9 @@ export function buildDocModel(
       heightPtIn: number,
       alt: string,
       link?: DocLink,
+      crop?: ImageCropSpec,
+      anchor?: AnchorSpec,
+      rotationDeg?: number,
     ) => {
       const rel = relById.get(rid);
       if (!rel || rel.targetMode) return;
@@ -1228,6 +1572,9 @@ export function buildDocModel(
         heightPt,
         alt,
         link,
+        crop,
+        anchor,
+        rotationDeg,
       });
     };
 
@@ -1350,44 +1697,94 @@ export function buildDocModel(
             pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
           }
         } else if (ln === "drawing") {
+          const ext = findAll(ch, "extent")[0];
+          const cx = parseInt(ext ? (getAttr(ext, "cx") ?? "0") : "0", 10);
+          const cy = parseInt(ext ? (getAttr(ext, "cy") ?? "0") : "0", 10);
+          const wPt = cx > 0 ? cx / 12700 : 0;
+          const hPt = cy > 0 ? cy / 12700 : 0;
+          const anchorSpec = parseAnchorFromDrawing(ch);
           const blip = findAll(ch, "blip")[0];
           const embed = blip ? getAttr(blip, "r:embed") : undefined;
+          const chartRef = !embed ? findAll(ch, "chart")[0] : undefined;
+          const chartRid = chartRef ? getAttr(chartRef, "r:id") : undefined;
+
           if (embed) {
-            const ext = findAll(ch, "extent")[0];
-            const cx = parseInt(ext ? (getAttr(ext, "cx") ?? "0") : "0", 10);
-            const cy = parseInt(ext ? (getAttr(ext, "cy") ?? "0") : "0", 10);
             const docPr = findAll(ch, "docPr")[0];
             const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
-            pushImageFromRel(embed, cx > 0 ? cx / 12700 : 0, cy > 0 ? cy / 12700 : 0, alt, runLink);
+            const crop = parseCropFromDrawing(ch);
+            const xfrm = findAll(ch, "xfrm")[0];
+            const rotRaw = xfrm ? parseInt(getAttr(xfrm, "rot") ?? "0", 10) : 0;
+            const rotDeg = Number.isFinite(rotRaw) && rotRaw !== 0 ? rotRaw / 60000 : undefined;
+            pushImageFromRel(embed, wPt, hPt, alt, runLink, crop, anchorSpec, rotDeg);
+          } else if (chartRid) {
+            const rel = relById.get(chartRid);
+            if (rel && !rel.targetMode) {
+              const chartPath = safeDecodeOpcPath(resolveOpcTarget(partRelsPath, rel.target));
+              const chartDoc = opc.xmlDocs.get(chartPath);
+              if (chartDoc) {
+                const chartModel = parseChartXml(chartDoc, wPt || 380, hPt || 220, theme);
+                if (chartModel) {
+                  inlines.push({ kind: "chart", chart: chartModel });
+                }
+              }
+            }
           } else {
             const txbx = findAll(ch, "txbxContent")[0];
             if (txbx) {
-              // Parse rich styled blocks inside <w:txbxContent> (preserving bold, colors, links, borders!)
+              // Parse rich styled blocks inside <w:txbxContent> honoring ACTUAL <wp:extent>, shape geometry, fill, border & insets!
               const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
               if (boxBlocks.length > 0 && extraBlocksOut) {
                 const spPr = findAll(ch, "spPr")[0];
+                const noFill = spPr ? firstChild(spPr, "noFill") : undefined;
                 const solidFill = spPr ? firstChild(spPr, "solidFill") : undefined;
                 const fillSrgb = solidFill ? firstChild(solidFill, "srgbClr") : undefined;
                 const fillScheme = solidFill ? firstChild(solidFill, "schemeClr") : undefined;
-                const boxBg =
-                  (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ??
-                  (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ??
-                  "#F8FAFC";
+                let boxBg: string | null = null;
+                if (!noFill) {
+                  boxBg =
+                    (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ??
+                    (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ??
+                    "#F8FAFC";
+                }
                 const lnEl = spPr ? firstChild(spPr, "ln") : undefined;
+                const lnNoFill = lnEl ? firstChild(lnEl, "noFill") : undefined;
                 const lnFill = lnEl ? firstChild(lnEl, "solidFill") : undefined;
                 const lnSrgb = lnFill ? firstChild(lnFill, "srgbClr") : undefined;
                 const lnScheme = lnFill ? firstChild(lnFill, "schemeClr") : undefined;
+                const lnW = lnEl ? parseInt(getAttr(lnEl, "w") ?? "9525", 10) : 9525;
+                const borderPt = Number.isFinite(lnW) && lnW > 0 ? Math.max(0.5, lnW / 12700) : 0.75;
                 const borderCol =
                   (lnSrgb ? parseColorVal(getAttr(lnSrgb, "val")) : null) ??
                   (lnScheme ? resolveThemeColor(theme, getAttr(lnScheme, "val")) : null) ??
                   "#CBD5E1";
-                const boxBorder: BorderSpec = { style: "single", widthPt: 0.75, color: borderCol };
+                const boxBorder: BorderSpec = lnNoFill
+                  ? { style: "none", widthPt: 0, color: "transparent" }
+                  : { style: "single", widthPt: borderPt, color: borderCol };
+
+                const prstGeom = spPr ? firstChild(spPr, "prstGeom") : undefined;
+                const isRounded = prstGeom && /round/i.test(getAttr(prstGeom, "prst") ?? "");
+
+                const bodyPr = findAll(ch, "bodyPr")[0];
+                const parseIns = (attr: string, defPt: number) => {
+                  const v = bodyPr ? parseFloat(getAttr(bodyPr, attr) ?? "") : NaN;
+                  return Number.isFinite(v) ? Math.max(2, v / 12700) : defPt;
+                };
+                const boxW = wPt > 36 ? Math.min(540, wPt) : 468;
+                const boxAlign: "left" | "center" | "right" =
+                  anchorSpec?.posHAlign === "center" ? "center" : anchorSpec?.posHAlign === "right" ? "right" : "left";
+
                 extraBlocksOut.push({
                   kind: "table",
-                  colWidthsPt: [468],
-                  totalWidthPt: 468,
-                  align: "left",
+                  colWidthsPt: [boxW],
+                  totalWidthPt: boxW,
+                  tableWidthPt: boxW,
+                  indentLeftPt: anchorSpec?.posHOffsetPt && anchorSpec.posHOffsetPt > 0 ? Math.min(200, anchorSpec.posHOffsetPt) : 0,
+                  align: boxAlign,
                   borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                  hasExplicitBorders: true,
+                  isBorderless: Boolean(lnNoFill),
+                  isTextBox: true,
+                  roundedPt: isRounded ? 6 : 0,
                   rows: [
                     {
                       isHeader: false,
@@ -1397,14 +1794,14 @@ export function buildDocModel(
                           colSpan: 1,
                           rowSpan: 1,
                           skipped: false,
-                          widthPt: 468,
+                          widthPt: boxW,
                           bgColor: boxBg,
                           borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
                           vAlign: "top",
-                          padTopPt: 6,
-                          padBottomPt: 6,
-                          padLeftPt: 10,
-                          padRightPt: 10,
+                          padTopPt: parseIns("tIns", 6),
+                          padBottomPt: parseIns("bIns", 6),
+                          padLeftPt: parseIns("lIns", 10),
+                          padRightPt: parseIns("rIns", 10),
                           blocks: boxBlocks,
                         },
                       ],
@@ -1563,9 +1960,28 @@ export function buildDocModel(
     const look = parseTableLook(tblPr);
     const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
     const tblBorders: BoxBorders = { ...(tblStyle?.borders ?? {}), ...directBorders };
+    const borderEntries = [tblBorders.top, tblBorders.bottom, tblBorders.left, tblBorders.right, tblBorders.insideH, tblBorders.insideV].filter(Boolean) as BorderSpec[];
+    const hasExplicitBorders = borderEntries.length > 0;
+    const isBorderless = hasExplicitBorders && borderEntries.every((b) => b.style === "none" || b.widthPt <= 0);
     const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
     const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
     const align: "left" | "center" | "right" = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
+
+    // Parse <w:tblW> (pct or dxa) and <w:tblInd>
+    let tableWidthPt: number | undefined;
+    let tableWidthPct: number | undefined;
+    const tblWEl = tblPr ? firstChild(tblPr, "tblW") : undefined;
+    if (tblWEl) {
+      const wt = (getAttr(tblWEl, "w:type") ?? "dxa").toLowerCase();
+      const wv = parseFloat(getAttr(tblWEl, "w:w") ?? "0");
+      if (wt === "pct" && Number.isFinite(wv) && wv > 0) {
+        tableWidthPct = Math.min(100, wv / 50); // 5000 = 100%
+      } else if (wt === "dxa" && Number.isFinite(wv) && wv > 0) {
+        tableWidthPt = wv / 20;
+      }
+    }
+    const tblIndEl = tblPr ? firstChild(tblPr, "tblInd") : undefined;
+    const indentLeftPt = tblIndEl ? Math.max(0, twipsToPt(getAttr(tblIndEl, "w:w"), 0)) : 0;
 
     // Default table cell padding (inherit from table style, then override from direct tblCellMar)
     const defaultCellPad = {
@@ -1590,7 +2006,20 @@ export function buildDocModel(
       }
     }
 
-    const trEls = childElements(tbl, "tr");
+    // Collect <w:tr> rows including rows wrapped in <w:sdt><w:sdtContent> (very common in Word templates!)
+    const trEls: XmlElement[] = [];
+    const collectRows = (node: XmlElement) => {
+      for (const ch of node.children) {
+        if (ch.kind !== "element") continue;
+        const ln = localName(ch.name);
+        if (ln === "tr") trEls.push(ch);
+        else if (ln === "sdt") {
+          const sc = firstChild(ch, "sdtContent");
+          if (sc) collectRows(sc);
+        }
+      }
+    };
+    collectRows(tbl);
     const totalRows = trEls.length;
     const rows: TableRowModel[] = [];
 
@@ -1602,6 +2031,17 @@ export function buildDocModel(
       const trPr = firstChild(tr, "trPr");
       const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
       const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
+      const trH = trPr ? firstChild(trPr, "trHeight") : undefined;
+      let heightPt: number | undefined;
+      let heightRule: TableRowModel["heightRule"];
+      if (trH) {
+        const hv = twipsToPt(getAttr(trH, "w:val"), 0);
+        if (hv > 0) {
+          heightPt = hv;
+          const hr = (getAttr(trH, "w:hRule") ?? "atLeast").toLowerCase();
+          heightRule = hr === "exact" ? "exact" : hr === "auto" ? "auto" : "atLeast";
+        }
+      }
       const gbEl = trPr ? firstChild(trPr, "gridBefore") : undefined;
       const gaEl = trPr ? firstChild(trPr, "gridAfter") : undefined;
       const gridBefore = Math.max(0, parseInt((gbEl ? getAttr(gbEl, "w:val") : undefined) ?? "0", 10) || 0);
@@ -1736,17 +2176,23 @@ export function buildDocModel(
           cellPprs.length > 0 || cellRprs.length > 0 ? { pPrs: cellPprs, rPrs: cellRprs } : undefined;
 
         const blocks: DocBlock[] = [];
-        for (const ch of tc.children) {
-          if (ch.kind !== "element") continue;
-          const ln = localName(ch.name);
-          if (ln === "p") {
-            const extra: DocBlock[] = [];
-            blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
-            for (const eb of extra) blocks.push(eb);
-          } else if (ln === "tbl") {
-            blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+        const walkCellChildren = (cellContainer: XmlElement) => {
+          for (const ch of cellContainer.children) {
+            if (ch.kind !== "element") continue;
+            const ln = localName(ch.name);
+            if (ln === "p") {
+              const extra: DocBlock[] = [];
+              blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
+              for (const eb of extra) blocks.push(eb);
+            } else if (ln === "tbl") {
+              blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+            } else if (ln === "sdt") {
+              const sc = firstChild(ch, "sdtContent");
+              if (sc) walkCellChildren(sc);
+            }
           }
-        }
+        };
+        walkCellChildren(tc);
 
         const cell: TableCellModel = {
           colSpan,
@@ -1784,11 +2230,31 @@ export function buildDocModel(
         colIdx += gridAfter;
       }
 
-      rows.push({ isHeader, cantSplit, cells: rowCells });
+      rows.push({ isHeader, cantSplit, heightPt, heightRule, cells: rowCells });
+    }
+
+    // If tblGrid was absent, derive colWidthsPt from first row's cell widths
+    if (colWidthsPt.length === 0 && rows.length > 0) {
+      for (const c of rows[0].cells) {
+        const perCol = c.widthPt / Math.max(1, c.colSpan);
+        for (let k = 0; k < c.colSpan; k++) colWidthsPt.push(Math.max(24, perCol));
+      }
     }
 
     const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
-    return { kind: "table", colWidthsPt, totalWidthPt, align, borders: tblBorders, rows };
+    return {
+      kind: "table",
+      colWidthsPt,
+      totalWidthPt,
+      tableWidthPt,
+      tableWidthPct,
+      indentLeftPt,
+      align,
+      borders: tblBorders,
+      hasExplicitBorders,
+      isBorderless,
+      rows,
+    };
   };
 
   const parseBlocksFromContainer = (
@@ -1833,14 +2299,39 @@ export function buildDocModel(
     let headerDistPt = 36;
     let footerDistPt = 36;
     let breakType = "nextPage";
+    let columns: SectionColumns = { count: 1, spacePt: 36, sep: false };
+    let titlePg = false;
+    let pgNumStart: number | undefined;
+    let pgNumFmt: string | undefined;
+    let pageBorders: PageBordersSpec | undefined;
     let headerBlocks: DocBlock[] = [];
     let footerBlocks: DocBlock[] = [];
+    let firstHeaderBlocks: DocBlock[] = [];
+    let firstFooterBlocks: DocBlock[] = [];
+    let evenHeaderBlocks: DocBlock[] = [];
+    let evenFooterBlocks: DocBlock[] = [];
+
+    const loadRefPart = (refEl: XmlElement | undefined): DocBlock[] => {
+      if (!refEl) return [];
+      const rid = getAttr(refEl, "r:id");
+      const rel = rid ? mainRelById.get(rid) : undefined;
+      if (!rel || rel.targetMode) return [];
+      const hp = safeDecodeOpcPath(resolveOpcTarget(mainRelsPath, rel.target));
+      const hDoc = opc.xmlDocs.get(hp);
+      return hDoc ? parseBlocksFromContainer(hDoc, hp, false) : [];
+    };
 
     if (sectPr) {
       const pgSz = firstChild(sectPr, "pgSz");
       if (pgSz) {
         widthPt = twipsToPt(getAttr(pgSz, "w:w"), 612);
         heightPt = twipsToPt(getAttr(pgSz, "w:h"), 792);
+        const orient = (getAttr(pgSz, "w:orient") ?? "").toLowerCase();
+        if (orient === "landscape" && heightPt > widthPt) {
+          const tmp = widthPt;
+          widthPt = heightPt;
+          heightPt = tmp;
+        }
       }
       const pgMar = firstChild(sectPr, "pgMar");
       if (pgMar) {
@@ -1854,29 +2345,50 @@ export function buildDocModel(
       const typeEl = firstChild(sectPr, "type");
       if (typeEl) breakType = getAttr(typeEl, "w:val") ?? "nextPage";
 
-      const hdrRefs = childElements(sectPr, "headerReference");
-      const defaultHdr = hdrRefs.find((h) => getAttr(h, "w:type") === "default") ?? hdrRefs[0];
-      if (defaultHdr) {
-        const rid = getAttr(defaultHdr, "r:id");
-        const rel = rid ? mainRelById.get(rid) : undefined;
-        if (rel && !rel.targetMode) {
-          const hp = resolveOpcTarget(mainRelsPath, rel.target);
-          const hDoc = opc.xmlDocs.get(hp);
-          if (hDoc) headerBlocks = parseBlocksFromContainer(hDoc, hp, false);
+      const colsEl = firstChild(sectPr, "cols");
+      if (colsEl) {
+        const num = Math.max(1, Math.min(4, parseInt(getAttr(colsEl, "w:num") ?? "1", 10) || 1));
+        const spacePt = Math.max(6, twipsToPt(getAttr(colsEl, "w:space"), 36));
+        const sep = parseBoolToggle(colsEl) === false ? false : (getAttr(colsEl, "w:sep") === "1" || getAttr(colsEl, "w:sep") === "true");
+        const colChildren = childElements(colsEl, "col");
+        const widthsPt =
+          colChildren.length === num && getAttr(colsEl, "w:equalWidth") === "0"
+            ? colChildren.map((c) => Math.max(48, twipsToPt(getAttr(c, "w:w"), 180)))
+            : undefined;
+        columns = { count: num, spacePt, widthsPt, sep };
+      }
+
+      const tpEl = firstChild(sectPr, "titlePg");
+      if (tpEl) titlePg = parseBoolToggle(tpEl) ?? true;
+
+      const pgNumEl = firstChild(sectPr, "pgNumType");
+      if (pgNumEl) {
+        const st = parseInt(getAttr(pgNumEl, "w:start") ?? "", 10);
+        if (Number.isFinite(st) && st >= 0) pgNumStart = st;
+        const fmt = getAttr(pgNumEl, "w:fmt");
+        if (fmt) pgNumFmt = fmt;
+      }
+
+      const pgBdrEl = firstChild(sectPr, "pgBorders");
+      if (pgBdrEl) {
+        const parsed = parseBordersContainer(pgBdrEl, theme);
+        const offsetFrom = (getAttr(pgBdrEl, "w:offsetFrom") ?? "text").toLowerCase() === "page" ? "page" : "text";
+        const firstSide = firstChild(pgBdrEl, "top") ?? firstChild(pgBdrEl, "left");
+        const spacePt = firstSide ? Math.max(0, parseFloat(getAttr(firstSide, "w:space") ?? "24") || 24) : 24;
+        if (parsed.top || parsed.bottom || parsed.left || parsed.right) {
+          pageBorders = { ...parsed, offsetFrom, spacePt };
         }
       }
 
+      const hdrRefs = childElements(sectPr, "headerReference");
+      headerBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "default") ?? hdrRefs[0]);
+      firstHeaderBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "first"));
+      evenHeaderBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "even"));
+
       const ftrRefs = childElements(sectPr, "footerReference");
-      const defaultFtr = ftrRefs.find((f) => getAttr(f, "w:type") === "default") ?? ftrRefs[0];
-      if (defaultFtr) {
-        const rid = getAttr(defaultFtr, "r:id");
-        const rel = rid ? mainRelById.get(rid) : undefined;
-        if (rel && !rel.targetMode) {
-          const fp = resolveOpcTarget(mainRelsPath, rel.target);
-          const fDoc = opc.xmlDocs.get(fp);
-          if (fDoc) footerBlocks = parseBlocksFromContainer(fDoc, fp, false);
-        }
-      }
+      footerBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "default") ?? ftrRefs[0]);
+      firstFooterBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "first"));
+      evenFooterBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "even"));
     }
 
     return {
@@ -1889,8 +2401,17 @@ export function buildDocModel(
       headerDistPt,
       footerDistPt,
       breakType,
+      columns,
+      titlePg,
+      pgNumStart,
+      pgNumFmt,
+      pageBorders,
       headerBlocks,
       footerBlocks,
+      firstHeaderBlocks,
+      firstFooterBlocks,
+      evenHeaderBlocks,
+      evenFooterBlocks,
       blocks,
     };
   };
@@ -1973,6 +2494,9 @@ export function buildDocModel(
 
   return {
     metadata,
+    defaultTabStopPt,
+    evenAndOddHeaders,
+    pageBackgroundColor,
     sections,
     footnotes,
     endnotes,

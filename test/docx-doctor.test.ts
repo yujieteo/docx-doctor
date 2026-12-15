@@ -1104,4 +1104,93 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(r1.modifiedDocxParts).toEqual(["word/_rels/document.xml.rels"]);
     expect(Math.abs(r1.fixedDocxBytes.length - dirtyZip.length)).toBeLessThan(64);
   });
+
+  test("v2.0.0 PDF fidelity engine: calibrated Tz metrics, Symbol/ZapfDingbats Unicode, multi-column, titlePg, header tables, charts, borderless tables, and landscape MediaBox", async () => {
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+  <Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>
+</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rIdFtrFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+  <Relationship Id="rIdChart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>
+</Relationships>`;
+    const hdrXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tbl><w:tblGrid><w:gridCol w:w="4680"/><w:gridCol w:w="4680"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>RUNNING_HDR_TBL</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:hdr>`;
+    const ftrFirstXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>COVER_ONLY_FOOTER</w:t></w:r></w:p></w:ftr>`;
+    const fnXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>PAGE_ONE_FOOTNOTE_BODY</w:t></w:r></w:p></w:footnote></w:footnotes>`;
+    const chartXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>UNIT_TEST_CHART_TITLE</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:tx><c:v>Series A</c:v></c:tx><c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>25</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`;
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <w:body>
+    <w:p><w:r><w:t>Greek &amp; Math: α + β ≤ Δ → ∞ ✓</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+    <w:p><w:r><w:drawing><wp:inline><wp:extent cx="3657600" cy="1828800"/><wp:docPr id="1" name="Chart1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/><w:footerReference w:type="first" r:id="rIdFtrFirst"/><w:titlePg/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr></w:p>
+    <w:p><w:r><w:t>Landscape Page Body</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/><w:cols w:num="2" w:space="360" w:sep="1"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/footnotes.xml", encodeUtf8(fnXml)],
+        ["word/header1.xml", encodeUtf8(hdrXml)],
+        ["word/footer1.xml", encodeUtf8(ftrFirstXml)],
+        ["word/charts/chart1.xml", encodeUtf8(chartXml)],
+      ]),
+    );
+
+    const res = await diagnoseAndRepairDocx(zip, "v2-fidelity.docx", { mode: "critical", docxRepairIds: [], pdfRepairIds: [] });
+    expect(res.fixedDocxBytes).toEqual(zip);
+    expect(res.stats.pageCount).toBe(2);
+    const pdfStr = decodeUtf8(res.fixedPdfBytes);
+    // Inflate FlateDecode page content streams to assert exact PDF operators!
+    const { inflateSync } = await import("node:zlib");
+    const rawBin = Buffer.from(res.fixedPdfBytes);
+    const streams: string[] = [];
+    let pos = 0;
+    while (true) {
+      const sIdx = rawBin.indexOf("stream\n", pos);
+      if (sIdx < 0) break;
+      const eIdx = rawBin.indexOf("\nendstream", sIdx + 7);
+      if (eIdx < 0) break;
+      try {
+        streams.push(inflateSync(rawBin.subarray(sIdx + 7, eIdx)).toString("latin1"));
+      } catch {
+        streams.push(rawBin.subarray(sIdx + 7, eIdx).toString("latin1"));
+      }
+      pos = eIdx + 10;
+    }
+    const allOps = streams.join("\n");
+    // Calibrated Calibri Tz horizontal scale + native Symbol (/F13) & ZapfDingbats (/F14)
+    expect(allOps).toContain("89 Tz");
+    expect(allOps).toContain("/F13 ");
+    expect(allOps).toContain("/F14 ");
+    expect(streams[0]).toContain("PAGE_ONE_FOOTNOTE_BODY");
+    expect(streams[0]).toContain("COVER_ONLY_FOOTER");
+    expect(streams[0]).not.toContain("RUNNING_HDR_TBL");
+    expect(streams[1]).toContain("RUNNING_HDR_TBL");
+    expect(streams[0]).toContain("UNIT_TEST_CHART_TITLE");
+    expect(pdfStr).toContain("/BaseFont /Symbol");
+    expect(pdfStr).toContain("/BaseFont /ZapfDingbats");
+    // Portrait page 1 + Landscape page 2 MediaBox!
+    expect(pdfStr).toContain("/MediaBox [0 0 612 792]");
+    expect(pdfStr).toContain("/MediaBox [0 0 792 612]");
+    // Standalone HTML has inline SVG chart + @media print @page rule
+    expect(res.standaloneHtml).toContain("UNIT_TEST_CHART_TITLE");
+    expect(res.standaloneHtml).toContain("<svg class=\"doc-chart\"");
+    expect(res.standaloneHtml).toContain("@media print");
+  });
 });

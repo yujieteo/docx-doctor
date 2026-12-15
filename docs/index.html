@@ -7015,7 +7015,9 @@ button.accent {
     align: "left",
     spaceBeforePt: 0,
     spaceAfterPt: 6,
-    lineHeight: 1.25,
+    lineHeight: 1.15,
+    lineRule: "auto",
+    lineValPt: 0,
     indentLeftPt: 0,
     indentRightPt: 0,
     firstLinePt: 0,
@@ -7024,6 +7026,9 @@ button.accent {
     tabStops: [],
     pageBreakBefore: false,
     keepNext: false,
+    keepLines: false,
+    widowControl: true,
+    contextualSpacing: false,
     runDefaults: { ...DEFAULT_RUN_STYLE }
   };
   function twipsToPt(v, fallback = 0) {
@@ -7273,6 +7278,27 @@ button.accent {
     if (u) {
       const uv = (getAttr(u, "w:val") ?? "single").toLowerCase();
       out.underline = uv === "none" ? null : uv;
+      const uCol = resolveColorFromEl(u, theme);
+      if (uCol)
+        out.underlineColor = uCol;
+    }
+    const spacingEl = firstChild(rPr, "spacing");
+    if (spacingEl) {
+      const sv = parseFloat(getAttr(spacingEl, "w:val") ?? "");
+      if (Number.isFinite(sv))
+        out.letterSpacingPt = sv / 20;
+    }
+    const wEl = firstChild(rPr, "w");
+    if (wEl) {
+      const wv = parseFloat(getAttr(wEl, "w:val") ?? "");
+      if (Number.isFinite(wv) && wv >= 20 && wv <= 400)
+        out.charScalePct = wv;
+    }
+    const posEl = firstChild(rPr, "position");
+    if (posEl) {
+      const pv = parseFloat(getAttr(posEl, "w:val") ?? "");
+      if (Number.isFinite(pv))
+        out.positionPt = pv / 2;
     }
     const strike = parseBoolToggle(firstChild(rPr, "strike"));
     if (strike !== undefined)
@@ -7359,10 +7385,19 @@ button.accent {
       const line = parseFloat(getAttr(sp, "w:line") ?? "");
       const rule = (getAttr(sp, "w:lineRule") ?? "auto").toLowerCase();
       if (Number.isFinite(line) && line > 0) {
-        if (rule === "auto")
-          out.lineHeight = Math.max(1, Math.min(3, line / 240));
-        else
-          out.lineHeight = Math.max(1, Math.min(3, line / 20 / Math.max(8, out.runDefaults.fontSizePt)));
+        if (rule === "exact") {
+          out.lineRule = "exact";
+          out.lineValPt = Math.max(6, line / 20);
+          out.lineHeight = Math.max(0.85, Math.min(3.5, out.lineValPt / Math.max(8, out.runDefaults.fontSizePt)));
+        } else if (rule === "atleast") {
+          out.lineRule = "atLeast";
+          out.lineValPt = Math.max(6, line / 20);
+          out.lineHeight = Math.max(1, Math.min(3.5, out.lineValPt / Math.max(8, out.runDefaults.fontSizePt)));
+        } else {
+          out.lineRule = "auto";
+          out.lineValPt = 0;
+          out.lineHeight = Math.max(0.95, Math.min(3.5, line / 240));
+        }
       }
     }
     const ind = firstChild(pPr, "ind");
@@ -7394,13 +7429,16 @@ button.accent {
     if (tabsEl) {
       for (const t of childElements(tabsEl, "tab")) {
         const valRaw = (getAttr(t, "w:val") ?? "left").toLowerCase();
-        if (valRaw === "clear")
-          continue;
         const posPt = twipsToPt(getAttr(t, "w:pos"), 0);
+        if (valRaw === "clear") {
+          out.tabStops = out.tabStops.filter((ts) => Math.abs(ts.posPt - posPt) > 1);
+          continue;
+        }
         if (posPt > 0) {
           const val = valRaw === "right" ? "right" : valRaw === "center" ? "center" : valRaw === "decimal" ? "decimal" : "left";
           const ldrRaw = (getAttr(t, "w:leader") ?? "none").toLowerCase();
           const leader = ldrRaw === "dot" ? "dot" : ldrRaw === "hyphen" ? "hyphen" : ldrRaw === "underscore" ? "underscore" : "none";
+          out.tabStops = out.tabStops.filter((ts) => Math.abs(ts.posPt - posPt) > 1);
           out.tabStops.push({ posPt, val, leader });
         }
       }
@@ -7415,6 +7453,21 @@ button.accent {
       const v = parseBoolToggle(firstChild(pPr, "keepNext"));
       if (v !== undefined)
         out.keepNext = v;
+    }
+    if (firstChild(pPr, "keepLines")) {
+      const v = parseBoolToggle(firstChild(pPr, "keepLines"));
+      if (v !== undefined)
+        out.keepLines = v;
+    }
+    if (firstChild(pPr, "widowControl")) {
+      const v = parseBoolToggle(firstChild(pPr, "widowControl"));
+      if (v !== undefined)
+        out.widowControl = v;
+    }
+    if (firstChild(pPr, "contextualSpacing")) {
+      const v = parseBoolToggle(firstChild(pPr, "contextualSpacing"));
+      if (v !== undefined)
+        out.contextualSpacing = v;
     }
     const ol = firstChild(pPr, "outlineLvl");
     if (ol) {
@@ -7479,6 +7532,164 @@ button.accent {
       default:
         return String(n);
     }
+  }
+  function parseAnchorFromDrawing(drawingEl) {
+    const anchorEl = firstChild(drawingEl, "anchor");
+    if (!anchorEl)
+      return;
+    const behindDoc = (getAttr(anchorEl, "behindDoc") ?? "0") === "1";
+    const distLPt = (parseFloat(getAttr(anchorEl, "distL") ?? "114300") || 0) / 12700;
+    const distRPt = (parseFloat(getAttr(anchorEl, "distR") ?? "114300") || 0) / 12700;
+    const distTPt = (parseFloat(getAttr(anchorEl, "distT") ?? "0") || 0) / 12700;
+    const distBPt = (parseFloat(getAttr(anchorEl, "distB") ?? "0") || 0) / 12700;
+    let wrap = "topAndBottom";
+    if (firstChild(anchorEl, "wrapNone"))
+      wrap = "none";
+    else if (firstChild(anchorEl, "wrapSquare"))
+      wrap = "square";
+    else if (firstChild(anchorEl, "wrapTight") || firstChild(anchorEl, "wrapThrough"))
+      wrap = "tight";
+    else if (firstChild(anchorEl, "wrapTopAndBottom"))
+      wrap = "topAndBottom";
+    const posH = firstChild(anchorEl, "positionH");
+    let posHRel = "column";
+    let posHAlign;
+    let posHOffsetPt;
+    if (posH) {
+      const rf = (getAttr(posH, "relativeFrom") ?? "column").toLowerCase();
+      posHRel = rf === "page" ? "page" : rf === "margin" ? "margin" : "column";
+      const al = firstChild(posH, "align");
+      const off = firstChild(posH, "posOffset");
+      if (al) {
+        const av = getTextContent(al).trim().toLowerCase();
+        if (av === "left" || av === "center" || av === "right")
+          posHAlign = av;
+      } else if (off) {
+        const v = parseFloat(getTextContent(off).trim());
+        if (Number.isFinite(v))
+          posHOffsetPt = v / 12700;
+      }
+    }
+    const posV = firstChild(anchorEl, "positionV");
+    let posVRel = "paragraph";
+    let posVAlign;
+    let posVOffsetPt;
+    if (posV) {
+      const rf = (getAttr(posV, "relativeFrom") ?? "paragraph").toLowerCase();
+      posVRel = rf === "page" ? "page" : rf === "margin" ? "margin" : rf === "line" ? "line" : "paragraph";
+      const al = firstChild(posV, "align");
+      const off = firstChild(posV, "posOffset");
+      if (al) {
+        const av = getTextContent(al).trim().toLowerCase();
+        if (av === "top" || av === "center" || av === "bottom")
+          posVAlign = av;
+      } else if (off) {
+        const v = parseFloat(getTextContent(off).trim());
+        if (Number.isFinite(v))
+          posVOffsetPt = v / 12700;
+      }
+    }
+    return { behindDoc, wrap, posHRel, posHAlign, posHOffsetPt, posVRel, posVAlign, posVOffsetPt, distLPt, distRPt, distTPt, distBPt };
+  }
+  function parseCropFromDrawing(drawingEl) {
+    const srcRect = findAll(drawingEl, "srcRect")[0];
+    if (!srcRect)
+      return;
+    const parsePct = (attr) => {
+      const v = parseFloat(getAttr(srcRect, attr) ?? "0");
+      return Number.isFinite(v) && v > 0 && v < 95000 ? v / 1e5 : 0;
+    };
+    const left = parsePct("l");
+    const top = parsePct("t");
+    const right = parsePct("r");
+    const bottom = parsePct("b");
+    if (left === 0 && top === 0 && right === 0 && bottom === 0)
+      return;
+    if (left + right >= 0.95 || top + bottom >= 0.95)
+      return;
+    return { left, top, right, bottom };
+  }
+  function parseChartXml(chartDoc, widthPt, heightPt, theme) {
+    const plotArea = findAll(chartDoc, "plotArea")[0];
+    if (!plotArea)
+      return null;
+    let chartType = "column";
+    let chartEl = findAll(plotArea, "barChart")[0] ?? findAll(plotArea, "bar3DChart")[0] ?? findAll(plotArea, "lineChart")[0] ?? findAll(plotArea, "line3DChart")[0] ?? findAll(plotArea, "pieChart")[0] ?? findAll(plotArea, "pie3DChart")[0] ?? findAll(plotArea, "doughnutChart")[0] ?? findAll(plotArea, "areaChart")[0];
+    if (!chartEl)
+      return null;
+    const cln = localName(chartEl.name).toLowerCase();
+    if (cln.includes("bar")) {
+      const barDir = firstChild(chartEl, "barDir");
+      chartType = (barDir ? getAttr(barDir, "val") : "col") === "bar" ? "bar" : "column";
+    } else if (cln.includes("line")) {
+      chartType = "line";
+    } else if (cln.includes("pie") || cln.includes("doughnut")) {
+      chartType = "pie";
+    } else if (cln.includes("area")) {
+      chartType = "area";
+    }
+    const titleEl = findAll(chartDoc, "title")[0];
+    const title = titleEl ? findAll(titleEl, "t").map((t) => getTextContent(t)).join("").trim() : "";
+    const palette = [
+      theme.colors.get("accent1") ?? "#4472C4",
+      theme.colors.get("accent2") ?? "#ED7D31",
+      theme.colors.get("accent3") ?? "#A5A5A5",
+      theme.colors.get("accent4") ?? "#FFC000",
+      theme.colors.get("accent5") ?? "#5B9BD5",
+      theme.colors.get("accent6") ?? "#70AD47"
+    ];
+    const categories = [];
+    const series = [];
+    for (const ser of childElements(chartEl, "ser")) {
+      const tx = firstChild(ser, "tx");
+      let serName = `Series ${series.length + 1}`;
+      if (tx) {
+        const vEl = findAll(tx, "v")[0];
+        if (vEl && getTextContent(vEl).trim())
+          serName = getTextContent(vEl).trim();
+      }
+      if (categories.length === 0) {
+        const cat = firstChild(ser, "cat");
+        if (cat) {
+          for (const pt of findAll(cat, "pt")) {
+            const v = firstChild(pt, "v");
+            categories.push(v ? getTextContent(v).trim() : "");
+          }
+        }
+      }
+      const valEl = firstChild(ser, "val");
+      const values = [];
+      if (valEl) {
+        for (const pt of findAll(valEl, "pt")) {
+          const v = firstChild(pt, "v");
+          const num = parseFloat(v ? getTextContent(v).trim() : "0");
+          values.push(Number.isFinite(num) ? num : 0);
+        }
+      }
+      const spPr = firstChild(ser, "spPr");
+      const sf = spPr ? firstChild(spPr, "solidFill") : undefined;
+      const srgb = sf ? firstChild(sf, "srgbClr") : undefined;
+      const sch = sf ? firstChild(sf, "schemeClr") : undefined;
+      const color = (srgb ? parseColorVal(getAttr(srgb, "val")) : null) ?? (sch ? resolveThemeColor(theme, getAttr(sch, "val")) : null) ?? palette[series.length % palette.length];
+      if (values.length > 0) {
+        series.push({ name: serName, values, color });
+      }
+    }
+    if (series.length === 0)
+      return null;
+    if (categories.length === 0) {
+      const maxLen = Math.max(...series.map((s) => s.values.length));
+      for (let i = 0;i < maxLen; i++)
+        categories.push(String(i + 1));
+    }
+    return {
+      chartType,
+      title,
+      categories,
+      series,
+      widthPt: widthPt > 0 ? widthPt : 380,
+      heightPt: heightPt > 0 ? heightPt : 220
+    };
   }
   function mimeFromPath(path) {
     const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
@@ -7579,6 +7790,23 @@ button.accent {
     const themeRel = docRelsForTheme.find((r) => !r.targetMode && (r.type === REL_TYPES.theme || /\/theme$/i.test(r.type)));
     const themePath = themeRel ? safeDecodeOpcPath(resolveOpcTarget(relsPathForPart(opc.mainDocumentPath), themeRel.target)) : "word/theme/theme1.xml";
     const theme = parseThemeXml(opc.xmlDocs.get(themePath) ?? opc.xmlDocs.get("word/theme/theme1.xml"));
+    let defaultTabStopPt = 36;
+    let evenAndOddHeaders = false;
+    const settingsDoc = opc.xmlDocs.get("word/settings.xml");
+    if (settingsDoc) {
+      const dts = firstChild(settingsDoc, "defaultTabStop");
+      if (dts) {
+        const pt = twipsToPt(getAttr(dts, "w:val"), 36);
+        if (pt >= 6 && pt <= 288)
+          defaultTabStopPt = pt;
+      }
+      const eoh = firstChild(settingsDoc, "evenAndOddHeaders");
+      if (eoh)
+        evenAndOddHeaders = parseBoolToggle(eoh) ?? true;
+    }
+    const mainDocPre = opc.xmlDocs.get(opc.mainDocumentPath);
+    const bgEl = mainDocPre ? firstChild(mainDocPre, "background") : undefined;
+    const pageBackgroundColor = bgEl ? resolveColorFromEl(bgEl, theme) : null;
     const stylesDoc = opc.xmlDocs.get("word/styles.xml");
     let docDefaultRun = { ...DEFAULT_RUN_STYLE, fontFamily: theme.minorFont };
     let docDefaultPara = { ...DEFAULT_PARA_STYLE, runDefaults: { ...docDefaultRun } };
@@ -7796,6 +8024,7 @@ button.accent {
     const abstractLevels = new Map;
     const numToAbstract = new Map;
     const numCounters = new Map;
+    const numStartOverrides = new Map;
     const numDoc = opc.xmlDocs.get("word/numbering.xml");
     if (numDoc) {
       for (const an of childElements(numDoc, "abstractNum")) {
@@ -7831,8 +8060,22 @@ button.accent {
         const nid = getAttr(nm, "w:numId");
         const aidEl = firstChild(nm, "abstractNumId");
         const aid = aidEl ? getAttr(aidEl, "w:val") : undefined;
-        if (nid && aid)
+        if (nid && aid) {
           numToAbstract.set(nid, aid);
+          for (const lo of childElements(nm, "lvlOverride")) {
+            const ilvl = parseInt(getAttr(lo, "w:ilvl") ?? "0", 10);
+            const so = firstChild(lo, "startOverride");
+            const sv = so ? parseInt(getAttr(so, "w:val") ?? "", 10) : NaN;
+            if (!Number.isNaN(ilvl) && !Number.isNaN(sv)) {
+              let m = numStartOverrides.get(nid);
+              if (!m) {
+                m = new Map;
+                numStartOverrides.set(nid, m);
+              }
+              m.set(ilvl, sv);
+            }
+          }
+        }
       }
     }
     const nextListMarker = (numId, ilvl) => {
@@ -7847,13 +8090,14 @@ button.accent {
         indentLeftPt: (ilvl + 1) * 24,
         hangingPt: 18
       };
+      const startVal = numStartOverrides.get(numId)?.get(ilvl) ?? def.start;
       let counters = numCounters.get(numId);
       if (!counters) {
         counters = new Array(9).fill(0);
         numCounters.set(numId, counters);
       }
       if (counters[ilvl] === 0)
-        counters[ilvl] = def.start;
+        counters[ilvl] = startVal;
       else
         counters[ilvl]++;
       for (let k = ilvl + 1;k < 9; k++)
@@ -7940,7 +8184,7 @@ button.accent {
         }
         return;
       };
-      const pushImageFromRel = (rid, widthPtIn, heightPtIn, alt, link) => {
+      const pushImageFromRel = (rid, widthPtIn, heightPtIn, alt, link, crop, anchor, rotationDeg) => {
         const rel = relById.get(rid);
         if (!rel || rel.targetMode)
           return;
@@ -7971,7 +8215,10 @@ button.accent {
           widthPt,
           heightPt,
           alt,
-          link
+          link,
+          crop,
+          anchor,
+          rotationDeg
         });
       };
       const processRun = (r, inheritedLink) => {
@@ -8095,37 +8342,80 @@ button.accent {
               pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
             }
           } else if (ln === "drawing") {
+            const ext = findAll(ch, "extent")[0];
+            const cx = parseInt(ext ? getAttr(ext, "cx") ?? "0" : "0", 10);
+            const cy = parseInt(ext ? getAttr(ext, "cy") ?? "0" : "0", 10);
+            const wPt = cx > 0 ? cx / 12700 : 0;
+            const hPt = cy > 0 ? cy / 12700 : 0;
+            const anchorSpec = parseAnchorFromDrawing(ch);
             const blip = findAll(ch, "blip")[0];
             const embed = blip ? getAttr(blip, "r:embed") : undefined;
+            const chartRef = !embed ? findAll(ch, "chart")[0] : undefined;
+            const chartRid = chartRef ? getAttr(chartRef, "r:id") : undefined;
             if (embed) {
-              const ext = findAll(ch, "extent")[0];
-              const cx = parseInt(ext ? getAttr(ext, "cx") ?? "0" : "0", 10);
-              const cy = parseInt(ext ? getAttr(ext, "cy") ?? "0" : "0", 10);
               const docPr = findAll(ch, "docPr")[0];
               const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
-              pushImageFromRel(embed, cx > 0 ? cx / 12700 : 0, cy > 0 ? cy / 12700 : 0, alt, runLink);
+              const crop = parseCropFromDrawing(ch);
+              const xfrm = findAll(ch, "xfrm")[0];
+              const rotRaw = xfrm ? parseInt(getAttr(xfrm, "rot") ?? "0", 10) : 0;
+              const rotDeg = Number.isFinite(rotRaw) && rotRaw !== 0 ? rotRaw / 60000 : undefined;
+              pushImageFromRel(embed, wPt, hPt, alt, runLink, crop, anchorSpec, rotDeg);
+            } else if (chartRid) {
+              const rel = relById.get(chartRid);
+              if (rel && !rel.targetMode) {
+                const chartPath = safeDecodeOpcPath(resolveOpcTarget(partRelsPath, rel.target));
+                const chartDoc = opc.xmlDocs.get(chartPath);
+                if (chartDoc) {
+                  const chartModel = parseChartXml(chartDoc, wPt || 380, hPt || 220, theme);
+                  if (chartModel) {
+                    inlines.push({ kind: "chart", chart: chartModel });
+                  }
+                }
+              }
             } else {
               const txbx = findAll(ch, "txbxContent")[0];
               if (txbx) {
                 const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
                 if (boxBlocks.length > 0 && extraBlocksOut) {
                   const spPr = findAll(ch, "spPr")[0];
+                  const noFill = spPr ? firstChild(spPr, "noFill") : undefined;
                   const solidFill = spPr ? firstChild(spPr, "solidFill") : undefined;
                   const fillSrgb = solidFill ? firstChild(solidFill, "srgbClr") : undefined;
                   const fillScheme = solidFill ? firstChild(solidFill, "schemeClr") : undefined;
-                  const boxBg = (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ?? (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ?? "#F8FAFC";
+                  let boxBg = null;
+                  if (!noFill) {
+                    boxBg = (fillSrgb ? parseColorVal(getAttr(fillSrgb, "val")) : null) ?? (fillScheme ? resolveThemeColor(theme, getAttr(fillScheme, "val")) : null) ?? "#F8FAFC";
+                  }
                   const lnEl = spPr ? firstChild(spPr, "ln") : undefined;
+                  const lnNoFill = lnEl ? firstChild(lnEl, "noFill") : undefined;
                   const lnFill = lnEl ? firstChild(lnEl, "solidFill") : undefined;
                   const lnSrgb = lnFill ? firstChild(lnFill, "srgbClr") : undefined;
                   const lnScheme = lnFill ? firstChild(lnFill, "schemeClr") : undefined;
+                  const lnW = lnEl ? parseInt(getAttr(lnEl, "w") ?? "9525", 10) : 9525;
+                  const borderPt = Number.isFinite(lnW) && lnW > 0 ? Math.max(0.5, lnW / 12700) : 0.75;
                   const borderCol = (lnSrgb ? parseColorVal(getAttr(lnSrgb, "val")) : null) ?? (lnScheme ? resolveThemeColor(theme, getAttr(lnScheme, "val")) : null) ?? "#CBD5E1";
-                  const boxBorder = { style: "single", widthPt: 0.75, color: borderCol };
+                  const boxBorder = lnNoFill ? { style: "none", widthPt: 0, color: "transparent" } : { style: "single", widthPt: borderPt, color: borderCol };
+                  const prstGeom = spPr ? firstChild(spPr, "prstGeom") : undefined;
+                  const isRounded = prstGeom && /round/i.test(getAttr(prstGeom, "prst") ?? "");
+                  const bodyPr = findAll(ch, "bodyPr")[0];
+                  const parseIns = (attr, defPt) => {
+                    const v = bodyPr ? parseFloat(getAttr(bodyPr, attr) ?? "") : NaN;
+                    return Number.isFinite(v) ? Math.max(2, v / 12700) : defPt;
+                  };
+                  const boxW = wPt > 36 ? Math.min(540, wPt) : 468;
+                  const boxAlign = anchorSpec?.posHAlign === "center" ? "center" : anchorSpec?.posHAlign === "right" ? "right" : "left";
                   extraBlocksOut.push({
                     kind: "table",
-                    colWidthsPt: [468],
-                    totalWidthPt: 468,
-                    align: "left",
+                    colWidthsPt: [boxW],
+                    totalWidthPt: boxW,
+                    tableWidthPt: boxW,
+                    indentLeftPt: anchorSpec?.posHOffsetPt && anchorSpec.posHOffsetPt > 0 ? Math.min(200, anchorSpec.posHOffsetPt) : 0,
+                    align: boxAlign,
                     borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                    hasExplicitBorders: true,
+                    isBorderless: Boolean(lnNoFill),
+                    isTextBox: true,
+                    roundedPt: isRounded ? 6 : 0,
                     rows: [
                       {
                         isHeader: false,
@@ -8135,14 +8425,14 @@ button.accent {
                             colSpan: 1,
                             rowSpan: 1,
                             skipped: false,
-                            widthPt: 468,
+                            widthPt: boxW,
                             bgColor: boxBg,
                             borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
                             vAlign: "top",
-                            padTopPt: 6,
-                            padBottomPt: 6,
-                            padLeftPt: 10,
-                            padRightPt: 10,
+                            padTopPt: parseIns("tIns", 6),
+                            padBottomPt: parseIns("bIns", 6),
+                            padLeftPt: parseIns("lIns", 10),
+                            padRightPt: parseIns("rIns", 10),
                             blocks: boxBlocks
                           }
                         ]
@@ -8290,9 +8580,26 @@ button.accent {
       const look = parseTableLook(tblPr);
       const directBorders = parseBordersContainer(tblPr ? firstChild(tblPr, "tblBorders") : undefined, theme);
       const tblBorders = { ...tblStyle?.borders ?? {}, ...directBorders };
+      const borderEntries = [tblBorders.top, tblBorders.bottom, tblBorders.left, tblBorders.right, tblBorders.insideH, tblBorders.insideV].filter(Boolean);
+      const hasExplicitBorders = borderEntries.length > 0;
+      const isBorderless = hasExplicitBorders && borderEntries.every((b) => b.style === "none" || b.widthPt <= 0);
       const tblJcEl = tblPr ? firstChild(tblPr, "jc") : undefined;
       const tblJc = tblJcEl ? getAttr(tblJcEl, "w:val") : undefined;
       const align = tblJc === "center" ? "center" : tblJc === "right" ? "right" : "left";
+      let tableWidthPt;
+      let tableWidthPct;
+      const tblWEl = tblPr ? firstChild(tblPr, "tblW") : undefined;
+      if (tblWEl) {
+        const wt = (getAttr(tblWEl, "w:type") ?? "dxa").toLowerCase();
+        const wv = parseFloat(getAttr(tblWEl, "w:w") ?? "0");
+        if (wt === "pct" && Number.isFinite(wv) && wv > 0) {
+          tableWidthPct = Math.min(100, wv / 50);
+        } else if (wt === "dxa" && Number.isFinite(wv) && wv > 0) {
+          tableWidthPt = wv / 20;
+        }
+      }
+      const tblIndEl = tblPr ? firstChild(tblPr, "tblInd") : undefined;
+      const indentLeftPt = tblIndEl ? Math.max(0, twipsToPt(getAttr(tblIndEl, "w:w"), 0)) : 0;
       const defaultCellPad = {
         top: tblStyle?.cellPad.top ?? 4,
         bottom: tblStyle?.cellPad.bottom ?? 4,
@@ -8317,7 +8624,22 @@ button.accent {
           colWidthsPt.push(Math.max(24, twipsToPt(getAttr(gc, "w:w"), 90)));
         }
       }
-      const trEls = childElements(tbl, "tr");
+      const trEls = [];
+      const collectRows = (node) => {
+        for (const ch of node.children) {
+          if (ch.kind !== "element")
+            continue;
+          const ln = localName(ch.name);
+          if (ln === "tr")
+            trEls.push(ch);
+          else if (ln === "sdt") {
+            const sc = firstChild(ch, "sdtContent");
+            if (sc)
+              collectRows(sc);
+          }
+        }
+      };
+      collectRows(tbl);
       const totalRows = trEls.length;
       const rows = [];
       const vMergeOrigin = new Map;
@@ -8326,6 +8648,17 @@ button.accent {
         const trPr = firstChild(tr, "trPr");
         const isHeader = !!trPr && !!firstChild(trPr, "tblHeader");
         const cantSplit = !!trPr && !!firstChild(trPr, "cantSplit");
+        const trH = trPr ? firstChild(trPr, "trHeight") : undefined;
+        let heightPt;
+        let heightRule;
+        if (trH) {
+          const hv = twipsToPt(getAttr(trH, "w:val"), 0);
+          if (hv > 0) {
+            heightPt = hv;
+            const hr = (getAttr(trH, "w:hRule") ?? "atLeast").toLowerCase();
+            heightRule = hr === "exact" ? "exact" : hr === "auto" ? "auto" : "atLeast";
+          }
+        }
         const gbEl = trPr ? firstChild(trPr, "gridBefore") : undefined;
         const gaEl = trPr ? firstChild(trPr, "gridAfter") : undefined;
         const gridBefore = Math.max(0, parseInt((gbEl ? getAttr(gbEl, "w:val") : undefined) ?? "0", 10) || 0);
@@ -8468,19 +8801,26 @@ button.accent {
           const vAlign = vAlignRaw === "center" ? "center" : vAlignRaw === "bottom" ? "bottom" : "top";
           const cellStyleCtx = cellPprs.length > 0 || cellRprs.length > 0 ? { pPrs: cellPprs, rPrs: cellRprs } : undefined;
           const blocks = [];
-          for (const ch of tc.children) {
-            if (ch.kind !== "element")
-              continue;
-            const ln = localName(ch.name);
-            if (ln === "p") {
-              const extra = [];
-              blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
-              for (const eb of extra)
-                blocks.push(eb);
-            } else if (ln === "tbl") {
-              blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+          const walkCellChildren = (cellContainer) => {
+            for (const ch of cellContainer.children) {
+              if (ch.kind !== "element")
+                continue;
+              const ln = localName(ch.name);
+              if (ln === "p") {
+                const extra = [];
+                blocks.push(parseParagraph(ch, partPath, collectOutline, storyFieldStack, cellStyleCtx, extra));
+                for (const eb of extra)
+                  blocks.push(eb);
+              } else if (ln === "tbl") {
+                blocks.push(parseTable(ch, partPath, collectOutline, storyFieldStack));
+              } else if (ln === "sdt") {
+                const sc = firstChild(ch, "sdtContent");
+                if (sc)
+                  walkCellChildren(sc);
+              }
             }
-          }
+          };
+          walkCellChildren(tc);
           const cell = {
             colSpan,
             rowSpan: 1,
@@ -8515,10 +8855,29 @@ button.accent {
           rowCells.push(makeSpacerCell(gridAfter, colIdx));
           colIdx += gridAfter;
         }
-        rows.push({ isHeader, cantSplit, cells: rowCells });
+        rows.push({ isHeader, cantSplit, heightPt, heightRule, cells: rowCells });
+      }
+      if (colWidthsPt.length === 0 && rows.length > 0) {
+        for (const c of rows[0].cells) {
+          const perCol = c.widthPt / Math.max(1, c.colSpan);
+          for (let k = 0;k < c.colSpan; k++)
+            colWidthsPt.push(Math.max(24, perCol));
+        }
       }
       const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
-      return { kind: "table", colWidthsPt, totalWidthPt, align, borders: tblBorders, rows };
+      return {
+        kind: "table",
+        colWidthsPt,
+        totalWidthPt,
+        tableWidthPt,
+        tableWidthPct,
+        indentLeftPt,
+        align,
+        borders: tblBorders,
+        hasExplicitBorders,
+        isBorderless,
+        rows
+      };
     };
     const parseBlocksFromContainer = (container, partPath, collectOutline, storyFieldStack = []) => {
       const blocks = [];
@@ -8558,13 +8917,39 @@ button.accent {
       let headerDistPt = 36;
       let footerDistPt = 36;
       let breakType = "nextPage";
+      let columns = { count: 1, spacePt: 36, sep: false };
+      let titlePg = false;
+      let pgNumStart;
+      let pgNumFmt;
+      let pageBorders;
       let headerBlocks = [];
       let footerBlocks = [];
+      let firstHeaderBlocks = [];
+      let firstFooterBlocks = [];
+      let evenHeaderBlocks = [];
+      let evenFooterBlocks = [];
+      const loadRefPart = (refEl) => {
+        if (!refEl)
+          return [];
+        const rid = getAttr(refEl, "r:id");
+        const rel = rid ? mainRelById.get(rid) : undefined;
+        if (!rel || rel.targetMode)
+          return [];
+        const hp = safeDecodeOpcPath(resolveOpcTarget(mainRelsPath, rel.target));
+        const hDoc = opc.xmlDocs.get(hp);
+        return hDoc ? parseBlocksFromContainer(hDoc, hp, false) : [];
+      };
       if (sectPr) {
         const pgSz = firstChild(sectPr, "pgSz");
         if (pgSz) {
           widthPt = twipsToPt(getAttr(pgSz, "w:w"), 612);
           heightPt = twipsToPt(getAttr(pgSz, "w:h"), 792);
+          const orient = (getAttr(pgSz, "w:orient") ?? "").toLowerCase();
+          if (orient === "landscape" && heightPt > widthPt) {
+            const tmp = widthPt;
+            widthPt = heightPt;
+            heightPt = tmp;
+          }
         }
         const pgMar = firstChild(sectPr, "pgMar");
         if (pgMar) {
@@ -8578,30 +8963,45 @@ button.accent {
         const typeEl = firstChild(sectPr, "type");
         if (typeEl)
           breakType = getAttr(typeEl, "w:val") ?? "nextPage";
+        const colsEl = firstChild(sectPr, "cols");
+        if (colsEl) {
+          const num = Math.max(1, Math.min(4, parseInt(getAttr(colsEl, "w:num") ?? "1", 10) || 1));
+          const spacePt = Math.max(6, twipsToPt(getAttr(colsEl, "w:space"), 36));
+          const sep = parseBoolToggle(colsEl) === false ? false : getAttr(colsEl, "w:sep") === "1" || getAttr(colsEl, "w:sep") === "true";
+          const colChildren = childElements(colsEl, "col");
+          const widthsPt = colChildren.length === num && getAttr(colsEl, "w:equalWidth") === "0" ? colChildren.map((c) => Math.max(48, twipsToPt(getAttr(c, "w:w"), 180))) : undefined;
+          columns = { count: num, spacePt, widthsPt, sep };
+        }
+        const tpEl = firstChild(sectPr, "titlePg");
+        if (tpEl)
+          titlePg = parseBoolToggle(tpEl) ?? true;
+        const pgNumEl = firstChild(sectPr, "pgNumType");
+        if (pgNumEl) {
+          const st = parseInt(getAttr(pgNumEl, "w:start") ?? "", 10);
+          if (Number.isFinite(st) && st >= 0)
+            pgNumStart = st;
+          const fmt = getAttr(pgNumEl, "w:fmt");
+          if (fmt)
+            pgNumFmt = fmt;
+        }
+        const pgBdrEl = firstChild(sectPr, "pgBorders");
+        if (pgBdrEl) {
+          const parsed = parseBordersContainer(pgBdrEl, theme);
+          const offsetFrom = (getAttr(pgBdrEl, "w:offsetFrom") ?? "text").toLowerCase() === "page" ? "page" : "text";
+          const firstSide = firstChild(pgBdrEl, "top") ?? firstChild(pgBdrEl, "left");
+          const spacePt = firstSide ? Math.max(0, parseFloat(getAttr(firstSide, "w:space") ?? "24") || 24) : 24;
+          if (parsed.top || parsed.bottom || parsed.left || parsed.right) {
+            pageBorders = { ...parsed, offsetFrom, spacePt };
+          }
+        }
         const hdrRefs = childElements(sectPr, "headerReference");
-        const defaultHdr = hdrRefs.find((h) => getAttr(h, "w:type") === "default") ?? hdrRefs[0];
-        if (defaultHdr) {
-          const rid = getAttr(defaultHdr, "r:id");
-          const rel = rid ? mainRelById.get(rid) : undefined;
-          if (rel && !rel.targetMode) {
-            const hp = resolveOpcTarget(mainRelsPath, rel.target);
-            const hDoc = opc.xmlDocs.get(hp);
-            if (hDoc)
-              headerBlocks = parseBlocksFromContainer(hDoc, hp, false);
-          }
-        }
+        headerBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "default") ?? hdrRefs[0]);
+        firstHeaderBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "first"));
+        evenHeaderBlocks = loadRefPart(hdrRefs.find((h) => getAttr(h, "w:type") === "even"));
         const ftrRefs = childElements(sectPr, "footerReference");
-        const defaultFtr = ftrRefs.find((f) => getAttr(f, "w:type") === "default") ?? ftrRefs[0];
-        if (defaultFtr) {
-          const rid = getAttr(defaultFtr, "r:id");
-          const rel = rid ? mainRelById.get(rid) : undefined;
-          if (rel && !rel.targetMode) {
-            const fp = resolveOpcTarget(mainRelsPath, rel.target);
-            const fDoc = opc.xmlDocs.get(fp);
-            if (fDoc)
-              footerBlocks = parseBlocksFromContainer(fDoc, fp, false);
-          }
-        }
+        footerBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "default") ?? ftrRefs[0]);
+        firstFooterBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "first"));
+        evenFooterBlocks = loadRefPart(ftrRefs.find((f) => getAttr(f, "w:type") === "even"));
       }
       return {
         widthPt,
@@ -8613,8 +9013,17 @@ button.accent {
         headerDistPt,
         footerDistPt,
         breakType,
+        columns,
+        titlePg,
+        pgNumStart,
+        pgNumFmt,
+        pageBorders,
         headerBlocks,
         footerBlocks,
+        firstHeaderBlocks,
+        firstFooterBlocks,
+        evenHeaderBlocks,
+        evenFooterBlocks,
         blocks
       };
     };
@@ -8696,6 +9105,9 @@ button.accent {
     }
     return {
       metadata,
+      defaultTabStopPt,
+      evenAndOddHeaders,
+      pageBackgroundColor,
       sections,
       footnotes,
       endnotes,
@@ -8707,20 +9119,22 @@ button.accent {
     };
   }
 
-  // src/pdf.ts
+  // src/font-metrics.ts
   var PDF_FONTS = {
-    F1: "Helvetica",
-    F2: "Helvetica-Bold",
-    F3: "Helvetica-Oblique",
-    F4: "Helvetica-BoldOblique",
-    F5: "Times-Roman",
-    F6: "Times-Bold",
-    F7: "Times-Italic",
-    F8: "Times-BoldItalic",
-    F9: "Courier",
-    F10: "Courier-Bold",
-    F11: "Courier-Oblique",
-    F12: "Courier-BoldOblique"
+    F1: { baseFont: "Helvetica", encoding: "WinAnsiEncoding" },
+    F2: { baseFont: "Helvetica-Bold", encoding: "WinAnsiEncoding" },
+    F3: { baseFont: "Helvetica-Oblique", encoding: "WinAnsiEncoding" },
+    F4: { baseFont: "Helvetica-BoldOblique", encoding: "WinAnsiEncoding" },
+    F5: { baseFont: "Times-Roman", encoding: "WinAnsiEncoding" },
+    F6: { baseFont: "Times-Bold", encoding: "WinAnsiEncoding" },
+    F7: { baseFont: "Times-Italic", encoding: "WinAnsiEncoding" },
+    F8: { baseFont: "Times-BoldItalic", encoding: "WinAnsiEncoding" },
+    F9: { baseFont: "Courier", encoding: "WinAnsiEncoding" },
+    F10: { baseFont: "Courier-Bold", encoding: "WinAnsiEncoding" },
+    F11: { baseFont: "Courier-Oblique", encoding: "WinAnsiEncoding" },
+    F12: { baseFont: "Courier-BoldOblique", encoding: "WinAnsiEncoding" },
+    F13: { baseFont: "Symbol" },
+    F14: { baseFont: "ZapfDingbats" }
   };
   var HELV_WIDTHS = [
     278,
@@ -8817,6 +9231,103 @@ button.accent {
     334,
     260,
     334,
+    584
+  ];
+  var HELV_BOLD_WIDTHS = [
+    278,
+    333,
+    474,
+    556,
+    556,
+    889,
+    722,
+    238,
+    333,
+    333,
+    389,
+    584,
+    278,
+    333,
+    278,
+    278,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    333,
+    333,
+    584,
+    584,
+    584,
+    611,
+    975,
+    722,
+    722,
+    722,
+    722,
+    667,
+    611,
+    778,
+    722,
+    278,
+    556,
+    722,
+    611,
+    833,
+    722,
+    778,
+    667,
+    778,
+    722,
+    667,
+    611,
+    722,
+    667,
+    944,
+    667,
+    667,
+    611,
+    333,
+    278,
+    333,
+    584,
+    556,
+    333,
+    556,
+    611,
+    556,
+    611,
+    556,
+    333,
+    611,
+    611,
+    278,
+    278,
+    556,
+    278,
+    889,
+    611,
+    611,
+    611,
+    611,
+    389,
+    556,
+    333,
+    611,
+    556,
+    778,
+    556,
+    556,
+    500,
+    389,
+    280,
+    389,
     584
   ];
   var TIMES_WIDTHS = [
@@ -8916,35 +9427,424 @@ button.accent {
     480,
     541
   ];
-  function pickFont(style) {
-    const ff = style.fontFamily.toLowerCase();
-    const isMono = /courier|consolas|menlo|monaco|mono|code/i.test(ff);
-    const isSerif = !isMono && /times|georgia|cambria|garamond|palatino|serif/i.test(ff);
+  var TIMES_BOLD_WIDTHS = [
+    250,
+    333,
+    555,
+    500,
+    500,
+    1000,
+    833,
+    278,
+    333,
+    333,
+    500,
+    570,
+    250,
+    333,
+    250,
+    278,
+    500,
+    500,
+    500,
+    500,
+    500,
+    500,
+    500,
+    500,
+    500,
+    500,
+    333,
+    333,
+    570,
+    570,
+    570,
+    500,
+    930,
+    722,
+    667,
+    722,
+    722,
+    667,
+    611,
+    778,
+    778,
+    389,
+    500,
+    778,
+    667,
+    944,
+    722,
+    778,
+    611,
+    778,
+    722,
+    556,
+    667,
+    722,
+    722,
+    1000,
+    722,
+    722,
+    667,
+    333,
+    278,
+    333,
+    581,
+    500,
+    333,
+    500,
+    556,
+    444,
+    556,
+    444,
+    333,
+    500,
+    556,
+    278,
+    333,
+    556,
+    278,
+    833,
+    556,
+    500,
+    556,
+    556,
+    444,
+    389,
+    333,
+    556,
+    500,
+    722,
+    500,
+    500,
+    444,
+    394,
+    220,
+    394,
+    520
+  ];
+  var CALIBRI_WIDTHS = [
+    226,
+    326,
+    401,
+    498,
+    507,
+    715,
+    682,
+    221,
+    303,
+    303,
+    498,
+    498,
+    250,
+    306,
+    252,
+    386,
+    507,
+    507,
+    507,
+    507,
+    507,
+    507,
+    507,
+    507,
+    507,
+    507,
+    268,
+    268,
+    498,
+    498,
+    498,
+    463,
+    894,
+    579,
+    544,
+    533,
+    615,
+    488,
+    459,
+    631,
+    623,
+    252,
+    319,
+    520,
+    420,
+    855,
+    646,
+    662,
+    517,
+    673,
+    543,
+    459,
+    487,
+    642,
+    567,
+    890,
+    519,
+    487,
+    468,
+    307,
+    386,
+    307,
+    498,
+    498,
+    291,
+    479,
+    525,
+    423,
+    525,
+    498,
+    305,
+    471,
+    525,
+    230,
+    239,
+    455,
+    230,
+    799,
+    525,
+    527,
+    525,
+    525,
+    349,
+    391,
+    335,
+    525,
+    452,
+    715,
+    433,
+    453,
+    395,
+    314,
+    460,
+    314,
+    498
+  ];
+  var CAMBRIA_WIDTHS = [
+    220,
+    326,
+    383,
+    554,
+    554,
+    833,
+    725,
+    221,
+    383,
+    383,
+    459,
+    554,
+    210,
+    333,
+    210,
+    462,
+    554,
+    554,
+    554,
+    554,
+    554,
+    554,
+    554,
+    554,
+    554,
+    554,
+    274,
+    274,
+    554,
+    554,
+    554,
+    437,
+    875,
+    626,
+    611,
+    561,
+    670,
+    575,
+    527,
+    624,
+    695,
+    327,
+    325,
+    631,
+    537,
+    822,
+    681,
+    662,
+    584,
+    672,
+    629,
+    492,
+    608,
+    650,
+    611,
+    938,
+    594,
+    567,
+    553,
+    328,
+    462,
+    328,
+    494,
+    500,
+    333,
+    492,
+    554,
+    444,
+    561,
+    491,
+    307,
+    496,
+    561,
+    285,
+    275,
+    530,
+    283,
+    839,
+    565,
+    532,
+    564,
+    556,
+    417,
+    434,
+    338,
+    556,
+    494,
+    756,
+    496,
+    494,
+    445,
+    383,
+    322,
+    383,
+    554
+  ];
+  var GEORGIA_WIDTHS = [
+    240,
+    332,
+    419,
+    608,
+    576,
+    825,
+    760,
+    226,
+    377,
+    377,
+    443,
+    646,
+    266,
+    373,
+    266,
+    449,
+    611,
+    436,
+    559,
+    549,
+    562,
+    527,
+    562,
+    509,
+    592,
+    559,
+    299,
+    299,
+    646,
+    646,
+    646,
+    456,
+    926,
+    674,
+    649,
+    644,
+    738,
+    639,
+    595,
+    725,
+    795,
+    381,
+    513,
+    696,
+    595,
+    922,
+    748,
+    742,
+    602,
+    742,
+    688,
+    552,
+    616,
+    743,
+    665,
+    991,
+    668,
+    616,
+    604,
+    389,
+    449,
+    389,
+    519,
+    500,
+    333,
+    494,
+    556,
+    455,
+    566,
+    476,
+    332,
+    509,
+    581,
+    294,
+    290,
+    537,
+    290,
+    875,
+    586,
+    539,
+    566,
+    566,
+    419,
+    432,
+    344,
+    573,
+    496,
+    742,
+    501,
+    499,
+    458,
+    414,
+    369,
+    414,
+    646
+  ];
+  function resolveFontProfile(fontFamily, bold, italic) {
+    const ff = fontFamily.toLowerCase();
+    const isMono = /courier|consolas|menlo|monaco|mono|code|fira/i.test(ff);
     if (isMono) {
-      if (style.bold && style.italic)
-        return "F12";
-      if (style.bold)
-        return "F10";
-      if (style.italic)
-        return "F11";
-      return "F9";
+      const pdfFont = bold && italic ? "F12" : bold ? "F10" : italic ? "F11" : "F9";
+      const tzPct = /consolas/i.test(ff) ? 92 : 100;
+      return { pdfFont, wordTable: null, pdfTable: null, tzPct, boldMul: 1 };
     }
+    const isGeorgia = /georgia/i.test(ff);
+    const isCambria = /cambria|caladea/i.test(ff);
+    const isTimes = /times/i.test(ff);
+    const isSerif = isGeorgia || isCambria || isTimes || /garamond|palatino|serif|minion|baskerville|book/i.test(ff);
     if (isSerif) {
-      if (style.bold && style.italic)
-        return "F8";
-      if (style.bold)
-        return "F6";
-      if (style.italic)
-        return "F7";
-      return "F5";
+      const pdfFont = bold && italic ? "F8" : bold ? "F6" : italic ? "F7" : "F5";
+      const pdfTable = bold ? TIMES_BOLD_WIDTHS : TIMES_WIDTHS;
+      if (isGeorgia) {
+        return { pdfFont, wordTable: GEORGIA_WIDTHS, pdfTable, tzPct: 108, boldMul: 1 };
+      }
+      if (isCambria) {
+        return { pdfFont, wordTable: CAMBRIA_WIDTHS, pdfTable, tzPct: 103, boldMul: 1 };
+      }
+      return { pdfFont, wordTable: TIMES_WIDTHS, pdfTable, tzPct: 100, boldMul: 1 };
     }
-    if (style.bold && style.italic)
-      return "F4";
-    if (style.bold)
-      return "F2";
-    if (style.italic)
-      return "F3";
-    return "F1";
+    const pdfFont = bold && italic ? "F4" : bold ? "F2" : italic ? "F3" : "F1";
+    const pdfTable = bold ? HELV_BOLD_WIDTHS : HELV_WIDTHS;
+    const isCalibriLike = /calibri|aptos|carlito|segoe|trebuchet|tahoma|lato|inter|roboto|open sans|noto sans/i.test(ff);
+    if (isCalibriLike) {
+      return { pdfFont, wordTable: CALIBRI_WIDTHS, pdfTable, tzPct: 89, boldMul: 1 };
+    }
+    return { pdfFont, wordTable: HELV_WIDTHS, pdfTable, tzPct: 100, boldMul: 1 };
   }
   var UNICODE_TO_WINANSI = {
     8364: 128,
@@ -8975,114 +9875,250 @@ button.accent {
     382: 158,
     376: 159
   };
-  var UNICODE_TRANSLIT = {
-    "‑": "-",
-    "‐": "-",
-    "−": "-",
-    "­": "",
-    "→": "->",
-    "←": "<-",
-    "↔": "<->",
-    "⇒": "=>",
-    "↵": "[CR]",
-    "↩": "^",
-    "≤": "<=",
-    "≥": ">=",
-    "≠": "!=",
-    "≈": "~=",
-    "∞": "inf",
-    "√": "sqrt",
-    "∑": "Sum",
-    "∫": "Int",
-    "◦": "-",
-    "▪": "*",
-    "●": "•",
-    "■": "*",
-    "α": "alpha",
-    "β": "beta",
-    "γ": "gamma",
-    "δ": "delta",
-    "π": "pi",
-    "σ": "sigma",
-    "Σ": "Sigma",
-    "Δ": "Delta",
-    "λ": "lambda",
-    "μ": "u",
-    "θ": "theta",
-    "ω": "omega"
+  var UNICODE_TO_SYMBOL = {
+    913: { code: 65, width: 722 },
+    914: { code: 66, width: 667 },
+    915: { code: 71, width: 603 },
+    916: { code: 68, width: 612 },
+    917: { code: 69, width: 611 },
+    918: { code: 90, width: 611 },
+    919: { code: 72, width: 722 },
+    920: { code: 81, width: 741 },
+    921: { code: 73, width: 333 },
+    922: { code: 75, width: 722 },
+    923: { code: 76, width: 686 },
+    924: { code: 77, width: 889 },
+    925: { code: 78, width: 722 },
+    926: { code: 88, width: 645 },
+    927: { code: 79, width: 722 },
+    928: { code: 80, width: 768 },
+    929: { code: 82, width: 556 },
+    931: { code: 83, width: 592 },
+    932: { code: 84, width: 611 },
+    933: { code: 85, width: 690 },
+    934: { code: 70, width: 763 },
+    935: { code: 67, width: 722 },
+    936: { code: 89, width: 795 },
+    937: { code: 87, width: 768 },
+    945: { code: 97, width: 631 },
+    946: { code: 98, width: 549 },
+    947: { code: 103, width: 411 },
+    948: { code: 100, width: 494 },
+    949: { code: 101, width: 439 },
+    950: { code: 122, width: 494 },
+    951: { code: 104, width: 603 },
+    952: { code: 113, width: 521 },
+    953: { code: 105, width: 329 },
+    954: { code: 107, width: 549 },
+    955: { code: 108, width: 549 },
+    956: { code: 109, width: 576 },
+    957: { code: 110, width: 521 },
+    958: { code: 120, width: 493 },
+    959: { code: 111, width: 549 },
+    960: { code: 112, width: 549 },
+    961: { code: 114, width: 549 },
+    962: { code: 86, width: 439 },
+    963: { code: 115, width: 603 },
+    964: { code: 116, width: 439 },
+    965: { code: 117, width: 576 },
+    966: { code: 102, width: 521 },
+    967: { code: 99, width: 549 },
+    968: { code: 121, width: 686 },
+    969: { code: 119, width: 686 },
+    8704: { code: 34, width: 713 },
+    8707: { code: 36, width: 549 },
+    8709: { code: 198, width: 823 },
+    8711: { code: 209, width: 713 },
+    8712: { code: 206, width: 713 },
+    8713: { code: 207, width: 713 },
+    8719: { code: 213, width: 823 },
+    8721: { code: 229, width: 713 },
+    8722: { code: 45, width: 549 },
+    8727: { code: 42, width: 500 },
+    8730: { code: 214, width: 549 },
+    8733: { code: 181, width: 713 },
+    8734: { code: 165, width: 713 },
+    8736: { code: 208, width: 768 },
+    8743: { code: 217, width: 603 },
+    8744: { code: 218, width: 603 },
+    8745: { code: 199, width: 768 },
+    8746: { code: 200, width: 768 },
+    8747: { code: 242, width: 274 },
+    8756: { code: 92, width: 863 },
+    8773: { code: 64, width: 549 },
+    8776: { code: 187, width: 549 },
+    8800: { code: 185, width: 549 },
+    8801: { code: 186, width: 549 },
+    8804: { code: 163, width: 549 },
+    8805: { code: 179, width: 549 },
+    8834: { code: 204, width: 713 },
+    8835: { code: 201, width: 713 },
+    8836: { code: 203, width: 713 },
+    8838: { code: 205, width: 713 },
+    8839: { code: 202, width: 713 },
+    8853: { code: 197, width: 768 },
+    8855: { code: 196, width: 768 },
+    8869: { code: 94, width: 658 },
+    8901: { code: 215, width: 250 },
+    8706: { code: 182, width: 494 },
+    8592: { code: 172, width: 987 },
+    8593: { code: 173, width: 603 },
+    8594: { code: 174, width: 987 },
+    8595: { code: 175, width: 603 },
+    8596: { code: 171, width: 1042 },
+    8656: { code: 220, width: 987 },
+    8658: { code: 222, width: 987 },
+    8660: { code: 219, width: 1042 },
+    8242: { code: 162, width: 247 },
+    8243: { code: 178, width: 411 },
+    9674: { code: 224, width: 494 }
   };
-  function toWinAnsiBytes(text) {
-    const bytes = [];
+  var UNICODE_TO_DINGBATS = {
+    10003: { code: 51, width: 750 },
+    10004: { code: 52, width: 790 },
+    10007: { code: 55, width: 720 },
+    10008: { code: 56, width: 790 },
+    9733: { code: 72, width: 816 },
+    9679: { code: 108, width: 791 },
+    9675: { code: 109, width: 791 },
+    9702: { code: 109, width: 550 },
+    9632: { code: 110, width: 760 },
+    9642: { code: 110, width: 520 },
+    9633: { code: 111, width: 760 },
+    9650: { code: 115, width: 892 },
+    9660: { code: 116, width: 892 },
+    9670: { code: 117, width: 788 }
+  };
+  function isWinAnsiChar(cp) {
+    if (cp >= 32 && cp <= 126)
+      return true;
+    if (cp >= 160 && cp <= 255)
+      return true;
+    return UNICODE_TO_WINANSI[cp] !== undefined;
+  }
+  function segmentTextByEncoding(text, profile) {
+    const segs = [];
+    const table = profile.pdfTable;
+    const isMono = table === null;
+    const pushByteSeg = (kind, byteVal, ch, wEm) => {
+      const prev = segs[segs.length - 1];
+      if (prev && prev.kind === kind) {
+        prev.text += ch;
+        prev.bytes.push(byteVal);
+        prev.widthEm += wEm;
+      } else {
+        segs.push({ kind, text: ch, bytes: [byteVal], widthEm: wEm });
+      }
+    };
     for (let i = 0;i < text.length; i++) {
       const ch = text[i];
       const cp = ch.charCodeAt(0);
-      if (cp >= 32 && cp <= 126) {
-        bytes.push(cp);
-      } else if (cp === 160) {
-        bytes.push(32);
-      } else if (cp >= 161 && cp <= 255) {
-        bytes.push(cp);
-      } else if (UNICODE_TO_WINANSI[cp] !== undefined) {
-        bytes.push(UNICODE_TO_WINANSI[cp]);
-      } else if (UNICODE_TRANSLIT[ch] !== undefined) {
-        const rep = UNICODE_TRANSLIT[ch];
-        for (let k = 0;k < rep.length; k++) {
-          const rc = rep.charCodeAt(k);
-          if (rc >= 32 && rc <= 126)
-            bytes.push(rc);
-          else if (UNICODE_TO_WINANSI[rc] !== undefined)
-            bytes.push(UNICODE_TO_WINANSI[rc]);
-        }
-      } else if (cp === 9) {
-        bytes.push(32, 32, 32, 32);
-      } else if (cp >= 55296 && cp <= 57343) {
-        if (cp <= 56319 && i + 1 < text.length)
-          i++;
-      } else {
-        const nfkd = ch.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
-        if (nfkd.length > 0 && nfkd.charCodeAt(0) >= 32 && nfkd.charCodeAt(0) <= 126) {
-          bytes.push(nfkd.charCodeAt(0));
+      if (cp >= 55296 && cp <= 56319 && i + 1 < text.length) {
+        const pair = text.slice(i, i + 2);
+        i++;
+        const prev = segs[segs.length - 1];
+        if (prev && prev.kind === "complex") {
+          prev.text += pair;
+          prev.widthEm += 1000;
         } else {
-          bytes.push(63);
+          segs.push({ kind: "complex", text: pair, bytes: [], widthEm: 1000 });
         }
+        continue;
+      }
+      if (cp === 173)
+        continue;
+      if (cp === 8208 || cp === 8209) {
+        const w = isMono ? 600 : table[45 - 32];
+        pushByteSeg("winansi", 45, "-", w);
+        continue;
+      }
+      if (cp >= 32 && cp <= 126) {
+        const w = isMono ? 600 : table[cp - 32];
+        pushByteSeg("winansi", cp, ch, w);
+        continue;
+      }
+      if (cp === 160) {
+        const w = isMono ? 600 : table[0];
+        pushByteSeg("winansi", 32, " ", w);
+        continue;
+      }
+      if (cp >= 161 && cp <= 255) {
+        const w = isMono ? 600 : 520;
+        pushByteSeg("winansi", cp, ch, w);
+        continue;
+      }
+      const wa = UNICODE_TO_WINANSI[cp];
+      if (wa !== undefined) {
+        const w = isMono ? 600 : cp === 8212 ? 900 : cp === 8211 ? 500 : cp === 8230 ? 900 : cp === 8216 || cp === 8217 ? 230 : cp === 8220 || cp === 8221 ? 380 : 520;
+        pushByteSeg("winansi", wa, ch, w);
+        continue;
+      }
+      const sym = UNICODE_TO_SYMBOL[cp];
+      if (sym !== undefined) {
+        pushByteSeg("symbol", sym.code, ch, sym.width);
+        continue;
+      }
+      const ding = UNICODE_TO_DINGBATS[cp];
+      if (ding !== undefined) {
+        pushByteSeg("dingbats", ding.code, ch, ding.width);
+        continue;
+      }
+      if (cp === 9) {
+        const spW = isMono ? 600 : table[0];
+        for (let k = 0;k < 4; k++)
+          pushByteSeg("winansi", 32, " ", spW);
+        continue;
+      }
+      const nfkd = ch.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+      if (nfkd.length === 1 && isWinAnsiChar(nfkd.charCodeAt(0))) {
+        const ncp = nfkd.charCodeAt(0);
+        const nb = ncp <= 255 ? ncp : UNICODE_TO_WINANSI[ncp] ?? 63;
+        const w = isMono ? 600 : ncp >= 32 && ncp <= 126 ? table[ncp - 32] : 520;
+        pushByteSeg("winansi", nb, nfkd, w);
+        continue;
+      }
+      const isWideCjk = cp >= 11904 && cp <= 40959 || cp >= 44032 && cp <= 55215 || cp >= 63744 && cp <= 64255 || cp >= 65280 && cp <= 65376;
+      const wEm = isWideCjk ? 1000 : 620;
+      const prev = segs[segs.length - 1];
+      if (prev && prev.kind === "complex") {
+        prev.text += ch;
+        prev.widthEm += wEm;
+      } else {
+        segs.push({ kind: "complex", text: ch, bytes: [], widthEm: wEm });
       }
     }
-    return bytes;
+    return segs;
   }
-  function pdfLiteralString(text) {
+  function measureWordTextPt(text, profile, fontSizePt, letterSpacingPt = 0, charScalePct = 100) {
     const len = text.length;
-    let cleanAscii = true;
-    let allAscii = true;
+    if (len === 0)
+      return 0;
+    const tzScale = profile.tzPct / 100 * (charScalePct > 0 ? charScalePct / 100 : 1);
+    const table = profile.pdfTable;
+    let em = 0;
+    let asciiOnly = true;
     for (let i = 0;i < len; i++) {
       const c = text.charCodeAt(i);
-      if (c < 32 || c > 126) {
-        allAscii = false;
-        cleanAscii = false;
+      if (c >= 32 && c <= 126) {
+        em += table ? table[c - 32] : 600;
+      } else {
+        asciiOnly = false;
         break;
       }
-      if (c === 40 || c === 41 || c === 92) {
-        cleanAscii = false;
-      }
     }
-    if (cleanAscii)
-      return "(" + text + ")";
-    if (allAscii) {
-      let out = "(";
-      let segStart = 0;
-      for (let i = 0;i < len; i++) {
-        const c = text.charCodeAt(i);
-        if (c === 40 || c === 41 || c === 92) {
-          if (i > segStart)
-            out += text.slice(segStart, i);
-          out += "\\" + text[i];
-          segStart = i + 1;
-        }
-      }
-      if (segStart < len)
-        out += text.slice(segStart);
-      return out + ")";
+    if (asciiOnly) {
+      return em / 1000 * fontSizePt * tzScale + Math.max(0, len - 1) * letterSpacingPt;
     }
-    const bytes = toWinAnsiBytes(text);
+    const segs = segmentTextByEncoding(text, profile);
+    let totalPt = 0;
+    for (let s = 0;s < segs.length; s++) {
+      const seg = segs[s];
+      const mul = seg.kind === "winansi" ? tzScale : 1;
+      totalPt += seg.widthEm / 1000 * fontSizePt * mul;
+    }
+    return totalPt + Math.max(0, len - 1) * letterSpacingPt;
+  }
+  function pdfBytesLiteral(bytes) {
     let out = "(";
     for (let i = 0;i < bytes.length; i++) {
       const b = bytes[i];
@@ -9099,53 +10135,8 @@ button.accent {
     }
     return out + ")";
   }
-  function pdfAsciiString(text) {
-    let out = "(";
-    for (let i = 0;i < text.length; i++) {
-      const c = text.charCodeAt(i);
-      if (c === 40)
-        out += "\\(";
-      else if (c === 41)
-        out += "\\)";
-      else if (c === 92)
-        out += "\\\\";
-      else if (c >= 32 && c <= 126)
-        out += text[i];
-      else
-        out += encodeURIComponent(text[i]);
-    }
-    return out + ")";
-  }
-  function measureTextPt(text, font, fontSizePt) {
-    const len = text.length;
-    if (len === 0)
-      return 0;
-    const isMono = font === "F9" || font === "F10" || font === "F11" || font === "F12";
-    const isSerif = font === "F5" || font === "F6" || font === "F7" || font === "F8";
-    const isBold = font === "F2" || font === "F4" || font === "F6" || font === "F8";
-    const table = isSerif ? TIMES_WIDTHS : HELV_WIDTHS;
-    const boldMul = isBold ? 1.055 : 1;
-    let units = 0;
-    for (let i = 0;i < len; i++) {
-      const c = text.charCodeAt(i);
-      if (c >= 32 && c <= 126) {
-        units += isMono ? 600 : table[c - 32];
-      } else {
-        const bytes = toWinAnsiBytes(text);
-        if (isMono)
-          return bytes.length * 0.6 * fontSizePt;
-        let u = 0;
-        for (let k = 0;k < bytes.length; k++) {
-          const b = bytes[k];
-          u += b >= 32 && b <= 126 ? table[b - 32] : 556;
-        }
-        return u / 1000 * fontSizePt * boldMul;
-      }
-    }
-    if (isMono)
-      return len * 0.6 * fontSizePt;
-    return units / 1000 * fontSizePt * boldMul;
-  }
+
+  // src/pdf.ts
   var RGB_STR_CACHE = new Map;
   function hexToRgbStr(hex) {
     let cached = RGB_STR_CACHE.get(hex);
@@ -9170,12 +10161,46 @@ button.accent {
       return "0";
     return String(Math.round(n * 100) / 100);
   }
-  async function preparePdfImage(bytes, mime, name) {
+  function pdfAsciiString(text) {
+    let out = "(";
+    for (let i = 0;i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 40)
+        out += "\\(";
+      else if (c === 41)
+        out += "\\)";
+      else if (c === 92)
+        out += "\\\\";
+      else if (c >= 32 && c <= 126)
+        out += text[i];
+      else
+        out += encodeURIComponent(text[i]);
+    }
+    return out + ")";
+  }
+  function pdfWinAnsiOrUnicodeTitle(text) {
+    let ascii = true;
+    for (let i = 0;i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c < 32 || c > 126) {
+        ascii = false;
+        break;
+      }
+    }
+    if (ascii)
+      return pdfAsciiString(text);
+    let hex = "<FEFF";
+    for (let i = 0;i < text.length; i++) {
+      hex += text.charCodeAt(i).toString(16).toUpperCase().padStart(4, "0");
+    }
+    return hex + ">";
+  }
+  async function preparePdfImage(bytes, mime, name, maxDisplayWPt = 500, maxDisplayHPt = 650) {
     const insp = inspectAndRepairMedia(bytes);
     if (!insp.valid)
       return null;
     const effectiveBytes = insp.repairedBytes ?? bytes;
-    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0) {
+    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0 && !insp.jpegProgressive) {
       const cs = insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
       return {
         name,
@@ -9201,9 +10226,14 @@ button.accent {
             el.onerror = () => reject(new Error("Image decode failed"));
             el.src = url;
           });
-          const w = img.naturalWidth || img.width;
-          const h = img.naturalHeight || img.height;
-          if (w > 0 && h > 0) {
+          const natW = img.naturalWidth || img.width;
+          const natH = img.naturalHeight || img.height;
+          if (natW > 0 && natH > 0) {
+            const maxPxW = Math.max(180, Math.min(2400, Math.ceil(maxDisplayWPt * 200 / 72)));
+            const maxPxH = Math.max(180, Math.min(2400, Math.ceil(maxDisplayHPt * 200 / 72)));
+            const scale = Math.min(1, maxPxW / natW, maxPxH / natH);
+            const w = Math.max(1, Math.round(natW * scale));
+            const h = Math.max(1, Math.round(natH * scale));
             const canvas = document.createElement("canvas");
             canvas.width = w;
             canvas.height = h;
@@ -9245,6 +10275,18 @@ button.accent {
         }
       } catch {}
     }
+    if (insp.format === "jpeg" && insp.width > 0 && insp.height > 0) {
+      const cs = insp.jpegComponents === 1 ? "/DeviceGray" : insp.jpegComponents === 4 ? "/DeviceCMYK" : "/DeviceRGB";
+      return {
+        name,
+        width: insp.width,
+        height: insp.height,
+        isJpeg: true,
+        colorSpace: cs,
+        data: effectiveBytes,
+        compressed: false
+      };
+    }
     if (insp.width > 0 && insp.height > 0) {
       const w = Math.min(insp.width, 64);
       const h = Math.min(insp.height, 64);
@@ -9267,8 +10309,269 @@ button.accent {
     }
     return null;
   }
+  async function renderComplexUnicodeSprite(text, style, fontSizePt, imName) {
+    if (typeof document === "undefined")
+      return null;
+    try {
+      const scale = 3;
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx)
+        return null;
+      const cssFont = `${style.italic ? "italic " : ""}${style.bold ? "700 " : "400 "}${fontSizePt * scale}px ${style.fontFamily}, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", "Segoe UI", sans-serif`;
+      ctx.font = cssFont;
+      const m = ctx.measureText(text);
+      const wPx = Math.max(4, Math.ceil(m.width + 4));
+      const ascPx = Math.ceil((m.actualBoundingBoxAscent || fontSizePt * 0.85 * scale) + 2);
+      const descPx = Math.ceil((m.actualBoundingBoxDescent || fontSizePt * 0.28 * scale) + 2);
+      const hPx = Math.max(4, ascPx + descPx);
+      canvas.width = wPx;
+      canvas.height = hPx;
+      const ctx2 = canvas.getContext("2d");
+      if (!ctx2)
+        return null;
+      ctx2.font = cssFont;
+      ctx2.fillStyle = style.color || "#111827";
+      ctx2.textBaseline = "alphabetic";
+      ctx2.fillText(text, 1, ascPx);
+      const rgba = ctx2.getImageData(0, 0, wPx, hPx).data;
+      const rgb = new Uint8Array(wPx * hPx * 3);
+      const alpha = new Uint8Array(wPx * hPx);
+      for (let i = 0, p = 0;i < wPx * hPx; i++, p += 4) {
+        rgb[i * 3] = rgba[p];
+        rgb[i * 3 + 1] = rgba[p + 1];
+        rgb[i * 3 + 2] = rgba[p + 2];
+        alpha[i] = rgba[p + 3];
+      }
+      const compRgb = await deflateZlib(rgb);
+      const compAlpha = await deflateZlib(alpha);
+      return {
+        img: {
+          name: imName,
+          width: wPx,
+          height: hPx,
+          isJpeg: false,
+          colorSpace: "/DeviceRGB",
+          data: compRgb ?? rgb,
+          compressed: !!compRgb,
+          alphaData: compAlpha ?? alpha,
+          alphaCompressed: !!compAlpha
+        },
+        widthPt: wPx / scale,
+        heightPt: hPx / scale,
+        ascentPt: ascPx / scale
+      };
+    } catch {
+      return null;
+    }
+  }
+  function drawBorderLine(ops, x1, y1, x2, y2, b) {
+    if (!b || b.style === "none" || b.widthPt <= 0)
+      return;
+    const rgb = hexToRgbStr(b.color);
+    if (b.style === "double") {
+      const sw = Math.max(0.45, b.widthPt * 0.45);
+      const gap = Math.max(1.2, b.widthPt * 0.9);
+      const isHoriz = Math.abs(y2 - y1) < 0.01;
+      if (isHoriz) {
+        ops.push(`q ${fmt(sw)} w ${rgb} RG ${fmt(x1)} ${fmt(y1 + gap * 0.5)} m ${fmt(x2)} ${fmt(y2 + gap * 0.5)} l ${fmt(x1)} ${fmt(y1 - gap * 0.5)} m ${fmt(x2)} ${fmt(y2 - gap * 0.5)} l S Q`);
+      } else {
+        ops.push(`q ${fmt(sw)} w ${rgb} RG ${fmt(x1 - gap * 0.5)} ${fmt(y1)} m ${fmt(x2 - gap * 0.5)} ${fmt(y2)} l ${fmt(x1 + gap * 0.5)} ${fmt(y1)} m ${fmt(x2 + gap * 0.5)} ${fmt(y2)} l S Q`);
+      }
+      return;
+    }
+    const dash = b.style === "dashed" ? "[4 2] 0 d " : b.style === "dotted" ? "[1 2] 0 d " : "";
+    ops.push(`q ${fmt(b.widthPt)} w ${rgb} RG ${dash}${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S Q`);
+  }
+  function drawRoundedRectPath(x, y, w, h, rIn) {
+    const r = Math.min(rIn, w / 2, h / 2);
+    const k = r * 0.55228475;
+    return [
+      `${fmt(x + r)} ${fmt(y)} m`,
+      `${fmt(x + w - r)} ${fmt(y)} l`,
+      `${fmt(x + w - r + k)} ${fmt(y)} ${fmt(x + w)} ${fmt(y + r - k)} ${fmt(x + w)} ${fmt(y + r)} c`,
+      `${fmt(x + w)} ${fmt(y + h - r)} l`,
+      `${fmt(x + w)} ${fmt(y + h - r + k)} ${fmt(x + w - r + k)} ${fmt(y + h)} ${fmt(x + w - r)} ${fmt(y + h)} c`,
+      `${fmt(x + r)} ${fmt(y + h)} l`,
+      `${fmt(x + r - k)} ${fmt(y + h)} ${fmt(x)} ${fmt(y + h - r + k)} ${fmt(x)} ${fmt(y + h - r)} c`,
+      `${fmt(x)} ${fmt(y + r)} l`,
+      `${fmt(x)} ${fmt(y + r - k)} ${fmt(x + r - k)} ${fmt(y)} ${fmt(x + r)} ${fmt(y)} c`,
+      `h`
+    ].join(" ");
+  }
+  function drawCellBordersBatched(ops, x1, y1, x2, y2, topB, botB, leftB, rightB) {
+    if (topB && botB && leftB && rightB && topB.style === "single" && botB.style === "single" && leftB.style === "single" && rightB.style === "single" && topB.widthPt === botB.widthPt && topB.widthPt === leftB.widthPt && topB.widthPt === rightB.widthPt && topB.color === botB.color && topB.color === leftB.color && topB.color === rightB.color) {
+      ops.push(`q ${fmt(topB.widthPt)} w ${hexToRgbStr(topB.color)} RG ${fmt(x1)} ${fmt(y2)} ${fmt(x2 - x1)} ${fmt(y1 - y2)} re S Q`);
+      return;
+    }
+    drawBorderLine(ops, x1, y1, x2, y1, topB);
+    drawBorderLine(ops, x1, y2, x2, y2, botB);
+    drawBorderLine(ops, x1, y1, x1, y2, leftB);
+    drawBorderLine(ops, x2, y1, x2, y2, rightB);
+  }
+  function drawVectorChart(ops, chart, x, bottomPdfY, w, h) {
+    ops.push(`q 1 1 1 rg ${fmt(x)} ${fmt(bottomPdfY)} ${fmt(w)} ${fmt(h)} re f 0.85 0.88 0.92 RG 0.6 w ${fmt(x)} ${fmt(bottomPdfY)} ${fmt(w)} ${fmt(h)} re S Q`);
+    const titleH = chart.title ? 20 : 6;
+    const legendH = chart.series.length > 0 ? 18 : 6;
+    const padL = chart.chartType === "pie" ? 16 : 40;
+    const padR = 14;
+    const padT = titleH + 8;
+    const padB = legendH + (chart.chartType === "pie" ? 8 : 24);
+    const plotX = x + padL;
+    const plotY = bottomPdfY + padB;
+    const plotW = Math.max(40, w - padL - padR);
+    const plotH = Math.max(40, h - padT - padB);
+    const labelProf = resolveFontProfile("Calibri", false, false);
+    const titleProf = resolveFontProfile("Calibri", true, false);
+    if (chart.title) {
+      const tW = measureWordTextPt(chart.title, titleProf, 10.5);
+      const tx = x + Math.max(8, (w - tW) / 2);
+      const ty = bottomPdfY + h - 16;
+      ops.push(`BT /F2 10.5 Tf 89 Tz 0.12 0.16 0.24 rg ${fmt(tx)} ${fmt(ty)} Td ${pdfAsciiString(chart.title)} Tj 100 Tz ET`);
+    }
+    if (chart.chartType === "pie") {
+      const vals = chart.series[0]?.values ?? [];
+      const total = vals.reduce((a, b) => a + Math.max(0, b), 0) || 1;
+      const cx = plotX + plotW / 2;
+      const cy = plotY + plotH / 2;
+      const rad = Math.min(plotW, plotH) * 0.44;
+      const piePalette = ["#4472C4", "#ED7D31", "#70AD47", "#FFC000", "#5B9BD5", "#9E480E", "#636363"];
+      let angle = Math.PI / 2;
+      for (let i = 0;i < vals.length; i++) {
+        const frac = Math.max(0, vals[i]) / total;
+        if (frac <= 0)
+          continue;
+        const sweep = frac * Math.PI * 2;
+        const steps = Math.max(6, Math.ceil(sweep / 0.2));
+        const col = piePalette[i % piePalette.length];
+        const pathOps = [`${fmt(cx)} ${fmt(cy)} m`];
+        for (let s = 0;s <= steps; s++) {
+          const a = angle - sweep * s / steps;
+          pathOps.push(`${fmt(cx + Math.cos(a) * rad)} ${fmt(cy + Math.sin(a) * rad)} l`);
+        }
+        pathOps.push("h");
+        ops.push(`q ${hexToRgbStr(col)} rg 1 1 1 RG 0.8 w ${pathOps.join(" ")} B Q`);
+        angle -= sweep;
+      }
+      let lx = x + 12;
+      const ly = bottomPdfY + 6;
+      for (let i = 0;i < Math.min(chart.categories.length, 6); i++) {
+        const col = piePalette[i % piePalette.length];
+        const lbl = chart.categories[i].slice(0, 14);
+        ops.push(`q ${hexToRgbStr(col)} rg ${fmt(lx)} ${fmt(ly + 1)} 6 6 re f Q`);
+        ops.push(`BT /F1 7.5 Tf 89 Tz 0.25 0.3 0.38 rg ${fmt(lx + 9)} ${fmt(ly + 1.5)} Td ${pdfAsciiString(lbl)} Tj 100 Tz ET`);
+        lx += measureWordTextPt(lbl, labelProf, 7.5) + 20;
+        if (lx > x + w - 40)
+          break;
+      }
+      return;
+    }
+    let maxVal = 0;
+    for (const s of chart.series) {
+      for (const v of s.values)
+        if (v > maxVal)
+          maxVal = v;
+    }
+    if (maxVal <= 0)
+      maxVal = 10;
+    const nicePow = Math.pow(10, Math.floor(Math.log10(maxVal)));
+    const niceMax = Math.ceil(maxVal / nicePow) * nicePow;
+    const ticks = 4;
+    for (let t = 0;t <= ticks; t++) {
+      const frac = t / ticks;
+      const gy = plotY + frac * plotH;
+      ops.push(`q 0.89 0.91 0.94 RG 0.45 w ${fmt(plotX)} ${fmt(gy)} m ${fmt(plotX + plotW)} ${fmt(gy)} l S Q`);
+      const tickStr = String(Math.round(niceMax * frac * 10) / 10);
+      const tw = measureWordTextPt(tickStr, labelProf, 7.5);
+      ops.push(`BT /F1 7.5 Tf 89 Tz 0.4 0.45 0.52 rg ${fmt(plotX - tw - 4)} ${fmt(gy - 2.5)} Td ${pdfAsciiString(tickStr)} Tj 100 Tz ET`);
+    }
+    ops.push(`q 0.55 0.6 0.68 RG 0.75 w ${fmt(plotX)} ${fmt(plotY)} m ${fmt(plotX + plotW)} ${fmt(plotY)} l ${fmt(plotX)} ${fmt(plotY)} m ${fmt(plotX)} ${fmt(plotY + plotH)} l S Q`);
+    const nCats = Math.max(1, chart.categories.length);
+    const nSer = chart.series.length;
+    const catSlot = plotW / nCats;
+    if (chart.chartType === "column" || chart.chartType === "bar") {
+      const groupW = catSlot * 0.72;
+      const barW = Math.max(3, groupW / nSer - 1.5);
+      for (let ci = 0;ci < nCats; ci++) {
+        const gx = plotX + ci * catSlot + (catSlot - groupW) / 2;
+        for (let si = 0;si < nSer; si++) {
+          const val = Math.max(0, chart.series[si].values[ci] ?? 0);
+          const bh = val / niceMax * plotH;
+          const bx = gx + si * (barW + 1.5);
+          ops.push(`q ${hexToRgbStr(chart.series[si].color)} rg ${fmt(bx)} ${fmt(plotY)} ${fmt(barW)} ${fmt(bh)} re f Q`);
+        }
+        const catLbl = (chart.categories[ci] ?? "").slice(0, 12);
+        const cw = measureWordTextPt(catLbl, labelProf, 7.5);
+        ops.push(`BT /F1 7.5 Tf 89 Tz 0.25 0.3 0.38 rg ${fmt(plotX + ci * catSlot + (catSlot - cw) / 2)} ${fmt(plotY - 11)} Td ${pdfAsciiString(catLbl)} Tj 100 Tz ET`);
+      }
+    } else {
+      for (let si = 0;si < nSer; si++) {
+        const ser = chart.series[si];
+        const pts = [];
+        for (let ci = 0;ci < nCats; ci++) {
+          const px = plotX + (ci + 0.5) * catSlot;
+          const py = plotY + Math.max(0, ser.values[ci] ?? 0) / niceMax * plotH;
+          pts.push([px, py]);
+        }
+        if (pts.length >= 2) {
+          const path = pts.map(([px, py], i) => `${fmt(px)} ${fmt(py)} ${i === 0 ? "m" : "l"}`).join(" ");
+          ops.push(`q ${hexToRgbStr(ser.color)} RG 1.6 w ${path} S Q`);
+        }
+        for (const [px, py] of pts) {
+          ops.push(`q ${hexToRgbStr(ser.color)} rg ${fmt(px - 2.2)} ${fmt(py - 2.2)} 4.4 4.4 re f Q`);
+        }
+      }
+      for (let ci = 0;ci < nCats; ci++) {
+        const catLbl = (chart.categories[ci] ?? "").slice(0, 12);
+        const cw = measureWordTextPt(catLbl, labelProf, 7.5);
+        ops.push(`BT /F1 7.5 Tf 89 Tz 0.25 0.3 0.38 rg ${fmt(plotX + ci * catSlot + (catSlot - cw) / 2)} ${fmt(plotY - 11)} Td ${pdfAsciiString(catLbl)} Tj 100 Tz ET`);
+      }
+    }
+    let lx = plotX;
+    const ly = bottomPdfY + 6;
+    for (let si = 0;si < Math.min(nSer, 6); si++) {
+      const ser = chart.series[si];
+      const lbl = ser.name.slice(0, 18);
+      ops.push(`q ${hexToRgbStr(ser.color)} rg ${fmt(lx)} ${fmt(ly + 1)} 7 6 re f Q`);
+      ops.push(`BT /F1 7.5 Tf 89 Tz 0.25 0.3 0.38 rg ${fmt(lx + 10)} ${fmt(ly + 1.5)} Td ${pdfAsciiString(lbl)} Tj 100 Tz ET`);
+      lx += measureWordTextPt(lbl, labelProf, 7.5) + 22;
+      if (lx > x + w - 40)
+        break;
+    }
+  }
+  function resolveTabAdvance(curRelX, areaWidth, atoms, tabAtomIdx, tabStops, defaultTabStopPt, indentLeftPt = 0) {
+    const curMarginX = curRelX + indentLeftPt;
+    const nextExplicit = tabStops.find((ts) => ts.posPt > curMarginX + 1.5);
+    if (nextExplicit) {
+      let trailW = 0;
+      if (nextExplicit.val === "right" || nextExplicit.val === "center" || nextExplicit.val === "decimal") {
+        for (let k = tabAtomIdx + 1;k < atoms.length; k++) {
+          const a = atoms[k];
+          if (a.kind === "tab" || a.kind === "break")
+            break;
+          if (nextExplicit.val === "decimal" && a.kind === "word" && a.text && a.text.includes(".")) {
+            const beforeDot = a.text.slice(0, a.text.indexOf("."));
+            trailW += a.profile && a.fontSizePt ? measureWordTextPt(beforeDot, a.profile, a.fontSizePt) : a.widthPt * 0.5;
+            break;
+          }
+          trailW += a.widthPt;
+        }
+      }
+      const stopRelX = Math.min(areaWidth, Math.max(0, nextExplicit.posPt - indentLeftPt));
+      let targetX = stopRelX;
+      if (nextExplicit.val === "right" || nextExplicit.val === "decimal")
+        targetX = stopRelX - trailW - 0.25;
+      else if (nextExplicit.val === "center")
+        targetX = stopRelX - trailW / 2;
+      return { advancePt: Math.max(6, targetX - curRelX), leader: nextExplicit.leader };
+    }
+    const step = Math.max(12, defaultTabStopPt);
+    const nextDefault = Math.ceil((curMarginX + 1.5) / step) * step - indentLeftPt;
+    return { advancePt: Math.max(6, Math.min(areaWidth, nextDefault) - curRelX), leader: "none" };
+  }
   function tokenizeParagraphAtoms(p, imageMap, resolveDynamicText) {
     const atoms = [];
+    const floatAtoms = [];
     for (const inl of p.inlines) {
       if (inl.kind === "bookmark") {
         if (inl.edge === "start" && inl.name) {
@@ -9281,34 +10584,47 @@ button.accent {
         continue;
       }
       if (inl.kind === "tab") {
-        const font = pickFont(inl.style);
-        atoms.push({ kind: "tab", widthPt: 24, heightPt: inl.style.fontSizePt, font, fontSizePt: inl.style.fontSizePt, style: inl.style, link: inl.link });
+        const profile = resolveFontProfile(inl.style.fontFamily, inl.style.bold, inl.style.italic);
+        atoms.push({ kind: "tab", widthPt: 18, heightPt: inl.style.fontSizePt, profile, fontSizePt: inl.style.fontSizePt, style: inl.style, link: inl.link });
+        continue;
+      }
+      if (inl.kind === "chart") {
+        atoms.push({
+          kind: "chart",
+          chart: inl.chart,
+          widthPt: inl.chart.widthPt,
+          heightPt: inl.chart.heightPt,
+          imgW: inl.chart.widthPt,
+          imgH: inl.chart.heightPt
+        });
         continue;
       }
       if (inl.kind === "image") {
         const res = imageMap.get(inl.mediaPath);
-        if (res) {
-          atoms.push({
-            kind: "image",
-            widthPt: inl.widthPt,
-            heightPt: inl.heightPt,
-            imgName: res.name,
-            imgW: inl.widthPt,
-            imgH: inl.heightPt,
-            link: inl.link
-          });
+        const atom = res ? {
+          kind: "image",
+          widthPt: inl.widthPt,
+          heightPt: inl.heightPt,
+          imgName: res.name,
+          imgW: inl.widthPt,
+          imgH: inl.heightPt,
+          crop: inl.crop,
+          anchor: inl.anchor,
+          link: inl.link
+        } : {
+          kind: "placeholder",
+          widthPt: Math.min(440, Math.max(120, inl.widthPt)),
+          heightPt: Math.min(200, Math.max(40, inl.heightPt)),
+          imgW: Math.min(440, Math.max(120, inl.widthPt)),
+          imgH: Math.min(200, Math.max(40, inl.heightPt)),
+          anchor: inl.anchor,
+          placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
+          link: inl.link
+        };
+        if (inl.anchor && (inl.anchor.behindDoc || inl.anchor.wrap === "none" || inl.anchor.wrap === "square" || inl.anchor.wrap === "tight")) {
+          floatAtoms.push(atom);
         } else {
-          const w = Math.min(440, Math.max(120, inl.widthPt));
-          const h = Math.min(200, Math.max(40, inl.heightPt));
-          atoms.push({
-            kind: "placeholder",
-            widthPt: w,
-            heightPt: h,
-            imgW: w,
-            imgH: h,
-            placeholderLabel: `[${inl.format.toUpperCase()} Figure: ${inl.alt.slice(0, 48)}]`,
-            link: inl.link
-          });
+          atoms.push(atom);
         }
         continue;
       }
@@ -9320,31 +10636,32 @@ button.accent {
           color: "#1D4ED8",
           bold: true
         };
-        const font = pickFont(st);
+        const profile = resolveFontProfile(st.fontFamily, st.bold, st.italic);
         const prefix = inl.noteType === "footnote" ? "fn" : "en";
         atoms.push({
           kind: "word",
           text: inl.label,
-          font,
+          profile,
           fontSizePt: st.fontSizePt,
           style: st,
-          widthPt: measureTextPt(inl.label, font, st.fontSizePt),
+          widthPt: measureWordTextPt(inl.label, profile, st.fontSizePt),
           heightPt: p.style.runDefaults.fontSizePt,
           link: { kind: "internal", anchor: `${prefix}-${inl.id}` },
-          anchorSelfId: `${prefix}ref-${inl.id}`
+          anchorSelfId: `${prefix}ref-${inl.id}`,
+          footnoteId: inl.noteType === "footnote" ? inl.id : undefined
         });
         continue;
       }
       if (inl.kind === "math") {
-        const st = { ...p.style.runDefaults, fontFamily: "Times-Italic", italic: true };
-        const font = pickFont(st);
+        const st = { ...p.style.runDefaults, fontFamily: "Cambria", italic: true };
+        const profile = resolveFontProfile(st.fontFamily, st.bold, st.italic);
         atoms.push({
           kind: "word",
           text: inl.text,
-          font,
+          profile,
           fontSizePt: st.fontSizePt,
           style: st,
-          widthPt: measureTextPt(inl.text, font, st.fontSizePt),
+          widthPt: measureWordTextPt(inl.text, profile, st.fontSizePt),
           heightPt: st.fontSizePt
         });
         continue;
@@ -9352,10 +10669,15 @@ button.accent {
       if (inl.kind === "text") {
         if (inl.style.vanish)
           continue;
-        const effSize = inl.style.vertAlign === "baseline" ? inl.style.fontSizePt : Math.max(6.5, inl.style.fontSizePt * 0.72);
-        const font = pickFont(inl.style);
-        const resolved = resolveDynamicText(inl.fieldKind, inl.fieldTarget, inl.text);
-        const singleSpaceW = measureTextPt(" ", font, effSize);
+        const baseEffSize = inl.style.vertAlign === "baseline" ? inl.style.fontSizePt : Math.max(6.5, inl.style.fontSizePt * 0.72);
+        const effSize = inl.style.smallCaps ? baseEffSize * 0.8 : baseEffSize;
+        const profile = resolveFontProfile(inl.style.fontFamily, inl.style.bold, inl.style.italic);
+        let resolved = resolveDynamicText(inl.fieldKind, inl.fieldTarget, inl.text);
+        if (inl.style.smallCaps)
+          resolved = resolved.toUpperCase();
+        const lSp = inl.style.letterSpacingPt ?? 0;
+        const cSc = inl.style.charScalePct ?? 100;
+        const singleSpaceW = measureWordTextPt(" ", profile, effSize, lSp, cSc);
         const rLen = resolved.length;
         let idx = 0;
         while (idx < rLen) {
@@ -9371,11 +10693,11 @@ button.accent {
             idx++;
           }
           const tok = resolved.slice(start, idx);
-          const w = isSpace && tok.length === 1 && c0 === 32 ? singleSpaceW : measureTextPt(tok, font, effSize);
+          const w = isSpace && tok.length === 1 && c0 === 32 ? singleSpaceW : measureWordTextPt(tok, profile, effSize, lSp, cSc);
           atoms.push({
             kind: isSpace ? "space" : "word",
             text: tok,
-            font,
+            profile,
             fontSizePt: effSize,
             style: inl.style,
             widthPt: w,
@@ -9387,36 +10709,58 @@ button.accent {
         }
       }
     }
-    return atoms;
+    return { inlineAtoms: atoms, floatAtoms };
   }
-  function wrapAtoms(atoms, firstLineMaxW, contLineMaxW, defaultFontPt, lineHeightMul) {
+  function wrapAtoms(atoms, firstLineMaxW, contLineMaxW, defaultFontPt, lineHeightMul, lineRule = "auto", lineValPt = 0, tabStops = [], defaultTabStopPt = 36, indentLeftPt = 0, lineBoxForY) {
     const lines = [];
     let cur = [];
     let curW = 0;
     let maxF = defaultFontPt;
     let maxImgH = 0;
     let isFirst = true;
+    let relY = 0;
+    const getCurLineBox = () => {
+      if (lineBoxForY)
+        return lineBoxForY(relY, isFirst);
+      return { leftOffsetPt: 0, availW: Math.max(24, isFirst ? firstLineMaxW : contLineMaxW) };
+    };
+    const computeLineH = () => {
+      const visualH = maxImgH > 0 ? maxImgH + 6 : 0;
+      if (lineRule === "exact" && lineValPt > 0) {
+        return Math.max(lineValPt, visualH);
+      }
+      if (lineRule === "atLeast" && lineValPt > 0) {
+        return Math.max(lineValPt, maxF * 1.15, visualH);
+      }
+      return Math.max(maxF * lineHeightMul, visualH);
+    };
     const flush = (hardBreak) => {
       while (cur.length > 0 && cur[cur.length - 1].kind === "space") {
         const sp = cur.pop();
         curW -= sp.widthPt;
       }
-      const lineH = Math.max(maxF * lineHeightMul, maxImgH > 0 ? maxImgH + 4 : 0);
+      const lh = computeLineH();
+      const box = getCurLineBox();
       lines.push({
         atoms: cur,
         widthPt: Math.max(0, curW),
-        heightPt: lineH,
+        heightPt: lh,
         maxFontPt: maxF,
+        maxVisualH: maxImgH,
         isFirstLine: isFirst,
-        endsWithHardBreak: hardBreak
+        endsWithHardBreak: hardBreak,
+        leftOffsetPt: box.leftOffsetPt,
+        availWidthPt: box.availW
       });
+      relY += lh;
       cur = [];
       curW = 0;
       maxF = defaultFontPt;
       maxImgH = 0;
       isFirst = false;
     };
-    for (const atom of atoms) {
+    for (let ai = 0;ai < atoms.length; ai++) {
+      const atom = atoms[ai];
       if (atom.kind === "break") {
         if (atom.breakType === "line") {
           flush(true);
@@ -9427,6 +10771,7 @@ button.accent {
             widthPt: 0,
             heightPt: 0,
             maxFontPt: defaultFontPt,
+            maxVisualH: 0,
             isFirstLine: false,
             endsWithHardBreak: true
           });
@@ -9437,23 +10782,33 @@ button.accent {
         cur.push(atom);
         continue;
       }
-      const availW = Math.max(24, isFirst ? firstLineMaxW : contLineMaxW);
-      if ((atom.kind === "image" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
+      const availW = Math.max(24, getCurLineBox().availW);
+      if (atom.kind === "tab") {
+        const { advancePt } = resolveTabAdvance(curW, availW, atoms, ai, tabStops, defaultTabStopPt, indentLeftPt);
+        const tabAtom = { ...atom, widthPt: advancePt };
+        cur.push(tabAtom);
+        curW += advancePt;
+        maxF = Math.max(maxF, atom.heightPt);
+        continue;
+      }
+      if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH && atom.imgW > availW) {
         const scale = availW / atom.imgW;
         atom.imgW = availW;
         atom.imgH = atom.imgH * scale;
         atom.widthPt = atom.imgW;
         atom.heightPt = atom.imgH;
       }
-      if (atom.kind === "word" && atom.text && atom.widthPt > availW && cur.length === 0) {
+      if (atom.kind === "word" && atom.text && atom.widthPt > availW && cur.length === 0 && atom.profile && atom.fontSizePt) {
         let rem = atom.text;
+        const lSp = atom.style?.letterSpacingPt ?? 0;
+        const cSc = atom.style?.charScalePct ?? 100;
         while (rem.length > 0) {
           let cut = rem.length;
-          while (cut > 1 && measureTextPt(rem.slice(0, cut), atom.font, atom.fontSizePt) > availW) {
+          while (cut > 1 && measureWordTextPt(rem.slice(0, cut), atom.profile, atom.fontSizePt, lSp, cSc) > availW) {
             cut--;
           }
           const part = rem.slice(0, cut);
-          const pw = measureTextPt(part, atom.font, atom.fontSizePt);
+          const pw = measureWordTextPt(part, atom.profile, atom.fontSizePt, lSp, cSc);
           cur.push({ ...atom, text: part, widthPt: pw });
           curW += pw;
           maxF = Math.max(maxF, atom.heightPt);
@@ -9463,14 +10818,14 @@ button.accent {
         }
         continue;
       }
-      if (cur.length > 0 && curW + atom.widthPt > availW && atom.kind !== "space") {
+      if (cur.length > 0 && curW + atom.widthPt > availW + 0.5 && atom.kind !== "space") {
         flush(false);
       }
       if (cur.length === 0 && atom.kind === "space")
         continue;
       cur.push(atom);
       curW += atom.widthPt;
-      if (atom.kind === "image" || atom.kind === "placeholder") {
+      if (atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") {
         maxImgH = Math.max(maxImgH, atom.heightPt);
       } else {
         maxF = Math.max(maxF, atom.heightPt);
@@ -9481,63 +10836,144 @@ button.accent {
     }
     return lines;
   }
-  function drawBorderLine(ops, x1, y1, x2, y2, b) {
-    if (!b || b.style === "none" || b.widthPt <= 0)
-      return;
-    const rgb = hexToRgbStr(b.color);
-    const dash = b.style === "dashed" ? "[4 2] 0 d " : b.style === "dotted" ? "[1 2] 0 d " : "";
-    ops.push(`q ${fmt(b.widthPt)} w ${rgb} RG ${dash}${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S Q`);
-  }
-  function drawCellBordersBatched(ops, x1, y1, x2, y2, topB, botB, leftB, rightB) {
-    if (topB && botB && leftB && rightB && topB.style === "single" && botB.style === "single" && leftB.style === "single" && rightB.style === "single" && topB.widthPt === botB.widthPt && topB.widthPt === leftB.widthPt && topB.widthPt === rightB.widthPt && topB.color === botB.color && topB.color === leftB.color && topB.color === rightB.color) {
-      ops.push(`q ${fmt(topB.widthPt)} w ${hexToRgbStr(topB.color)} RG ${fmt(x1)} ${fmt(y2)} ${fmt(x2 - x1)} ${fmt(y1 - y2)} re S Q`);
-      return;
-    }
-    drawBorderLine(ops, x1, y1, x2, y1, topB);
-    drawBorderLine(ops, x1, y2, x2, y2, botB);
-    drawBorderLine(ops, x1, y1, x1, y2, leftB);
-    drawBorderLine(ops, x2, y1, x2, y2, rightB);
-  }
   async function generateNativePdf(model) {
-    const imageMap = new Map;
-    let imgCounter = 0;
-    const collectImagesFromBlocks = async (blocks) => {
+    const imgMaxDims = new Map;
+    const complexGlyphSpecs = new Map;
+    const scanTextForComplexGlyphs = (text, style, fontSizePt) => {
+      let hasHigh = false;
+      for (let i = 0;i < text.length; i++) {
+        if (text.charCodeAt(i) > 126) {
+          hasHigh = true;
+          break;
+        }
+      }
+      if (!hasHigh)
+        return;
+      const prof = resolveFontProfile(style.fontFamily, style.bold, style.italic);
+      const segs = segmentTextByEncoding(text, prof);
+      for (const seg of segs) {
+        if (seg.kind === "complex" && seg.text.trim().length > 0) {
+          const key = `${seg.text}|${style.fontFamily}|${Math.round(fontSizePt * 10)}|${style.bold ? 1 : 0}|${style.italic ? 1 : 0}|${style.color}`;
+          if (!complexGlyphSpecs.has(key)) {
+            complexGlyphSpecs.set(key, { text: seg.text, style, fontSizePt });
+          }
+        }
+      }
+    };
+    const scanBlocksForResources = (blocks) => {
       for (const blk of blocks) {
         if (blk.kind === "paragraph") {
           for (const inl of blk.inlines) {
-            if (inl.kind === "image" && !imageMap.has(inl.mediaPath)) {
-              const name = `Im${++imgCounter}`;
-              const res = await preparePdfImage(inl.bytes, inl.mime, name);
-              if (res)
-                imageMap.set(inl.mediaPath, res);
+            if (inl.kind === "image") {
+              const cur = imgMaxDims.get(inl.mediaPath);
+              if (!cur) {
+                imgMaxDims.set(inl.mediaPath, { wPt: inl.widthPt, hPt: inl.heightPt, bytes: inl.bytes, mime: inl.mime });
+              } else {
+                if (inl.widthPt > cur.wPt)
+                  cur.wPt = inl.widthPt;
+                if (inl.heightPt > cur.hPt)
+                  cur.hPt = inl.heightPt;
+              }
+            } else if (inl.kind === "text" && !inl.style.vanish) {
+              const effSize = inl.style.vertAlign === "baseline" ? inl.style.fontSizePt : Math.max(6.5, inl.style.fontSizePt * 0.72);
+              scanTextForComplexGlyphs(inl.text, inl.style, effSize);
             }
           }
         } else {
           for (const row of blk.rows) {
             for (const cell of row.cells) {
-              await collectImagesFromBlocks(cell.blocks);
+              if (!cell.skipped)
+                scanBlocksForResources(cell.blocks);
             }
           }
         }
       }
     };
     for (const sec of model.sections) {
-      await collectImagesFromBlocks(sec.headerBlocks);
-      await collectImagesFromBlocks(sec.blocks);
-      await collectImagesFromBlocks(sec.footerBlocks);
+      scanBlocksForResources(sec.headerBlocks);
+      scanBlocksForResources(sec.firstHeaderBlocks);
+      scanBlocksForResources(sec.evenHeaderBlocks);
+      scanBlocksForResources(sec.blocks);
+      scanBlocksForResources(sec.footerBlocks);
+      scanBlocksForResources(sec.firstFooterBlocks);
+      scanBlocksForResources(sec.evenFooterBlocks);
     }
     for (const fn of model.footnotes)
-      await collectImagesFromBlocks(fn.blocks);
+      scanBlocksForResources(fn.blocks);
     for (const en of model.endnotes)
-      await collectImagesFromBlocks(en.blocks);
+      scanBlocksForResources(en.blocks);
+    const imageMap = new Map;
+    const complexSpriteMap = new Map;
+    let imgCounter = 0;
+    for (const [mediaPath, info] of imgMaxDims.entries()) {
+      const name = `Im${++imgCounter}`;
+      const res = await preparePdfImage(info.bytes, info.mime, name, info.wPt, info.hPt);
+      if (res)
+        imageMap.set(mediaPath, res);
+    }
+    for (const [key, spec] of complexGlyphSpecs.entries()) {
+      const name = `Im${++imgCounter}`;
+      const sprite = await renderComplexUnicodeSprite(spec.text, spec.style, spec.fontSizePt, name);
+      if (sprite) {
+        complexSpriteMap.set(key, sprite);
+        imageMap.set(`__glyph__:${key}`, sprite.img);
+      }
+    }
+    const footnoteById = new Map;
+    for (const fn of model.footnotes)
+      footnoteById.set(fn.id, fn);
+    const formatPageNumber = (num, fmtStr) => {
+      if (!fmtStr || fmtStr === "decimal")
+        return String(num);
+      return formatNumValue(num, fmtStr);
+    };
     const runLayoutPass = (knownTotalPages, knownBookmarkPages) => {
       const pages = [];
       const anchors = new Map;
       const bookmarkPages = new Map;
       let curPage;
+      let curSec;
+      let curColBounds = [];
+      let curColIdx = 0;
       let cursorY = 0;
-      const startPageForSection = (sec) => {
+      let prevParaSpaceAfter = 0;
+      let prevParaStyleId;
+      const computeColBounds = (sec) => {
+        const areaLeft = sec.marginLeftPt;
+        const areaWidth = Math.max(100, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
+        const cols = sec.columns;
+        if (!cols || cols.count <= 1)
+          return [{ left: areaLeft, width: areaWidth }];
+        if (cols.widthsPt && cols.widthsPt.length === cols.count) {
+          const sumW = cols.widthsPt.reduce((a, b) => a + b, 0) + cols.spacePt * (cols.count - 1);
+          const scale = sumW > areaWidth ? areaWidth / sumW : 1;
+          const out = [];
+          let x = areaLeft;
+          for (let i = 0;i < cols.count; i++) {
+            const w = cols.widthsPt[i] * scale;
+            out.push({ left: x, width: w });
+            x += w + cols.spacePt * scale;
+          }
+          return out;
+        }
+        const colW = Math.max(48, (areaWidth - cols.spacePt * (cols.count - 1)) / cols.count);
+        const out = [];
+        for (let i = 0;i < cols.count; i++) {
+          out.push({ left: areaLeft + i * (colW + cols.spacePt), width: colW });
+        }
+        return out;
+      };
+      const startPageForSection = (sec, sectionPageIndex) => {
+        curSec = sec;
+        curColBounds = computeColBounds(sec);
+        curColIdx = 0;
+        const bgOps = [];
+        if (model.pageBackgroundColor) {
+          bgOps.push(`q ${hexToRgbStr(model.pageBackgroundColor)} rg 0 0 ${fmt(sec.widthPt)} ${fmt(sec.heightPt)} re f Q`);
+        }
         curPage = {
+          sec,
+          sectionPageIndex,
           widthPt: sec.widthPt,
           heightPt: sec.heightPt,
           marginTopPt: sec.marginTopPt,
@@ -9546,21 +10982,42 @@ button.accent {
           marginRightPt: sec.marginRightPt,
           headerDistPt: sec.headerDistPt,
           footerDistPt: sec.footerDistPt,
-          headerBlocks: sec.headerBlocks,
-          footerBlocks: sec.footerBlocks,
+          bgOps,
           ops: [],
+          fgOps: [],
           annots: [],
-          usedImages: new Set
+          usedImages: new Set,
+          exclusions: [],
+          pageFootnotes: [],
+          pageFootnoteIds: new Set,
+          footnoteReservedH: 0
         };
         pages.push(curPage);
         cursorY = sec.marginTopPt;
+        prevParaSpaceAfter = 0;
+        prevParaStyleId = undefined;
       };
-      const currentPageNum = () => pages.length;
+      const advanceColumnOrPage = () => {
+        if (curColIdx + 1 < curColBounds.length) {
+          curColIdx++;
+          cursorY = curSec.marginTopPt;
+          prevParaSpaceAfter = 0;
+          prevParaStyleId = undefined;
+        } else {
+          startPageForSection(curSec, curPage.sectionPageIndex + 1);
+        }
+      };
+      const currentPageNum = () => {
+        if (curSec && curSec.pgNumStart !== undefined) {
+          return curSec.pgNumStart + curPage.sectionPageIndex;
+        }
+        return pages.length;
+      };
       const resolveDynamicText = (fieldKind, fieldTarget, fallback = "") => {
         if (fieldKind === "PAGE")
-          return String(currentPageNum());
+          return formatPageNumber(currentPageNum(), curSec?.pgNumFmt);
         if (fieldKind === "NUMPAGES")
-          return String(Math.max(1, knownTotalPages));
+          return formatPageNumber(Math.max(1, knownTotalPages), curSec?.pgNumFmt);
         if (fieldKind === "TITLE" && model.metadata.title)
           return model.metadata.title;
         if (fieldKind === "AUTHOR" && model.metadata.author)
@@ -9591,7 +11048,149 @@ button.accent {
           bookmarkPages.set(name, pageIdx + 1);
         }
       };
-      const emitWrappedLine = (page, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true, listMarkerStyle) => {
+      const pageEffectiveBottomY = (pg) => Math.max(pg.marginTopPt + 72, pg.heightPt - pg.marginBottomPt - pg.footnoteReservedH);
+      const emitImageOps = (ops, page, imgName, x, bottomPdfY, w, h, crop) => {
+        page.usedImages.add(imgName);
+        if (crop && (crop.left > 0 || crop.top > 0 || crop.right > 0 || crop.bottom > 0)) {
+          const visW = Math.max(0.05, 1 - crop.left - crop.right);
+          const visH = Math.max(0.05, 1 - crop.top - crop.bottom);
+          const fullW = w / visW;
+          const fullH = h / visH;
+          const drawX = x - crop.left * fullW;
+          const drawY = bottomPdfY - crop.bottom * fullH;
+          ops.push(`q ${fmt(x)} ${fmt(bottomPdfY)} ${fmt(w)} ${fmt(h)} re W n ${fmt(fullW)} 0 0 ${fmt(fullH)} ${fmt(drawX)} ${fmt(drawY)} cm /${imgName} Do Q`);
+        } else {
+          ops.push(`q ${fmt(w)} 0 0 ${fmt(h)} ${fmt(x)} ${fmt(bottomPdfY)} cm /${imgName} Do Q`);
+        }
+      };
+      const emitEncodedWord = (ops, page, text, profile, fs, style, x, yDraw) => {
+        const lSp = style.letterSpacingPt ?? 0;
+        const cSc = style.charScalePct ?? 100;
+        const effTz = Math.round(profile.tzPct * (cSc / 100) * 10) / 10;
+        const segs = segmentTextByEncoding(text, profile);
+        const colorStr = hexToRgbStr(style.color);
+        let cx = x;
+        for (let s = 0;s < segs.length; s++) {
+          const seg = segs[s];
+          if (seg.kind === "winansi") {
+            const tzOp = effTz !== 100 ? `${fmt(effTz)} Tz ` : "";
+            const tcOp = lSp !== 0 ? `${fmt(lSp)} Tc ` : "";
+            const resetOps = (effTz !== 100 ? " 100 Tz" : "") + (lSp !== 0 ? " 0 Tc" : "");
+            ops.push(`BT /${profile.pdfFont} ${fmt(fs)} Tf ${tzOp}${tcOp}${colorStr} rg ${fmt(cx)} ${fmt(yDraw)} Td ${pdfBytesLiteral(seg.bytes)} Tj${resetOps} ET`);
+            cx += seg.widthEm / 1000 * fs * (effTz / 100) + Math.max(0, seg.bytes.length - 1) * lSp;
+          } else if (seg.kind === "symbol") {
+            ops.push(`BT /F13 ${fmt(fs)} Tf ${colorStr} rg ${fmt(cx)} ${fmt(yDraw)} Td ${pdfBytesLiteral(seg.bytes)} Tj ET`);
+            cx += seg.widthEm / 1000 * fs;
+          } else if (seg.kind === "dingbats") {
+            ops.push(`BT /F14 ${fmt(fs)} Tf ${colorStr} rg ${fmt(cx)} ${fmt(yDraw)} Td ${pdfBytesLiteral(seg.bytes)} Tj ET`);
+            cx += seg.widthEm / 1000 * fs;
+          } else {
+            const key = `${seg.text}|${style.fontFamily}|${Math.round(fs * 10)}|${style.bold ? 1 : 0}|${style.italic ? 1 : 0}|${style.color}`;
+            const sprite = complexSpriteMap.get(key);
+            if (sprite) {
+              page.usedImages.add(sprite.img.name);
+              const imgY = yDraw - (sprite.heightPt - sprite.ascentPt);
+              ops.push(`q ${fmt(sprite.widthPt)} 0 0 ${fmt(sprite.heightPt)} ${fmt(cx)} ${fmt(imgY)} cm /${sprite.img.name} Do Q`);
+              cx += sprite.widthPt;
+            } else {
+              const fallbackW = seg.widthEm / 1000 * fs;
+              cx += fallbackW;
+            }
+          }
+        }
+        return cx - x;
+      };
+      const placeFloatingAtom = (atom, sec, colLeft, colWidth, paraTopY) => {
+        const anc = atom.anchor;
+        let w = atom.imgW ?? atom.widthPt;
+        let h = atom.imgH ?? atom.heightPt;
+        const maxW = sec.widthPt - 16;
+        if (w > maxW) {
+          const sc = maxW / w;
+          w *= sc;
+          h *= sc;
+        }
+        let x = colLeft;
+        const hRefLeft = anc.posHRel === "page" ? 0 : anc.posHRel === "margin" ? sec.marginLeftPt : colLeft;
+        const hRefW = anc.posHRel === "page" ? sec.widthPt : anc.posHRel === "margin" ? sec.widthPt - sec.marginLeftPt - sec.marginRightPt : colWidth;
+        if (anc.posHAlign === "center")
+          x = hRefLeft + Math.max(0, (hRefW - w) / 2);
+        else if (anc.posHAlign === "right")
+          x = hRefLeft + Math.max(0, hRefW - w);
+        else if (anc.posHAlign === "left")
+          x = hRefLeft;
+        else if (anc.posHOffsetPt !== undefined)
+          x = hRefLeft + anc.posHOffsetPt;
+        x = Math.max(0, Math.min(sec.widthPt - w, x));
+        let topY = paraTopY;
+        if (anc.posVRel === "page") {
+          if (anc.posVAlign === "center")
+            topY = Math.max(0, (sec.heightPt - h) / 2);
+          else if (anc.posVAlign === "bottom")
+            topY = Math.max(0, sec.heightPt - h);
+          else if (anc.posVAlign === "top")
+            topY = 0;
+          else if (anc.posVOffsetPt !== undefined)
+            topY = anc.posVOffsetPt;
+        } else if (anc.posVRel === "margin") {
+          const mH = sec.heightPt - sec.marginTopPt - sec.marginBottomPt;
+          if (anc.posVAlign === "center")
+            topY = sec.marginTopPt + Math.max(0, (mH - h) / 2);
+          else if (anc.posVAlign === "bottom")
+            topY = sec.marginTopPt + Math.max(0, mH - h);
+          else if (anc.posVAlign === "top")
+            topY = sec.marginTopPt;
+          else if (anc.posVOffsetPt !== undefined)
+            topY = sec.marginTopPt + anc.posVOffsetPt;
+        } else if (anc.posVOffsetPt !== undefined) {
+          topY = paraTopY + anc.posVOffsetPt;
+        }
+        topY = Math.max(0, Math.min(sec.heightPt - h, topY));
+        const bottomPdfY = curPage.heightPt - (topY + h);
+        const targetOps = anc.behindDoc ? curPage.bgOps : anc.wrap === "none" ? curPage.fgOps : curPage.ops;
+        if (atom.kind === "image" && atom.imgName) {
+          emitImageOps(targetOps, curPage, atom.imgName, x, bottomPdfY, w, h, atom.crop);
+        } else if (atom.kind === "placeholder") {
+          targetOps.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(bottomPdfY)} ${fmt(w)} ${fmt(h)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(bottomPdfY)} ${fmt(w)} ${fmt(h)} re S Q`);
+        }
+        if (atom.link) {
+          const rect = [x, bottomPdfY, x + w, bottomPdfY + h];
+          if (atom.link.kind === "external" && atom.link.url)
+            curPage.annots.push({ kind: "uri", rect, uri: atom.link.url });
+          else if (atom.link.kind === "internal" && atom.link.anchor)
+            curPage.annots.push({ kind: "goto", rect, targetAnchor: atom.link.anchor });
+        }
+        if (!anc.behindDoc && (anc.wrap === "square" || anc.wrap === "tight")) {
+          curPage.exclusions.push({
+            topY: Math.max(0, topY - anc.distTPt),
+            bottomY: topY + h + anc.distBPt,
+            leftX: Math.max(0, x - anc.distLPt),
+            rightX: x + w + anc.distRPt
+          });
+        }
+      };
+      const queuePageFootnote = (fnId, page) => {
+        if (page.pageFootnoteIds.has(fnId))
+          return;
+        const fn = footnoteById.get(fnId);
+        if (!fn)
+          return;
+        page.pageFootnoteIds.add(fnId);
+        page.pageFootnotes.push(fn);
+        const areaW = Math.max(100, page.widthPt - page.marginLeftPt - page.marginRightPt - 16);
+        let fnH = 4;
+        for (const blk of fn.blocks) {
+          if (blk.kind === "paragraph") {
+            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+            const lines = wrapAtoms(inlineAtoms, areaW, areaW, Math.min(9.5, blk.style.runDefaults.fontSizePt), 1.15);
+            fnH += lines.reduce((s, l) => s + l.heightPt, 0) + 2;
+          }
+        }
+        if (page.pageFootnotes.length === 1)
+          fnH += 14;
+        page.footnoteReservedH += Math.min(180, fnH);
+      };
+      const emitWrappedLine = (page, targetOps, line, areaLeft, areaWidth, topY, align, firstLineIndent, listMarker, paraStyle, allowPageBreakRecord = true, listMarkerStyle) => {
         const lineLeftBase = areaLeft + (line.isFirstLine && !listMarker ? firstLineIndent : 0);
         const effectiveAreaW = areaWidth - (line.isFirstLine && !listMarker ? firstLineIndent : 0);
         let startX = lineLeftBase;
@@ -9606,27 +11205,33 @@ button.accent {
             extraSpace = Math.min(10, (effectiveAreaW - line.widthPt) / spaceCount);
           }
         }
-        const baselineFromTop = topY + Math.max(line.maxFontPt * 0.92, line.heightPt - line.maxFontPt * 0.25);
+        const baselineFromTop = topY + Math.max(line.maxFontPt * 0.88, line.heightPt - line.maxFontPt * 0.24);
         const pdfBaselineY = page.heightPt - baselineFromTop;
         if (line.isFirstLine && listMarker && paraStyle) {
           const mStyle = listMarkerStyle ?? paraStyle.runDefaults;
-          const mFont = pickFont(mStyle);
+          const mProf = resolveFontProfile(mStyle.fontFamily, mStyle.bold, mStyle.italic);
           const mSize = mStyle.fontSizePt;
-          const [r, g, b] = hexToRgb01(mStyle.color);
-          const markerX = areaLeft + Math.min(-14, paraStyle.firstLinePt || -16);
-          page.ops.push(`BT /${mFont} ${fmt(mSize)} Tf ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(markerX)} ${fmt(pdfBaselineY)} Td ${pdfLiteralString(listMarker)} Tj ET`);
+          const mW = measureWordTextPt(listMarker, mProf, mSize);
+          const hang = paraStyle.firstLinePt < 0 ? paraStyle.firstLinePt : -Math.max(14, mW + 6);
+          const markerX = Math.max(page.marginLeftPt * 0.4, areaLeft + hang);
+          emitEncodedWord(targetOps, page, listMarker, mProf, mSize, mStyle, markerX, pdfBaselineY);
         }
         let x = startX;
-        let batchText = "";
+        let batchBytes = [];
         let batchX = 0;
         let batchY = 0;
         let batchFont = null;
         let batchFs = 0;
+        let batchTz = 100;
+        let batchTc = 0;
         let batchColor = "";
         const flushTextBatch = () => {
-          if (batchText.length > 0 && batchFont) {
-            page.ops.push(`BT /${batchFont} ${fmt(batchFs)} Tf ${hexToRgbStr(batchColor)} rg ${fmt(batchX)} ${fmt(batchY)} Td ${pdfLiteralString(batchText)} Tj ET`);
-            batchText = "";
+          if (batchBytes.length > 0 && batchFont) {
+            const tzOp = batchTz !== 100 ? `${fmt(batchTz)} Tz ` : "";
+            const tcOp = batchTc !== 0 ? `${fmt(batchTc)} Tc ` : "";
+            const resetOps = (batchTz !== 100 ? " 100 Tz" : "") + (batchTc !== 0 ? " 0 Tc" : "");
+            targetOps.push(`BT /${batchFont} ${fmt(batchFs)} Tf ${tzOp}${tcOp}${hexToRgbStr(batchColor)} rg ${fmt(batchX)} ${fmt(batchY)} Td ${pdfBytesLiteral(batchBytes)} Tj${resetOps} ET`);
+            batchBytes = [];
             batchFont = null;
           }
         };
@@ -9639,31 +11244,40 @@ button.accent {
           if (atom.anchorSelfId && allowPageBreakRecord) {
             recordAnchor(atom.anchorSelfId, x, topY);
           }
+          if (atom.footnoteId && allowPageBreakRecord) {
+            queuePageFootnote(atom.footnoteId, page);
+          }
+          if (atom.kind === "chart" && atom.chart && atom.imgW && atom.imgH) {
+            flushTextBatch();
+            const boxBottomY = page.heightPt - (topY + atom.imgH + 2);
+            drawVectorChart(targetOps, atom.chart, x, boxBottomY, atom.imgW, atom.imgH);
+            x += atom.widthPt;
+            continue;
+          }
           if (atom.kind === "placeholder" && atom.imgW && atom.imgH) {
             flushTextBatch();
-            const boxBottomY = page.heightPt - (topY + atom.imgH);
-            page.ops.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
+            const boxBottomY = page.heightPt - (topY + atom.imgH + 2);
+            targetOps.push(`q 0.96 0.97 0.99 rg ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re f 0.6 0.66 0.75 RG 0.75 w [4 2] 0 d ${fmt(x)} ${fmt(boxBottomY)} ${fmt(atom.imgW)} ${fmt(atom.imgH)} re S Q`);
             const label = atom.placeholderLabel ?? "[Figure]";
             const lfs = 8.5;
-            const lw = measureTextPt(label, "F1", lfs);
+            const lp = resolveFontProfile("Calibri", false, false);
+            const lw = measureWordTextPt(label, lp, lfs);
             const lx = x + Math.max(4, (atom.imgW - lw) / 2);
             const ly = boxBottomY + atom.imgH / 2 - lfs * 0.35;
-            page.ops.push(`BT /F1 ${fmt(lfs)} Tf 0.28 0.34 0.42 rg ${fmt(lx)} ${fmt(ly)} Td ${pdfLiteralString(label)} Tj ET`);
+            targetOps.push(`BT /F1 ${fmt(lfs)} Tf 89 Tz 0.28 0.34 0.42 rg ${fmt(lx)} ${fmt(ly)} Td ${pdfAsciiString(label)} Tj 100 Tz ET`);
             x += atom.widthPt;
             continue;
           }
           if (atom.kind === "image" && atom.imgName && atom.imgW && atom.imgH) {
             flushTextBatch();
-            const imgBottomPdfY = page.heightPt - (topY + atom.imgH);
-            page.usedImages.add(atom.imgName);
-            page.ops.push(`q ${fmt(atom.imgW)} 0 0 ${fmt(atom.imgH)} ${fmt(x)} ${fmt(imgBottomPdfY)} cm /${atom.imgName} Do Q`);
+            const imgBottomPdfY = page.heightPt - (topY + atom.imgH + 2);
+            emitImageOps(targetOps, page, atom.imgName, x, imgBottomPdfY, atom.imgW, atom.imgH, atom.crop);
             if (atom.link) {
               const rect = [x, imgBottomPdfY, x + atom.imgW, imgBottomPdfY + atom.imgH];
-              if (atom.link.kind === "external" && atom.link.url) {
+              if (atom.link.kind === "external" && atom.link.url)
                 page.annots.push({ kind: "uri", rect, uri: atom.link.url });
-              } else if (atom.link.kind === "internal" && atom.link.anchor) {
+              else if (atom.link.kind === "internal" && atom.link.anchor)
                 page.annots.push({ kind: "goto", rect, targetAnchor: atom.link.anchor });
-              }
             }
             x += atom.widthPt;
             continue;
@@ -9671,31 +11285,17 @@ button.accent {
           if (atom.kind === "tab") {
             flushTextBatch();
             const relX = x - areaLeft;
-            const nextStop = paraStyle?.tabStops.find((ts) => ts.posPt > relX + 2);
-            let advance = atom.widthPt;
-            if (nextStop) {
-              if (nextStop.val === "right") {
-                let trailW = 0;
-                for (let k = ai + 1;k < line.atoms.length; k++) {
-                  if (line.atoms[k].kind === "tab")
-                    break;
-                  trailW += line.atoms[k].widthPt;
-                }
-                const targetX = Math.min(areaLeft + areaWidth, areaLeft + nextStop.posPt) - trailW;
-                advance = Math.max(8, targetX - x);
-              } else {
-                advance = Math.max(8, areaLeft + nextStop.posPt - x);
-              }
-              if (nextStop.leader !== "none" && advance > 12) {
-                const ch = nextStop.leader === "dot" ? "." : nextStop.leader === "hyphen" ? "-" : "_";
-                const fs = atom.fontSizePt ?? 10;
-                const step = measureTextPt(ch + " ", "F1", fs);
-                const count = Math.max(1, Math.floor((advance - 6) / Math.max(3, step)));
-                const leaderStr = (ch + " ").repeat(count).trim();
-                page.ops.push(`BT /F1 ${fmt(fs)} Tf 0.55 0.58 0.64 rg ${fmt(x + 3)} ${fmt(pdfBaselineY)} Td ${pdfLiteralString(leaderStr)} Tj ET`);
-              }
+            const { advancePt, leader } = resolveTabAdvance(relX, areaWidth, line.atoms, ai, paraStyle?.tabStops ?? [], model.defaultTabStopPt, paraStyle?.indentLeftPt ?? 0);
+            if (leader !== "none" && advancePt > 12) {
+              const ch = leader === "dot" ? "." : leader === "hyphen" ? "-" : "_";
+              const fs = atom.fontSizePt ?? 10;
+              const lp = resolveFontProfile("Calibri", false, false);
+              const step = measureWordTextPt(ch + " ", lp, fs);
+              const count = Math.max(1, Math.floor((advancePt - 6) / Math.max(3, step)));
+              const leaderStr = (ch + " ").repeat(count).trim();
+              targetOps.push(`BT /F1 ${fmt(fs)} Tf 89 Tz 0.55 0.58 0.64 rg ${fmt(x + 3)} ${fmt(pdfBaselineY)} Td ${pdfAsciiString(leaderStr)} Tj 100 Tz ET`);
             }
-            x += advance;
+            x += advancePt;
             continue;
           }
           if (atom.kind === "space") {
@@ -9706,31 +11306,32 @@ button.accent {
               if (atom.style?.highlight || atom.style?.shading) {
                 const bg = atom.style.highlight ?? atom.style.shading;
                 const fs = atom.fontSizePt ?? 11;
-                page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
+                targetOps.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(pdfBaselineY - fs * 0.2)} ${fmt(w)} ${fmt(fs * 1.15)} re f Q`);
               }
               if (atom.style?.underline) {
-                page.ops.push(`q 0.5 w ${hexToRgbStr(atom.style.color)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
+                const uCol = atom.style.underlineColor ?? atom.style.color;
+                targetOps.push(`q 0.5 w ${hexToRgbStr(uCol)} RG ${fmt(x)} ${fmt(pdfBaselineY - 1.5)} m ${fmt(x + w)} ${fmt(pdfBaselineY - 1.5)} l S Q`);
               }
-            } else if (extraSpace === 0 && batchFont && atom.font === batchFont && atom.fontSizePt === batchFs && atom.text) {
-              batchText += atom.text;
+            } else if (extraSpace === 0 && batchFont && atom.profile?.pdfFont === batchFont && atom.fontSizePt === batchFs && atom.text) {
+              for (let k = 0;k < atom.text.length; k++)
+                batchBytes.push(32);
             } else {
               flushTextBatch();
             }
             if (atom.link) {
               const fs = atom.fontSizePt ?? 11;
               const rect = [x, pdfBaselineY - fs * 0.25, x + w, pdfBaselineY + fs * 0.95];
-              if (atom.link.kind === "external" && atom.link.url) {
+              if (atom.link.kind === "external" && atom.link.url)
                 page.annots.push({ kind: "uri", rect, uri: atom.link.url });
-              } else if (atom.link.kind === "internal" && atom.link.anchor) {
+              else if (atom.link.kind === "internal" && atom.link.anchor)
                 page.annots.push({ kind: "goto", rect, targetAnchor: atom.link.anchor });
-              }
             }
             x += w;
             continue;
           }
-          if (atom.kind === "word" && atom.text && atom.font && atom.fontSizePt && atom.style) {
+          if (atom.kind === "word" && atom.text && atom.profile && atom.fontSizePt && atom.style) {
             const fs = atom.fontSizePt;
-            let yDraw = pdfBaselineY;
+            let yDraw = pdfBaselineY + (atom.style.positionPt ?? 0);
             if (atom.style.vertAlign === "superscript")
               yDraw += fs * 0.42;
             else if (atom.style.vertAlign === "subscript")
@@ -9739,192 +11340,338 @@ button.accent {
             if (hasBg) {
               flushTextBatch();
               const bg = atom.style.highlight ?? atom.style.shading;
-              page.ops.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
+              targetOps.push(`q ${hexToRgbStr(bg)} rg ${fmt(x)} ${fmt(yDraw - fs * 0.2)} ${fmt(atom.widthPt)} ${fmt(fs * 1.15)} re f Q`);
             }
-            if (!hasBg && batchFont === atom.font && batchFs === fs && batchColor === atom.style.color && batchY === yDraw) {
-              batchText += atom.text;
+            const segs = segmentTextByEncoding(atom.text, atom.profile);
+            const lSp = atom.style.letterSpacingPt ?? 0;
+            const cSc = atom.style.charScalePct ?? 100;
+            const effTz = Math.round(atom.profile.tzPct * (cSc / 100) * 10) / 10;
+            if (segs.length === 1 && segs[0].kind === "winansi") {
+              if (!hasBg && batchFont === atom.profile.pdfFont && batchFs === fs && batchTz === effTz && batchTc === lSp && batchColor === atom.style.color && batchY === yDraw) {
+                for (let k = 0;k < segs[0].bytes.length; k++)
+                  batchBytes.push(segs[0].bytes[k]);
+              } else {
+                flushTextBatch();
+                batchFont = atom.profile.pdfFont;
+                batchFs = fs;
+                batchTz = effTz;
+                batchTc = lSp;
+                batchColor = atom.style.color;
+                batchX = x;
+                batchY = yDraw;
+                batchBytes = [...segs[0].bytes];
+              }
             } else {
               flushTextBatch();
-              batchFont = atom.font;
-              batchFs = fs;
-              batchColor = atom.style.color;
-              batchX = x;
-              batchY = yDraw;
-              batchText = atom.text;
+              emitEncodedWord(targetOps, page, atom.text, atom.profile, fs, atom.style, x, yDraw);
             }
             if (atom.style.underline || atom.style.strike || atom.style.dstrike) {
               flushTextBatch();
-              const rgb = hexToRgbStr(atom.style.color);
+              const uRgb = hexToRgbStr(atom.style.underlineColor ?? atom.style.color);
+              const sRgb = hexToRgbStr(atom.style.color);
               if (atom.style.underline) {
-                page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+                if (atom.style.underline === "double") {
+                  targetOps.push(`q 0.45 w ${uRgb} RG ${fmt(x)} ${fmt(yDraw - 1.2)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.2)} l ${fmt(x)} ${fmt(yDraw - 2.6)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 2.6)} l S Q`);
+                } else {
+                  const uDash = atom.style.underline === "dashed" ? "[3 2] 0 d " : atom.style.underline === "dotted" ? "[1 1.5] 0 d " : "";
+                  targetOps.push(`q 0.55 w ${uRgb} RG ${uDash}${fmt(x)} ${fmt(yDraw - 1.5)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw - 1.5)} l S Q`);
+                }
               }
-              if (atom.style.strike || atom.style.dstrike) {
-                page.ops.push(`q 0.55 w ${rgb} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
+              if (atom.style.dstrike) {
+                targetOps.push(`q 0.45 w ${sRgb} RG ${fmt(x)} ${fmt(yDraw + fs * 0.25)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.25)} l ${fmt(x)} ${fmt(yDraw + fs * 0.4)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.4)} l S Q`);
+              } else if (atom.style.strike) {
+                targetOps.push(`q 0.55 w ${sRgb} RG ${fmt(x)} ${fmt(yDraw + fs * 0.3)} m ${fmt(x + atom.widthPt)} ${fmt(yDraw + fs * 0.3)} l S Q`);
               }
             }
             if (atom.link) {
               const rect = [x, yDraw - fs * 0.25, x + atom.widthPt, yDraw + fs * 0.95];
-              if (atom.link.kind === "external" && atom.link.url) {
+              if (atom.link.kind === "external" && atom.link.url)
                 page.annots.push({ kind: "uri", rect, uri: atom.link.url });
-              } else if (atom.link.kind === "internal" && atom.link.anchor) {
+              else if (atom.link.kind === "internal" && atom.link.anchor)
                 page.annots.push({ kind: "goto", rect, targetAnchor: atom.link.anchor });
-              }
             }
             x += atom.widthPt;
           }
         }
         flushTextBatch();
       };
-      const layoutParagraphInBox = (p, sec, boxLeft, boxWidth, allowPageBreak, boxCursorY) => {
+      const estimateNextBlockMinH = (blk, availW) => {
+        if (!blk)
+          return 0;
+        if (blk.kind === "paragraph") {
+          const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+          const lines = wrapAtoms(inlineAtoms, availW, availW, blk.style.runDefaults.fontSizePt, blk.style.lineHeight, blk.style.lineRule, blk.style.lineValPt);
+          return Math.min(80, blk.style.spaceBeforePt + (lines[0]?.heightPt ?? 14) + (lines[1]?.heightPt ?? 0));
+        }
+        return 42;
+      };
+      const hasSameBoxStyle = (a, b) => {
+        if (!a || !b)
+          return false;
+        if (!a.style.shading && !a.style.borders.left && !a.style.borders.right)
+          return false;
+        return a.style.shading === b.style.shading && (a.style.borders.left?.color ?? "") === (b.style.borders.left?.color ?? "") && (a.style.borders.left?.widthPt ?? 0) === (b.style.borders.left?.widthPt ?? 0) && Math.abs(a.style.indentLeftPt - b.style.indentLeftPt) < 1;
+      };
+      const layoutParagraphInBox = (p, sec, boxLeft, boxWidth, allowPageBreak, boxCursorY, targetOpsOverride, nextBlock, prevPara) => {
         const st = p.style;
         let localY = boxCursorY ?? cursorY;
         if (allowPageBreak && st.pageBreakBefore && localY > sec.marginTopPt + 2) {
-          startPageForSection(sec);
+          advanceColumnOrPage();
           localY = cursorY;
+          boxLeft = curColBounds[curColIdx].left;
+          boxWidth = curColBounds[curColIdx].width;
         }
-        if (localY > sec.marginTopPt + 1 || !allowPageBreak) {
+        const mergedWithPrev = allowPageBreak && hasSameBoxStyle(prevPara, p);
+        const mergedWithNext = allowPageBreak && nextBlock?.kind === "paragraph" && hasSameBoxStyle(p, nextBlock);
+        if (allowPageBreak) {
+          if (localY > sec.marginTopPt + 1) {
+            if (st.contextualSpacing && prevParaStyleId && st.styleId && prevParaStyleId === st.styleId) {} else if (!mergedWithPrev) {
+              localY += Math.max(prevParaSpaceAfter, st.spaceBeforePt);
+            }
+          }
+        } else {
           localY += st.spaceBeforePt;
         }
         const hasLeftBdr = !!(st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0);
         const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
-        const leftPadExtra = hasLeftBdr ? 8 : 0;
-        const rightPadExtra = hasRightBdr ? 6 : 0;
-        const atoms = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
-        const areaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
+        const leftPadExtra = hasLeftBdr ? 8 : st.shading ? 4 : 0;
+        const rightPadExtra = hasRightBdr ? 6 : st.shading ? 4 : 0;
+        const { inlineAtoms, floatAtoms } = tokenizeParagraphAtoms(p, imageMap, resolveDynamicText);
+        if (allowPageBreak && floatAtoms.length > 0) {
+          for (const fa of floatAtoms) {
+            placeFloatingAtom(fa, sec, boxLeft, boxWidth, localY);
+          }
+        }
+        const baseAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
         const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
         const firstLineMaxW = p.listMarker ? areaWidth : Math.max(36, areaWidth - st.firstLinePt);
-        const lines = wrapAtoms(atoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight);
-        const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
+        const hasExclusions = allowPageBreak && curPage.exclusions.length > 0;
+        const lineBoxForY = hasExclusions ? (relY, isFirst) => {
+          const lineY = localY + relY;
+          let effLeft = boxLeft;
+          let effW = boxWidth;
+          for (const ex of curPage.exclusions) {
+            if (lineY + 10 > ex.topY && lineY + 2 < ex.bottomY) {
+              const colRight = effLeft + effW;
+              if (ex.leftX <= effLeft + effW * 0.45 && ex.rightX > effLeft) {
+                const shift = ex.rightX - effLeft;
+                if (effW - shift >= 72) {
+                  effLeft = ex.rightX;
+                  effW -= shift;
+                }
+              } else if (ex.rightX >= colRight - effW * 0.45 && ex.leftX < colRight) {
+                const cut = colRight - ex.leftX;
+                if (effW - cut >= 72) {
+                  effW -= cut;
+                }
+              }
+            }
+          }
+          const leftOff = effLeft - boxLeft;
+          const aw = Math.max(36, effW - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
+          return {
+            leftOffsetPt: leftOff,
+            availW: isFirst && !p.listMarker ? Math.max(36, aw - st.firstLinePt) : aw
+          };
+        } : undefined;
+        const areaLeft = baseAreaLeft;
+        const lines = wrapAtoms(inlineAtoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, st.indentLeftPt, lineBoxForY);
+        const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
+        const availColH = pageEffectiveBottomY(curPage) - sec.marginTopPt;
+        if (allowPageBreak && localY > sec.marginTopPt + 2) {
+          const limitY = pageEffectiveBottomY(curPage);
+          if (st.keepLines && totalParaH <= availColH && localY + totalParaH > limitY) {
+            advanceColumnOrPage();
+            localY = cursorY;
+            boxLeft = curColBounds[curColIdx].left;
+            boxWidth = curColBounds[curColIdx].width;
+          } else if (st.keepNext) {
+            const nextMinH = estimateNextBlockMinH(nextBlock, areaWidth);
+            if (totalParaH + nextMinH <= availColH && localY + totalParaH + nextMinH > limitY) {
+              advanceColumnOrPage();
+              localY = cursorY;
+              boxLeft = curColBounds[curColIdx].left;
+              boxWidth = curColBounds[curColIdx].width;
+            }
+          } else if (st.widowControl && lines.length >= 2 && localY + lines[0].heightPt + lines[1].heightPt > limitY) {
+            advanceColumnOrPage();
+            localY = cursorY;
+            boxLeft = curColBounds[curColIdx].left;
+            boxWidth = curColBounds[curColIdx].width;
+          }
+        }
+        const finalAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
+        const bdrLeftX = boxLeft + st.indentLeftPt;
+        const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
+        const topPadBg = st.shading && !mergedWithPrev ? 3 : 0;
+        const botPadBg = st.shading && !mergedWithNext ? 3 : 0;
+        const opsTarget = targetOpsOverride ?? curPage.ops;
+        const limitYNow = pageEffectiveBottomY(curPage);
+        const singlePageContiguous = !allowPageBreak || localY + totalParaH + topPadBg + botPadBg <= limitYNow;
+        if (st.shading && singlePageContiguous) {
+          const [sr, sg, sb] = hexToRgb01(st.shading);
+          const bgPdfY = curPage.heightPt - (localY + totalParaH + topPadBg + botPadBg);
+          opsTarget.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(bdrLeftX)} ${fmt(bgPdfY)} ${fmt(bdrRightX - bdrLeftX)} ${fmt(totalParaH + topPadBg + botPadBg)} re f Q`);
+        }
+        if (st.borders.top && !mergedWithPrev) {
+          const py = curPage.heightPt - localY + 1;
+          drawBorderLine(opsTarget, bdrLeftX, py, bdrRightX, py, st.borders.top);
+        }
+        localY += topPadBg;
+        const paraStartPage = curPage;
+        const paraStartY = localY - topPadBg;
         let anchorRecorded = false;
         const tryRecordParaAnchor = (yPos) => {
           if (!anchorRecorded && p.anchorId && allowPageBreak) {
-            recordAnchor(p.anchorId, areaLeft, yPos);
+            recordAnchor(p.anchorId, finalAreaLeft, yPos);
             anchorRecorded = true;
           }
         };
-        const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
-        const bdrLeftX = boxLeft + st.indentLeftPt;
-        const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
-        const singlePageContiguous = !allowPageBreak || localY + totalParaH <= pageBottomLimit;
-        if (st.shading && singlePageContiguous) {
-          const [sr, sg, sb] = hexToRgb01(st.shading);
-          const bgPdfY = curPage.heightPt - (localY + totalParaH + 2);
-          curPage.ops.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(bdrLeftX - 3)} ${fmt(bgPdfY)} ${fmt(bdrRightX - bdrLeftX + 6)} ${fmt(totalParaH + 4)} re f Q`);
-        }
-        if (st.borders.top) {
-          const py = curPage.heightPt - localY + 1;
-          drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.top);
-        }
-        const paraStartPage = curPage;
-        const paraStartY = localY;
-        for (const line of lines) {
+        for (let li = 0;li < lines.length; li++) {
+          const line = lines[li];
           if (line.atoms.length === 1 && line.atoms[0].kind === "break" && (line.atoms[0].breakType === "page" || line.atoms[0].breakType === "column")) {
             if (allowPageBreak) {
-              startPageForSection(sec);
+              if (line.atoms[0].breakType === "page")
+                startPageForSection(sec, curPage.sectionPageIndex + 1);
+              else
+                advanceColumnOrPage();
               localY = cursorY;
             }
             continue;
           }
-          if (allowPageBreak && localY + line.heightPt > pageBottomLimit && localY > sec.marginTopPt + 2) {
-            startPageForSection(sec);
-            localY = cursorY;
+          if (allowPageBreak) {
+            const dynLimitY = pageEffectiveBottomY(curPage);
+            const widowPush = st.widowControl && lines.length >= 4 && li === lines.length - 2 && localY + line.heightPt + lines[li + 1].heightPt > dynLimitY;
+            if ((localY + line.heightPt > dynLimitY || widowPush) && localY > sec.marginTopPt + 2) {
+              advanceColumnOrPage();
+              localY = cursorY;
+            }
+          }
+          const lineTargetOps = targetOpsOverride ?? curPage.ops;
+          const onOrigPage = curPage === paraStartPage;
+          const lineLeftOff = onOrigPage ? line.leftOffsetPt ?? 0 : 0;
+          const lineEffAreaW = onOrigPage && line.availWidthPt ? line.availWidthPt : areaWidth;
+          const curLineAreaLeft = (allowPageBreak ? curColBounds[curColIdx].left + st.indentLeftPt + leftPadExtra : finalAreaLeft) + lineLeftOff;
+          const curLineBdrLeft = allowPageBreak ? curColBounds[curColIdx].left + st.indentLeftPt : bdrLeftX;
+          const curLineBdrRight = allowPageBreak ? curColBounds[curColIdx].left + curColBounds[curColIdx].width - st.indentRightPt : bdrRightX;
+          if (st.shading && !singlePageContiguous) {
+            const [sr, sg, sb] = hexToRgb01(st.shading);
+            const bgPdfY = curPage.heightPt - (localY + line.heightPt);
+            lineTargetOps.push(`q ${fmt(sr)} ${fmt(sg)} ${fmt(sb)} rg ${fmt(curLineBdrLeft)} ${fmt(bgPdfY)} ${fmt(curLineBdrRight - curLineBdrLeft)} ${fmt(line.heightPt)} re f Q`);
           }
           tryRecordParaAnchor(localY);
-          emitWrappedLine(curPage, line, areaLeft, areaWidth, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle);
+          emitWrappedLine(curPage, lineTargetOps, line, curLineAreaLeft, lineEffAreaW, localY, st.align, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle);
           if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
             const lyTop = curPage.heightPt - localY;
             const lyBot = lyTop - line.heightPt;
             if (hasLeftBdr)
-              drawBorderLine(curPage.ops, bdrLeftX, lyTop, bdrLeftX, lyBot, st.borders.left);
+              drawBorderLine(lineTargetOps, curLineBdrLeft, lyTop, curLineBdrLeft, lyBot, st.borders.left);
             if (hasRightBdr)
-              drawBorderLine(curPage.ops, bdrRightX, lyTop, bdrRightX, lyBot, st.borders.right);
+              drawBorderLine(lineTargetOps, curLineBdrRight, lyTop, curLineBdrRight, lyBot, st.borders.right);
           }
           localY += line.heightPt;
         }
+        localY += botPadBg;
         if (singlePageContiguous && curPage === paraStartPage && (hasLeftBdr || hasRightBdr)) {
-          const pyTop = curPage.heightPt - paraStartY + 1;
-          const pyBot = curPage.heightPt - localY - 1;
+          const pyTop = curPage.heightPt - paraStartY;
+          const pyBot = curPage.heightPt - localY;
           if (hasLeftBdr)
-            drawBorderLine(curPage.ops, bdrLeftX, pyTop, bdrLeftX, pyBot, st.borders.left);
+            drawBorderLine(opsTarget, bdrLeftX, pyTop, bdrLeftX, pyBot, st.borders.left);
           if (hasRightBdr)
-            drawBorderLine(curPage.ops, bdrRightX, pyTop, bdrRightX, pyBot, st.borders.right);
+            drawBorderLine(opsTarget, bdrRightX, pyTop, bdrRightX, pyBot, st.borders.right);
         }
-        if (st.borders.bottom) {
+        if (st.borders.bottom && !mergedWithNext) {
           const py = curPage.heightPt - localY - 1;
-          drawBorderLine(curPage.ops, bdrLeftX, py, bdrRightX, py, st.borders.bottom);
+          drawBorderLine(opsTarget, bdrLeftX, py, bdrRightX, py, st.borders.bottom);
         }
-        localY += st.spaceAfterPt;
-        if (allowPageBreak)
+        if (allowPageBreak) {
           cursorY = localY;
+          prevParaSpaceAfter = mergedWithNext ? 0 : st.spaceAfterPt;
+          prevParaStyleId = st.styleId;
+        } else {
+          localY += st.spaceAfterPt;
+        }
         return localY;
       };
-      const measureTableHeight = (tbl, availW) => {
+      const resolveTableColWidths = (tbl, availW) => {
         const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [availW];
-        const totalW = colWidths.reduce((a, b) => a + b, 0);
-        if (totalW > availW && totalW > 0) {
-          const sc = availW / totalW;
+        const sumW = colWidths.reduce((a, b) => a + b, 0) || availW;
+        let targetW = sumW;
+        if (tbl.tableWidthPct && tbl.tableWidthPct > 0) {
+          targetW = Math.min(availW, availW * (tbl.tableWidthPct / 100));
+        } else if (tbl.tableWidthPt && tbl.tableWidthPt > 0) {
+          targetW = Math.min(availW, tbl.tableWidthPt);
+        } else if (sumW > availW) {
+          targetW = availW;
+        }
+        if (Math.abs(targetW - sumW) > 1 && sumW > 0) {
+          const sc = targetW / sumW;
           for (let i = 0;i < colWidths.length; i++)
             colWidths[i] *= sc;
         }
-        let h = 10;
+        return colWidths;
+      };
+      const measureCellHeight = (blocks, cellInnerW) => {
+        let h = 0;
+        for (let bi = 0;bi < blocks.length; bi++) {
+          const blk = blocks[bi];
+          if (blk.kind === "paragraph") {
+            const st = blk.style;
+            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+            const aw = Math.max(16, cellInnerW - st.indentLeftPt - st.indentRightPt);
+            const lines = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
+            const spBefore = bi === 0 ? 0 : st.spaceBeforePt;
+            const spAfter = bi === blocks.length - 1 ? 0 : st.spaceAfterPt;
+            h += spBefore + lines.reduce((s, l) => s + l.heightPt, 0) + spAfter;
+          } else {
+            h += measureTableHeight(blk, cellInnerW);
+          }
+        }
+        return Math.max(12, h);
+      };
+      const measureTableHeight = (tbl, availW) => {
+        const colWidths = resolveTableColWidths(tbl, availW);
+        let h = 8;
         for (const row of tbl.rows) {
-          let maxH = 16;
-          let cIdx = 0;
-          for (const cell of row.cells) {
-            let cw = 0;
-            for (let k = 0;k < cell.colSpan; k++)
-              cw += colWidths[cIdx + k] ?? 48;
-            if (!cell.skipped && cell.rowSpan === 1) {
-              const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
-              const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
-              if (ch > maxH)
-                maxH = ch;
+          let maxH = row.heightRule === "exact" && row.heightPt ? row.heightPt : Math.max(14, row.heightPt ?? 14);
+          if (row.heightRule !== "exact") {
+            let cIdx = 0;
+            for (const cell of row.cells) {
+              let cw = 0;
+              for (let k = 0;k < cell.colSpan; k++)
+                cw += colWidths[cIdx + k] ?? 48;
+              if (!cell.skipped && cell.rowSpan === 1) {
+                const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+                const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
+                if (ch > maxH)
+                  maxH = ch;
+              }
+              cIdx += cell.colSpan;
             }
-            cIdx += cell.colSpan;
           }
           h += maxH;
         }
         return h;
       };
-      const measureCellHeight = (blocks, cellInnerW) => {
-        let h = 0;
-        for (const blk of blocks) {
-          if (blk.kind === "paragraph") {
-            const st = blk.style;
-            const atoms = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
-            const aw = Math.max(20, cellInnerW - st.indentLeftPt - st.indentRightPt);
-            const lines = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
-            h += st.spaceBeforePt + lines.reduce((s, l) => s + l.heightPt, 0) + st.spaceAfterPt;
-          } else {
-            h += measureTableHeight(blk, cellInnerW);
-          }
-        }
-        return Math.max(14, h);
-      };
-      const layoutTable = (tbl, sec, areaLeft, areaWidth, allowPageBreak = true, boxStartY) => {
-        const colWidths = tbl.colWidthsPt.length > 0 ? [...tbl.colWidthsPt] : [areaWidth];
-        let totalW = colWidths.reduce((a, b) => a + b, 0);
-        if (totalW > areaWidth && totalW > 0) {
-          const scale = areaWidth / totalW;
-          for (let i = 0;i < colWidths.length; i++)
-            colWidths[i] *= scale;
-          totalW = areaWidth;
-        }
-        let tableLeft = areaLeft;
+      const layoutTable = (tbl, sec, areaLeft, areaWidth, allowPageBreak = true, boxStartY, targetOpsOverride) => {
+        const effAreaLeft = areaLeft + (tbl.indentLeftPt ?? 0);
+        const effAreaW = Math.max(48, areaWidth - (tbl.indentLeftPt ?? 0));
+        const colWidths = resolveTableColWidths(tbl, effAreaW);
+        const totalW = colWidths.reduce((a, b) => a + b, 0);
+        let tableLeft = effAreaLeft;
         if (tbl.align === "center")
-          tableLeft = areaLeft + Math.max(0, (areaWidth - totalW) / 2);
+          tableLeft = effAreaLeft + Math.max(0, (effAreaW - totalW) / 2);
         else if (tbl.align === "right")
-          tableLeft = areaLeft + Math.max(0, areaWidth - totalW);
+          tableLeft = effAreaLeft + Math.max(0, effAreaW - totalW);
         const colXs = [tableLeft];
         for (let i = 0;i < colWidths.length; i++)
           colXs.push(colXs[i] + colWidths[i]);
-        const pageBottomLimit = sec.heightPt - sec.marginBottomPt;
-        const maxSinglePageH = Math.max(80, pageBottomLimit - sec.marginTopPt);
         const tb = tbl.borders;
-        const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
-        const defaultBorder = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#CBD5E1" };
+        const defaultBorder = tbl.isBorderless || tbl.hasExplicitBorders ? undefined : undefined;
         const rowHeights = tbl.rows.map((row) => {
-          let maxH = 18;
+          if (row.heightRule === "exact" && row.heightPt && row.heightPt > 0)
+            return row.heightPt;
+          let maxH = Math.max(16, row.heightPt ?? 16);
           let cIdx = 0;
           for (const cell of row.cells) {
             let cw = 0;
@@ -9942,8 +11689,13 @@ button.accent {
         });
         const headerRows = tbl.rows.map((r, i) => ({ r, i })).filter((x) => x.r.isHeader);
         const headerTotalH = headerRows.reduce((s, h) => s + rowHeights[h.i], 0);
-        let localY = allowPageBreak ? cursorY : boxStartY ?? cursorY;
+        let localY = allowPageBreak ? cursorY + (prevParaSpaceAfter > 0 ? prevParaSpaceAfter : 4) : boxStartY ?? cursorY;
+        if (allowPageBreak) {
+          prevParaSpaceAfter = 0;
+          prevParaStyleId = undefined;
+        }
         const renderRowSlice = (rIdx, pageEndRowIdx) => {
+          const opsTarget = targetOpsOverride ?? curPage.ops;
           const row = tbl.rows[rIdx];
           const rh = rowHeights[rIdx];
           const rowTopY = localY;
@@ -9965,15 +11717,23 @@ button.accent {
             if (!cell.skipped) {
               let spanH = rh;
               const maxSpanRow = Math.min(tbl.rows.length - 1, Math.min(rIdx + cell.rowSpan - 1, pageEndRowIdx));
-              for (let s = rIdx + 1;s <= maxSpanRow; s++) {
+              for (let s = rIdx + 1;s <= maxSpanRow; s++)
                 spanH += rowHeights[s];
-              }
               const pdfTop = curPage.heightPt - rowTopY;
               const pdfBot = pdfTop - spanH;
-              if (cell.bgColor) {
-                curPage.ops.push(`q ${hexToRgbStr(cell.bgColor)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
+              if (tbl.isTextBox && tbl.roundedPt && tbl.roundedPt > 0) {
+                const rPath = drawRoundedRectPath(x1, pdfBot, cw, spanH, tbl.roundedPt);
+                if (cell.bgColor)
+                  opsTarget.push(`q ${hexToRgbStr(cell.bgColor)} rg ${rPath} f Q`);
+                if (topB && topB.style !== "none" && topB.widthPt > 0) {
+                  opsTarget.push(`q ${fmt(topB.widthPt)} w ${hexToRgbStr(topB.color)} RG ${rPath} S Q`);
+                }
+              } else {
+                if (cell.bgColor) {
+                  opsTarget.push(`q ${hexToRgbStr(cell.bgColor)} rg ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re f Q`);
+                }
+                drawCellBordersBatched(opsTarget, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
               }
-              drawCellBordersBatched(curPage.ops, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
               const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
               let cellY = rowTopY + cell.padTopPt;
               if (cell.vAlign === "center" || cell.vAlign === "bottom") {
@@ -9984,20 +11744,29 @@ button.accent {
                 else
                   cellY += extraV;
               }
-              for (const blk of cell.blocks) {
+              for (let bi = 0;bi < cell.blocks.length; bi++) {
+                const blk = cell.blocks[bi];
                 if (blk.kind === "paragraph") {
-                  cellY = layoutParagraphInBox(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
+                  const adjPara = bi === 0 || bi === cell.blocks.length - 1 ? {
+                    ...blk,
+                    style: {
+                      ...blk.style,
+                      spaceBeforePt: bi === 0 ? 0 : blk.style.spaceBeforePt,
+                      spaceAfterPt: bi === cell.blocks.length - 1 ? 0 : blk.style.spaceAfterPt
+                    }
+                  } : blk;
+                  cellY = layoutParagraphInBox(adjPara, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
                 } else {
-                  cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY);
+                  cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
                 }
               }
             } else {
               const pdfTop = curPage.heightPt - rowTopY;
               const pdfBot = pdfTop - rh;
-              drawBorderLine(curPage.ops, x1, pdfTop, x1, pdfBot, leftB);
-              drawBorderLine(curPage.ops, x2, pdfTop, x2, pdfBot, rightB);
+              drawBorderLine(opsTarget, x1, pdfTop, x1, pdfBot, leftB);
+              drawBorderLine(opsTarget, x2, pdfTop, x2, pdfBot, rightB);
               if (rIdx === pageEndRowIdx || isLastRow) {
-                drawBorderLine(curPage.ops, x1, pdfBot, x2, pdfBot, botB);
+                drawBorderLine(opsTarget, x1, pdfBot, x2, pdfBot, botB);
               }
             }
             cIdx += cell.colSpan;
@@ -10021,38 +11790,28 @@ button.accent {
               for (const blk of cell.blocks) {
                 if (blk.kind === "paragraph") {
                   const st = blk.style;
-                  const atoms = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
+                  const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
                   const aw = Math.max(14, innerW - st.indentLeftPt - st.indentRightPt);
-                  const wrapped = wrapAtoms(atoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight);
-                  for (const wl of wrapped) {
+                  const wrapped = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
+                  for (const wl of wrapped)
                     entriesList.push({ line: wl, para: blk, indentLeft: st.indentLeftPt, areaW: aw });
-                  }
                 }
               }
             }
-            cellEntries.push({
-              x1,
-              cw,
-              cell,
-              isFirstCol: cIdx === 0,
-              isLastCol: cIdx + cell.colSpan >= colWidths.length,
-              lines: entriesList,
-              cursor: 0
-            });
+            cellEntries.push({ x1, cw, cell, isFirstCol: cIdx === 0, isLastCol: cIdx + cell.colSpan >= colWidths.length, lines: entriesList, cursor: 0 });
             cIdx += cell.colSpan;
           }
           let firstSlice = true;
           while (cellEntries.some((ce) => ce.cursor < ce.lines.length) || firstSlice) {
             if (!firstSlice) {
-              startPageForSection(sec);
+              startPageForSection(sec, curPage.sectionPageIndex + 1);
               localY = cursorY;
-              for (const hr of headerRows) {
+              for (const hr of headerRows)
                 if (hr.i < rIdx)
                   renderRowSlice(hr.i, hr.i);
-              }
             }
             const sliceTopY = localY;
-            const availH = Math.max(36, pageBottomLimit - sliceTopY);
+            const availH = Math.max(36, pageEffectiveBottomY(curPage) - sliceTopY);
             let sliceMaxH = 18;
             const counts = cellEntries.map((ce) => {
               let h = ce.cell.padTopPt + ce.cell.padBottomPt;
@@ -10076,18 +11835,14 @@ button.accent {
               const leftB = ce.cell.borders.left ?? (ce.isFirstCol ? tb.left : tb.insideV) ?? defaultBorder;
               const rightB = ce.cell.borders.right ?? (ce.isLastCol ? tb.right : tb.insideV) ?? defaultBorder;
               if (ce.cell.bgColor) {
-                const [r, g, b] = hexToRgb01(ce.cell.bgColor);
-                curPage.ops.push(`q ${fmt(r)} ${fmt(g)} ${fmt(b)} rg ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re f Q`);
+                curPage.ops.push(`q ${hexToRgbStr(ce.cell.bgColor)} rg ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re f Q`);
               }
-              drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1 + ce.cw, pdfTop, topB);
-              drawBorderLine(curPage.ops, ce.x1, pdfBot, ce.x1 + ce.cw, pdfBot, botB);
-              drawBorderLine(curPage.ops, ce.x1, pdfTop, ce.x1, pdfBot, leftB);
-              drawBorderLine(curPage.ops, ce.x1 + ce.cw, pdfTop, ce.x1 + ce.cw, pdfBot, rightB);
+              drawCellBordersBatched(curPage.ops, ce.x1, pdfTop, ce.x1 + ce.cw, pdfBot, topB, botB, leftB, rightB);
               let cy = sliceTopY + ce.cell.padTopPt;
               const take = counts[idx];
               for (let k = 0;k < take; k++) {
                 const item = ce.lines[ce.cursor + k];
-                emitWrappedLine(curPage, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true);
+                emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true);
                 cy += item.line.heightPt;
               }
               ce.cursor += take;
@@ -10097,37 +11852,35 @@ button.accent {
             firstSlice = false;
           }
         };
-        localY += 4;
-        if (allowPageBreak)
-          cursorY = localY;
         let rIdx = 0;
         while (rIdx < tbl.rows.length) {
           const rh = rowHeights[rIdx];
-          if (allowPageBreak && rh > maxSinglePageH - headerTotalH && !tbl.rows[rIdx].isHeader) {
-            if (localY + 60 > pageBottomLimit && localY > sec.marginTopPt + 2) {
-              startPageForSection(sec);
+          const limitY = pageEffectiveBottomY(curPage);
+          const maxSinglePageH = Math.max(80, limitY - sec.marginTopPt);
+          if (allowPageBreak && rh > maxSinglePageH - headerTotalH && !tbl.rows[rIdx].isHeader && !tbl.rows[rIdx].cantSplit) {
+            if (localY + 60 > limitY && localY > sec.marginTopPt + 2) {
+              startPageForSection(sec, curPage.sectionPageIndex + 1);
               localY = cursorY;
-              for (const hr of headerRows) {
+              for (const hr of headerRows)
                 if (hr.i < rIdx)
                   renderRowSlice(hr.i, hr.i);
-              }
             }
             renderGiantRowSplit(rIdx);
             rIdx++;
             continue;
           }
-          if (allowPageBreak && localY + rh > pageBottomLimit && localY > sec.marginTopPt + 2) {
-            startPageForSection(sec);
+          if (allowPageBreak && localY + rh > limitY && localY > sec.marginTopPt + 2) {
+            advanceColumnOrPage();
             localY = cursorY;
-            for (const hr of headerRows) {
+            for (const hr of headerRows)
               if (hr.i < rIdx)
                 renderRowSlice(hr.i, hr.i);
-            }
           }
           let pageEndRow = rIdx;
           if (allowPageBreak) {
+            const curLim = pageEffectiveBottomY(curPage);
             let simY = localY + rh;
-            while (pageEndRow + 1 < tbl.rows.length && simY + rowHeights[pageEndRow + 1] <= pageBottomLimit) {
+            while (pageEndRow + 1 < tbl.rows.length && simY + rowHeights[pageEndRow + 1] <= curLim) {
               pageEndRow++;
               simY += rowHeights[pageEndRow];
             }
@@ -10145,127 +11898,136 @@ button.accent {
       for (let sIdx = 0;sIdx < model.sections.length; sIdx++) {
         const sec = model.sections[sIdx];
         if (sIdx === 0 || sec.breakType !== "continuous") {
-          startPageForSection(sec);
+          startPageForSection(sec, 0);
+        } else {
+          curSec = sec;
+          curColBounds = computeColBounds(sec);
+          curColIdx = 0;
         }
-        const areaLeft = sec.marginLeftPt;
-        const areaWidth = Math.max(100, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
-        for (const blk of sec.blocks) {
+        for (let bi = 0;bi < sec.blocks.length; bi++) {
+          const blk = sec.blocks[bi];
+          const prevBlk = bi > 0 ? sec.blocks[bi - 1] : undefined;
+          const nextBlk = bi + 1 < sec.blocks.length ? sec.blocks[bi + 1] : undefined;
+          const col = curColBounds[curColIdx] ?? { left: sec.marginLeftPt, width: Math.max(100, sec.widthPt - sec.marginLeftPt - sec.marginRightPt) };
           if (blk.kind === "paragraph") {
-            layoutParagraphInBox(blk, sec, areaLeft, areaWidth, true);
+            layoutParagraphInBox(blk, sec, col.left, col.width, true, undefined, undefined, nextBlk, prevBlk?.kind === "paragraph" ? prevBlk : undefined);
           } else {
-            layoutTable(blk, sec, areaLeft, areaWidth);
+            layoutTable(blk, sec, col.left, col.width, true);
           }
         }
       }
-      const allNotes = [...model.footnotes, ...model.endnotes];
-      if (allNotes.length > 0 && model.sections.length > 0) {
+      const placedFootnoteIds = new Set;
+      for (const pg of pages)
+        for (const fn of pg.pageFootnotes)
+          placedFootnoteIds.add(fn.id);
+      const trailingNotes = [
+        ...model.footnotes.filter((fn) => !placedFootnoteIds.has(fn.id)),
+        ...model.endnotes
+      ];
+      if (trailingNotes.length > 0 && model.sections.length > 0) {
         const lastSec = model.sections[model.sections.length - 1];
         const areaLeft = lastSec.marginLeftPt;
         const areaWidth = Math.max(100, lastSec.widthPt - lastSec.marginLeftPt - lastSec.marginRightPt);
-        const pageBottomLimit = lastSec.heightPt - lastSec.marginBottomPt;
-        if (cursorY + 48 > pageBottomLimit) {
-          startPageForSection(lastSec);
+        if (cursorY + 48 > pageEffectiveBottomY(curPage)) {
+          startPageForSection(lastSec, curPage.sectionPageIndex + 1);
         }
         cursorY += 10;
         const ruleY = curPage.heightPt - cursorY;
-        curPage.ops.push(`q 0.6 w 0.6 0.65 0.72 RG ${fmt(areaLeft)} ${fmt(ruleY)} m ${fmt(areaLeft + areaWidth * 0.4)} ${fmt(ruleY)} l S Q`);
+        curPage.ops.push(`q 0.6 w 0.6 0.65 0.72 RG ${fmt(areaLeft)} ${fmt(ruleY)} m ${fmt(areaLeft + areaWidth * 0.35)} ${fmt(ruleY)} l S Q`);
         cursorY += 8;
-        for (const note of allNotes) {
+        for (const note of trailingNotes) {
           const prefix = note.noteType === "footnote" ? "fn" : "en";
-          if (cursorY + 18 > pageBottomLimit) {
-            startPageForSection(lastSec);
+          if (cursorY + 18 > pageEffectiveBottomY(curPage)) {
+            startPageForSection(lastSec, curPage.sectionPageIndex + 1);
           }
           recordAnchor(`${prefix}-${note.id}`, areaLeft, cursorY);
-          const noteText = note.blocks.map((b) => b.kind === "paragraph" ? b.inlines.filter((i) => i.kind === "text").map((i) => i.text).join("") : "").join(" ").trim();
-          const synthPara = {
-            kind: "paragraph",
-            style: {
-              align: "left",
-              spaceBeforePt: 0,
-              spaceAfterPt: 4,
-              lineHeight: 1.2,
-              indentLeftPt: 14,
-              indentRightPt: 0,
-              firstLinePt: -14,
-              shading: null,
-              borders: {},
-              tabStops: [],
-              pageBreakBefore: false,
-              keepNext: false,
-              runDefaults: {
-                fontFamily: "Helvetica",
-                fontSizePt: 9,
-                bold: false,
-                italic: false,
-                underline: null,
-                strike: false,
-                dstrike: false,
-                caps: false,
-                smallCaps: false,
-                vertAlign: "baseline",
-                color: "#334155",
-                highlight: null,
-                shading: null,
-                vanish: false
-              }
-            },
-            inlines: [
-              {
+          for (let bi = 0;bi < note.blocks.length; bi++) {
+            const nb = note.blocks[bi];
+            if (nb.kind === "paragraph") {
+              const labelInline = bi === 0 ? [{
                 kind: "text",
                 text: `${note.label}. `,
-                style: {
-                  fontFamily: "Helvetica",
-                  fontSizePt: 9,
-                  bold: true,
-                  italic: false,
-                  underline: null,
-                  strike: false,
-                  dstrike: false,
-                  caps: false,
-                  smallCaps: false,
-                  vertAlign: "baseline",
-                  color: "#1D4ED8",
-                  highlight: null,
-                  shading: null,
-                  vanish: false
-                },
+                style: { ...nb.style.runDefaults, fontSizePt: Math.min(9.5, nb.style.runDefaults.fontSizePt), bold: true, color: "#1D4ED8" },
                 link: { kind: "internal", anchor: `${prefix}ref-${note.id}` }
-              },
-              {
-                kind: "text",
-                text: noteText,
-                style: {
-                  fontFamily: "Helvetica",
-                  fontSizePt: 9,
-                  bold: false,
-                  italic: false,
-                  underline: null,
-                  strike: false,
-                  dstrike: false,
-                  caps: false,
-                  smallCaps: false,
-                  vertAlign: "baseline",
-                  color: "#334155",
-                  highlight: null,
-                  shading: null,
-                  vanish: false
-                }
-              }
-            ]
-          };
-          layoutParagraphInBox(synthPara, lastSec, areaLeft, areaWidth, true);
+              }] : [];
+              const styledP = {
+                ...nb,
+                style: { ...nb.style, spaceBeforePt: 0, spaceAfterPt: 3, indentLeftPt: 14, firstLinePt: -14, runDefaults: { ...nb.style.runDefaults, fontSizePt: Math.min(9.5, nb.style.runDefaults.fontSizePt) } },
+                inlines: [...labelInline, ...nb.inlines]
+              };
+              layoutParagraphInBox(styledP, lastSec, areaLeft, areaWidth, true);
+            }
+          }
         }
       }
       const totalPagesNow = Math.max(pages.length, knownTotalPages);
       pages.forEach((pg, idx) => {
-        const pNum = idx + 1;
+        curPage = pg;
+        curSec = pg.sec;
+        const pNum = pg.sec.pgNumStart !== undefined ? pg.sec.pgNumStart + pg.sectionPageIndex : idx + 1;
         const areaLeft = pg.marginLeftPt;
         const areaWidth = Math.max(100, pg.widthPt - pg.marginLeftPt - pg.marginRightPt);
+        if (pg.sec.columns.count > 1 && pg.sec.columns.sep) {
+          const bounds = computeColBounds(pg.sec);
+          const topPdfY = pg.heightPt - pg.marginTopPt;
+          const botPdfY = pg.marginBottomPt + pg.footnoteReservedH;
+          for (let c = 0;c < bounds.length - 1; c++) {
+            const midX = (bounds[c].left + bounds[c].width + bounds[c + 1].left) / 2;
+            pg.fgOps.push(`q 0.5 w 0.72 0.76 0.82 RG ${fmt(midX)} ${fmt(topPdfY)} m ${fmt(midX)} ${fmt(botPdfY)} l S Q`);
+          }
+        }
+        if (pg.sec.pageBorders) {
+          const pb = pg.sec.pageBorders;
+          const topInset = pb.offsetFrom === "page" ? Math.min(20, pb.spacePt) : Math.max(12, Math.min(pg.marginTopPt - 24, pg.headerDistPt - 8));
+          const botInset = pb.offsetFrom === "page" ? Math.min(20, pb.spacePt) : Math.max(12, Math.min(pg.marginBottomPt - 24, pg.footerDistPt - 8));
+          const sideInsetL = pb.offsetFrom === "page" ? Math.min(20, pb.spacePt) : Math.max(12, pg.marginLeftPt - Math.min(24, pb.spacePt));
+          const sideInsetR = pb.offsetFrom === "page" ? Math.min(20, pb.spacePt) : Math.max(12, pg.marginRightPt - Math.min(24, pb.spacePt));
+          const bx1 = sideInsetL;
+          const bx2 = pg.widthPt - sideInsetR;
+          const byTop = pg.heightPt - topInset;
+          const byBot = botInset;
+          drawCellBordersBatched(pg.fgOps, bx1, byTop, bx2, byBot, pb.top, pb.bottom, pb.left, pb.right);
+        }
+        if (pg.pageFootnotes.length > 0) {
+          let fnY = Math.max(pg.marginTopPt + 40, pg.heightPt - pg.marginBottomPt - pg.footnoteReservedH + 4);
+          const rulePdfY = pg.heightPt - fnY;
+          pg.fgOps.push(`q 0.6 w 0.55 0.6 0.68 RG ${fmt(areaLeft)} ${fmt(rulePdfY)} m ${fmt(areaLeft + areaWidth * 0.35)} ${fmt(rulePdfY)} l S Q`);
+          fnY += 6;
+          for (const fn of pg.pageFootnotes) {
+            if (!anchors.has(`fn-${fn.id}`)) {
+              anchors.set(`fn-${fn.id}`, { pageIndex: idx, x: areaLeft, y: Math.min(pg.heightPt - 10, pg.heightPt - fnY + 12) });
+              bookmarkPages.set(`fn-${fn.id}`, idx + 1);
+            }
+            for (let bi = 0;bi < fn.blocks.length; bi++) {
+              const nb = fn.blocks[bi];
+              if (nb.kind !== "paragraph")
+                continue;
+              const fnSize = Math.min(9, nb.style.runDefaults.fontSizePt);
+              const labelInl = bi === 0 ? [{
+                kind: "text",
+                text: `${fn.label}. `,
+                style: { ...nb.style.runDefaults, fontSizePt: fnSize, bold: true, color: "#1D4ED8" },
+                link: { kind: "internal", anchor: `fnref-${fn.id}` }
+              }] : [];
+              const fnInlines = nb.inlines.map((i) => i.kind === "text" ? { ...i, style: { ...i.style, fontSizePt: Math.min(fnSize, i.style.fontSizePt) } } : i);
+              const synth = {
+                ...nb,
+                style: { ...nb.style, spaceBeforePt: 0, spaceAfterPt: 2, lineHeight: 1.15, lineRule: "auto", indentLeftPt: 14, firstLinePt: -14, runDefaults: { ...nb.style.runDefaults, fontSizePt: fnSize } },
+                inlines: [...labelInl, ...fnInlines]
+              };
+              fnY = layoutParagraphInBox(synth, pg.sec, areaLeft, areaWidth, false, fnY, pg.fgOps);
+            }
+          }
+        }
+        const isFirstOfSec = pg.sectionPageIndex === 0;
+        const isEvenPage = pNum % 2 === 0;
+        const hdrBlocks = pg.sec.titlePg && isFirstOfSec ? pg.sec.firstHeaderBlocks : model.evenAndOddHeaders && isEvenPage && pg.sec.evenHeaderBlocks.length > 0 ? pg.sec.evenHeaderBlocks : pg.sec.headerBlocks;
+        const ftrBlocks = pg.sec.titlePg && isFirstOfSec ? pg.sec.firstFooterBlocks : model.evenAndOddHeaders && isEvenPage && pg.sec.evenFooterBlocks.length > 0 ? pg.sec.evenFooterBlocks : pg.sec.footerBlocks;
         const resolveHF = (fk, ft, fb = "") => {
           if (fk === "PAGE")
-            return String(pNum);
+            return formatPageNumber(pNum, pg.sec.pgNumFmt);
           if (fk === "NUMPAGES")
-            return String(totalPagesNow);
+            return formatPageNumber(totalPagesNow, pg.sec.pgNumFmt);
           if (fk === "PAGEREF" && ft && knownBookmarkPages.has(ft))
             return String(knownBookmarkPages.get(ft));
           return fb;
@@ -10273,21 +12035,39 @@ button.accent {
         const renderHFBlocks = (blocks, startTopY) => {
           let y = startTopY;
           for (const blk of blocks) {
-            if (blk.kind !== "paragraph")
-              continue;
-            const atoms = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
-            const lines = wrapAtoms(atoms, areaWidth, areaWidth, Math.min(10, blk.style.runDefaults.fontSizePt), 1.15);
-            for (const line of lines) {
-              emitWrappedLine(pg, line, areaLeft, areaWidth, y, blk.style.align, 0, undefined, blk.style, false);
-              y += line.heightPt;
+            if (blk.kind === "paragraph") {
+              const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
+              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+              for (const line of lines) {
+                emitWrappedLine(pg, pg.fgOps, line, areaLeft, areaWidth, y, blk.style.align, 0, undefined, blk.style, false);
+                y += line.heightPt;
+              }
+              if (blk.style.borders.bottom) {
+                drawBorderLine(pg.fgOps, areaLeft, pg.heightPt - y - 1, areaLeft + areaWidth, pg.heightPt - y - 1, blk.style.borders.bottom);
+              }
+            } else {
+              const resolvedTbl = {
+                ...blk,
+                rows: blk.rows.map((row) => ({
+                  ...row,
+                  cells: row.cells.map((cell) => ({
+                    ...cell,
+                    blocks: cell.blocks.map((cb) => cb.kind === "paragraph" ? {
+                      ...cb,
+                      inlines: cb.inlines.map((inl) => inl.kind === "text" && (inl.fieldKind === "PAGE" || inl.fieldKind === "NUMPAGES" || inl.fieldKind === "PAGEREF") ? { ...inl, text: resolveHF(inl.fieldKind, inl.fieldTarget, inl.text), fieldKind: undefined } : inl)
+                    } : cb)
+                  }))
+                }))
+              };
+              y = layoutTable(resolvedTbl, pg.sec, areaLeft, areaWidth, false, y, pg.fgOps);
             }
           }
         };
-        if (pg.headerBlocks.length > 0) {
-          renderHFBlocks(pg.headerBlocks, Math.max(16, pg.headerDistPt));
+        if (hdrBlocks.length > 0) {
+          renderHFBlocks(hdrBlocks, Math.max(14, pg.headerDistPt));
         }
-        if (pg.footerBlocks.length > 0) {
-          renderHFBlocks(pg.footerBlocks, pg.heightPt - Math.max(24, pg.footerDistPt + 12));
+        if (ftrBlocks.length > 0) {
+          renderHFBlocks(ftrBlocks, pg.heightPt - Math.max(24, pg.footerDistPt + 14));
         }
       });
       return { pages, anchors, bookmarkPages };
@@ -10299,24 +12079,22 @@ button.accent {
           if (b.kind === "paragraph") {
             for (let j = 0;j < b.inlines.length; j++) {
               const inl = b.inlines[j];
-              if (inl.kind === "text" && (inl.fieldKind === "PAGEREF" || inl.fieldKind === "NUMPAGES" || inl.fieldKind === "PAGE")) {
+              if (inl.kind === "text" && (inl.fieldKind === "PAGEREF" || inl.fieldKind === "NUMPAGES" || inl.fieldKind === "PAGE"))
                 return true;
-              }
             }
           } else {
-            for (const row of b.rows) {
-              for (const cell of row.cells) {
+            for (const row of b.rows)
+              for (const cell of row.cells)
                 if (!cell.skipped && scanBlocks(cell.blocks))
                   return true;
-              }
-            }
           }
         }
         return false;
       };
       for (const sec of model.sections) {
-        if (scanBlocks(sec.headerBlocks) || scanBlocks(sec.footerBlocks) || scanBlocks(sec.blocks))
+        if (scanBlocks(sec.headerBlocks) || scanBlocks(sec.firstHeaderBlocks) || scanBlocks(sec.evenHeaderBlocks) || scanBlocks(sec.footerBlocks) || scanBlocks(sec.firstFooterBlocks) || scanBlocks(sec.evenFooterBlocks) || scanBlocks(sec.blocks)) {
           return true;
+        }
       }
       return false;
     })();
@@ -10352,9 +12130,11 @@ endstream`);
     const infoId = allocObj();
     const fontObjIds = {};
     for (const key of Object.keys(PDF_FONTS)) {
+      const spec = PDF_FONTS[key];
       const fid = allocObj();
       fontObjIds[key] = fid;
-      setObjStr(fid, `<< /Type /Font /Subtype /Type1 /BaseFont /${PDF_FONTS[key]} /Encoding /WinAnsiEncoding >>`);
+      const encPart = spec.encoding ? ` /Encoding /${spec.encoding}` : "";
+      setObjStr(fid, `<< /Type /Font /Subtype /Type1 /BaseFont /${spec.baseFont}${encPart} >>`);
     }
     const imgObjIds = new Map;
     for (const res of imageMap.values()) {
@@ -10376,7 +12156,8 @@ endstream`);
     let internalLinkCount = 0;
     const fontDictBody = Object.keys(PDF_FONTS).map((k) => `/${k} ${fontObjIds[k]} 0 R`).join(" ");
     const compressedStreams = await Promise.all(pass2.pages.map(async (pg) => {
-      const rawStream = encodeUtf8(pg.ops.join(`
+      const allOps = [...pg.bgOps, ...pg.ops, ...pg.fgOps];
+      const rawStream = encodeUtf8(allOps.join(`
 `));
       const deflated = await deflateZlib(rawStream);
       return { rawStream, deflated };
@@ -10448,9 +12229,8 @@ endstream`);
           parentId: outlinesRootId,
           children: []
         };
-        while (stack.length > 0 && stack[stack.length - 1].level >= item.level) {
+        while (stack.length > 0 && stack[stack.length - 1].level >= item.level)
           stack.pop();
-        }
         if (stack.length === 0) {
           node.parentId = outlinesRootId;
           rootChildren.push(node);
@@ -10470,7 +12250,7 @@ endstream`);
           const prevStr = i > 0 ? ` /Prev ${siblings[i - 1].objId} 0 R` : "";
           const nextStr = i + 1 < siblings.length ? ` /Next ${siblings[i + 1].objId} 0 R` : "";
           const childStr = n.children.length > 0 ? ` /First ${n.children[0].objId} 0 R /Last ${n.children[n.children.length - 1].objId} 0 R /Count ${countSubtree(n)}` : "";
-          setObjStr(n.objId, `<< /Title ${pdfLiteralString(n.title)} /Parent ${n.parentId} 0 R${prevStr}${nextStr}${childStr} /Dest [${targetPageObj} 0 R /XYZ ${fmt(dest.x)} ${fmt(dest.y)} null] >>`);
+          setObjStr(n.objId, `<< /Title ${pdfWinAnsiOrUnicodeTitle(n.title)} /Parent ${n.parentId} 0 R${prevStr}${nextStr}${childStr} /Dest [${targetPageObj} 0 R /XYZ ${fmt(dest.x)} ${fmt(dest.y)} null] >>`);
           emitSiblings(n.children);
         }
       };
@@ -10495,7 +12275,7 @@ endstream`);
     setObjStr(catalogId, `<< /Type /Catalog /Pages ${pagesId} 0 R${outlinesRefStr}${namesRefStr} >>`);
     const now = new Date;
     const pdfDate = `D:${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}${String(now.getUTCSeconds()).padStart(2, "0")}Z`;
-    setObjStr(infoId, `<< /Title ${pdfLiteralString(model.metadata.title || "Repaired Document")} /Author ${pdfLiteralString(model.metadata.author || "")} /Subject ${pdfLiteralString(model.metadata.subject || "")} /Creator (docx-doctor) /Producer (docx-doctor Native PDF 1.7 Writer) /CreationDate (${pdfDate}) >>`);
+    setObjStr(infoId, `<< /Title ${pdfWinAnsiOrUnicodeTitle(model.metadata.title || "Repaired Document")} /Author ${pdfWinAnsiOrUnicodeTitle(model.metadata.author || "")} /Subject ${pdfWinAnsiOrUnicodeTitle(model.metadata.subject || "")} /Creator (docx-doctor) /Producer (docx-doctor Native PDF 1.7 Engine v2) /CreationDate (${pdfDate}) >>`);
     const chunks = [];
     let offset = 0;
     const pushBytes = (b) => {
@@ -10600,9 +12380,17 @@ ${xrefOffset}
         parts.push("text-decoration-style:dashed");
       else if (st.underline === "wave")
         parts.push("text-decoration-style:wavy");
+      if (st.underlineColor)
+        parts.push(`text-decoration-color:${st.underlineColor}`);
     }
     if (st.smallCaps)
       parts.push("font-variant:small-caps");
+    if (st.letterSpacingPt && Math.abs(st.letterSpacingPt) > 0.05) {
+      parts.push(`letter-spacing:${st.letterSpacingPt.toFixed(2)}pt`);
+    }
+    if (st.positionPt && Math.abs(st.positionPt) > 0.1) {
+      parts.push(`position:relative;top:${(-st.positionPt).toFixed(1)}pt`);
+    }
     if (st.vertAlign === "superscript")
       parts.push("vertical-align:super;font-size:0.72em");
     else if (st.vertAlign === "subscript")
@@ -10612,6 +12400,134 @@ ${xrefOffset}
     else if (st.shading)
       parts.push(`background-color:${st.shading}`);
     return parts.join(";");
+  }
+  function renderChartSvg(chart, widthPt, heightPt) {
+    const w = Math.max(180, Math.min(540, widthPt));
+    const h = Math.max(120, Math.min(360, heightPt));
+    const padL = chart.chartType === "bar" ? 64 : 40;
+    const padR = 16;
+    const padT = chart.title ? 28 : 14;
+    const padB = chart.series.length > 1 ? 42 : 28;
+    const plotW = Math.max(40, w - padL - padR);
+    const plotH = Math.max(40, h - padT - padB);
+    const parts = [
+      `<svg class="doc-chart" viewBox="0 0 ${w.toFixed(1)} ${h.toFixed(1)}" style="width:${widthPt.toFixed(1)}pt;max-width:100%;height:auto;display:inline-block;vertical-align:middle;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${escHtml(chart.title || "Chart")}">`,
+      `<rect x="0.5" y="0.5" width="${(w - 1).toFixed(1)}" height="${(h - 1).toFixed(1)}" rx="3" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="0.75"/>`
+    ];
+    if (chart.title) {
+      parts.push(`<text x="${(w / 2).toFixed(1)}" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1F2937" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(chart.title)}</text>`);
+    }
+    const allVals = chart.series.flatMap((s) => s.values);
+    const maxVal = Math.max(1, ...allVals.map((v) => Math.abs(v)));
+    const minVal = Math.min(0, ...allVals);
+    const span = Math.max(0.000001, maxVal - minVal);
+    const catCount = Math.max(1, chart.categories.length, ...chart.series.map((s) => s.values.length));
+    if (chart.chartType === "pie") {
+      const s = chart.series[0];
+      const total = s ? s.values.reduce((a, b) => a + Math.max(0, b), 0) : 0;
+      const cx = padL + plotW * 0.36;
+      const cy = padT + plotH * 0.5;
+      const r = Math.max(20, Math.min(plotW * 0.32, plotH * 0.44));
+      const palette = ["#2F5597", "#ED7D31", "#A5A5A5", "#FFC000", "#5B9BD5", "#70AD47", "#7030A0", "#C00000"];
+      if (s && total > 0) {
+        let angle = -Math.PI / 2;
+        for (let i = 0;i < s.values.length; i++) {
+          const v = Math.max(0, s.values[i]);
+          const frac = v / total;
+          const nextAngle = angle + frac * Math.PI * 2;
+          const x1 = cx + r * Math.cos(angle);
+          const y1 = cy + r * Math.sin(angle);
+          const x2 = cx + r * Math.cos(nextAngle);
+          const y2 = cy + r * Math.sin(nextAngle);
+          const largeArc = frac > 0.5 ? 1 : 0;
+          const col = palette[i % palette.length];
+          parts.push(`<path d="M ${cx.toFixed(1)} ${cy.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="#FFFFFF" stroke-width="1"/>`);
+          const ly = padT + 14 + i * 13;
+          if (ly < h - 8) {
+            const lx = cx + r + 16;
+            const lbl = `${chart.categories[i] ?? `Slice ${i + 1}`} (${Math.round(frac * 100)}%)`;
+            parts.push(`<rect x="${lx.toFixed(1)}" y="${(ly - 7).toFixed(1)}" width="8" height="8" rx="1.5" fill="${col}"/>`);
+            parts.push(`<text x="${(lx + 11).toFixed(1)}" y="${ly.toFixed(1)}" font-size="8" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(lbl.slice(0, 24))}</text>`);
+          }
+          angle = nextAngle;
+        }
+      }
+    } else if (chart.chartType === "bar") {
+      for (let t = 0;t <= 4; t++) {
+        const gx = padL + plotW * t / 4;
+        const val = minVal + span * t / 4;
+        parts.push(`<line x1="${gx.toFixed(1)}" y1="${padT}" x2="${gx.toFixed(1)}" y2="${(padT + plotH).toFixed(1)}" stroke="#E5E7EB" stroke-width="0.6"/>`);
+        parts.push(`<text x="${gx.toFixed(1)}" y="${(padT + plotH + 11).toFixed(1)}" text-anchor="middle" font-size="7.5" fill="#6B7280" font-family="Calibri,Helvetica,Arial,sans-serif">${Math.round(val)}</text>`);
+      }
+      const groupH = plotH / catCount;
+      const barH = Math.max(4, groupH * 0.72 / Math.max(1, chart.series.length));
+      for (let c = 0;c < catCount; c++) {
+        const gy = padT + c * groupH;
+        const cat = chart.categories[c] ?? String(c + 1);
+        parts.push(`<text x="${(padL - 5).toFixed(1)}" y="${(gy + groupH / 2 + 2.5).toFixed(1)}" text-anchor="end" font-size="8" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(cat.slice(0, 12))}</text>`);
+        chart.series.forEach((s, sIdx) => {
+          const v = s.values[c] ?? 0;
+          const bw = Math.max(1, (v - minVal) / span * plotW);
+          const by = gy + groupH * 0.14 + sIdx * barH;
+          parts.push(`<rect x="${padL}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(2, barH - 1).toFixed(1)}" fill="${s.color}"/>`);
+        });
+      }
+    } else {
+      for (let t = 0;t <= 4; t++) {
+        const gy = padT + plotH - plotH * t / 4;
+        const val = minVal + span * t / 4;
+        parts.push(`<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${gy.toFixed(1)}" stroke="#E5E7EB" stroke-width="0.6"/>`);
+        parts.push(`<text x="${(padL - 5).toFixed(1)}" y="${(gy + 2.5).toFixed(1)}" text-anchor="end" font-size="7.5" fill="#6B7280" font-family="Calibri,Helvetica,Arial,sans-serif">${Math.round(val)}</text>`);
+      }
+      const zeroY = padT + plotH - (0 - minVal) / span * plotH;
+      parts.push(`<line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="#9CA3AF" stroke-width="0.9"/>`);
+      const groupW = plotW / catCount;
+      if (chart.chartType === "line" || chart.chartType === "area") {
+        chart.series.forEach((s) => {
+          const pts = [];
+          for (let c = 0;c < Math.min(catCount, s.values.length); c++) {
+            const px = padL + (c + 0.5) * groupW;
+            const py = padT + plotH - (s.values[c] - minVal) / span * plotH;
+            pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+          }
+          if (pts.length > 0) {
+            parts.push(`<polyline fill="none" stroke="${s.color}" stroke-width="1.8" points="${pts.join(" ")}"/>`);
+            for (const pt of pts) {
+              const [px, py] = pt.split(",");
+              parts.push(`<circle cx="${px}" cy="${py}" r="2.4" fill="${s.color}"/>`);
+            }
+          }
+        });
+      } else {
+        const barW = Math.max(4, groupW * 0.72 / Math.max(1, chart.series.length));
+        for (let c = 0;c < catCount; c++) {
+          chart.series.forEach((s, sIdx) => {
+            const v = s.values[c] ?? 0;
+            const py = padT + plotH - (v - minVal) / span * plotH;
+            const bx = padL + c * groupW + groupW * 0.14 + sIdx * barW;
+            const topY = Math.min(py, zeroY);
+            const bh = Math.max(1, Math.abs(zeroY - py));
+            parts.push(`<rect x="${bx.toFixed(1)}" y="${topY.toFixed(1)}" width="${Math.max(2, barW - 1).toFixed(1)}" height="${bh.toFixed(1)}" fill="${s.color}"/>`);
+          });
+        }
+      }
+      for (let c = 0;c < catCount; c++) {
+        const cx = padL + (c + 0.5) * groupW;
+        const cat = chart.categories[c] ?? String(c + 1);
+        parts.push(`<text x="${cx.toFixed(1)}" y="${(padT + plotH + 11).toFixed(1)}" text-anchor="middle" font-size="7.5" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(cat.slice(0, 11))}</text>`);
+      }
+      if (chart.series.length > 1) {
+        let lx = padL;
+        const ly = h - 8;
+        for (const s of chart.series) {
+          parts.push(`<rect x="${lx.toFixed(1)}" y="${(ly - 6.5).toFixed(1)}" width="7" height="7" rx="1" fill="${s.color}"/>`);
+          parts.push(`<text x="${(lx + 10).toFixed(1)}" y="${ly.toFixed(1)}" font-size="7.5" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(s.name.slice(0, 16))}</text>`);
+          lx += Math.min(95, 22 + s.name.length * 4.5);
+        }
+      }
+    }
+    parts.push(`</svg>`);
+    return parts.join("");
   }
   function renderTextWithFormattingMarks(text) {
     const len = text.length;
@@ -10703,13 +12619,26 @@ ${xrefOffset}
           return `<a class="doc-cm-badge" href="#comment-${escHtml(inl.id)}" title="Comment #${escHtml(inl.id)}">\uD83D\uDCAC${escHtml(inl.id)}</a>`;
         case "math":
           return `<span class="doc-math" title="Office Math (OMML)">${escHtml(inl.text)}</span>`;
+        case "chart":
+          return renderChartSvg(inl.chart, inl.chart.widthPt, inl.chart.heightPt);
         case "image": {
           let imgTag;
+          const floatCss = inl.anchor && (inl.anchor.wrap === "square" || inl.anchor.wrap === "tight") ? inl.anchor.posHAlign === "right" ? `float:right;margin:0 0 ${(inl.anchor.distBPt || 6).toFixed(1)}pt ${(inl.anchor.distLPt || 10).toFixed(1)}pt;` : `float:left;margin:0 ${(inl.anchor.distRPt || 10).toFixed(1)}pt ${(inl.anchor.distBPt || 6).toFixed(1)}pt 0;` : "";
           if (!inl.browserRenderable) {
-            imgTag = `<span class="doc-img-placeholder" style="width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
+            imgTag = `<span class="doc-img-placeholder" style="${floatCss}width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
           } else {
             const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
-            imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+            if (inl.crop) {
+              const visW = Math.max(0.05, 1 - inl.crop.left - inl.crop.right);
+              const visH = Math.max(0.05, 1 - inl.crop.top - inl.crop.bottom);
+              const innerW = (100 / visW).toFixed(2);
+              const innerH = (100 / visH).toFixed(2);
+              const offL = (-(inl.crop.left / visW) * 100).toFixed(2);
+              const offT = (-(inl.crop.top / visH) * 100).toFixed(2);
+              imgTag = `<span class="doc-img-crop" style="${floatCss}display:inline-block;overflow:hidden;position:relative;width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;vertical-align:middle;"><img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="position:absolute;left:${offL}%;top:${offT}%;width:${innerW}%;height:${innerH}%;max-width:none;" /></span>`;
+            } else {
+              imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="${floatCss}width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+            }
           }
           if (inl.link?.kind === "external" && inl.link.url) {
             return `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer">${imgTag}</a>`;
@@ -10762,12 +12691,19 @@ ${xrefOffset}
     const renderParagraph = (p, isLastInTableCell = false) => {
       const st = p.style;
       const tag = st.headingLevel && st.headingLevel >= 1 && st.headingLevel <= 6 ? `h${st.headingLevel}` : "p";
+      const lineHeightCss = st.lineRule === "exact" && st.lineValPt ? `line-height:${st.lineValPt.toFixed(1)}pt` : `line-height:${st.lineHeight.toFixed(2)}`;
       const cssParts = [
         `text-align:${st.align}`,
         `margin-top:${st.spaceBeforePt.toFixed(1)}pt`,
         `margin-bottom:${st.spaceAfterPt.toFixed(1)}pt`,
-        `line-height:${st.lineHeight.toFixed(2)}`
+        lineHeightCss
       ];
+      if (st.keepNext)
+        cssParts.push("break-after:avoid;page-break-after:avoid");
+      if (st.keepLines)
+        cssParts.push("break-inside:avoid;page-break-inside:avoid");
+      if (st.widowControl)
+        cssParts.push("orphans:2;widows:2");
       const leftPadExtra = st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0 ? 8 : 0;
       if (st.indentLeftPt !== 0 || leftPadExtra > 0)
         cssParts.push(`padding-left:${(st.indentLeftPt + leftPadExtra).toFixed(1)}pt`);
@@ -10790,22 +12726,31 @@ ${xrefOffset}
       return `${pageBreakHtml}<${tag}${anchorAttr} class="doc-p${st.headingLevel ? ` doc-h${st.headingLevel}` : ""}" style="${cssParts.join(";")}">${listHtml}${bodyHtml}${endMark}</${tag}>${sectBreakHtml}`;
     };
     const renderTable = (tbl, availWidthPt = 468) => {
-      const isWide = tbl.totalWidthPt > availWidthPt || tbl.colWidthsPt.length >= 6;
+      let targetW = tbl.totalWidthPt;
+      if (tbl.tableWidthPct && tbl.tableWidthPct > 0) {
+        targetW = availWidthPt * (tbl.tableWidthPct / 100);
+      } else if (tbl.tableWidthPt && tbl.tableWidthPt > 0) {
+        targetW = Math.min(availWidthPt, tbl.tableWidthPt);
+      }
+      const isWide = targetW > availWidthPt || tbl.colWidthsPt.length >= 6;
       const widthScale = tbl.totalWidthPt > availWidthPt && tbl.totalWidthPt > 0 ? availWidthPt / tbl.totalWidthPt : 1;
       const tblCss = [
-        "border-collapse:collapse",
+        tbl.roundedPt ? "border-collapse:separate;border-spacing:0" : "border-collapse:collapse",
         "margin:6pt 0",
-        "width:100%",
+        tbl.tableWidthPct ? `width:${Math.min(100, tbl.tableWidthPct).toFixed(1)}%` : tbl.isTextBox && tbl.tableWidthPt ? `width:${Math.min(availWidthPt, tbl.tableWidthPt).toFixed(1)}pt` : "width:100%",
         "max-width:100%",
         isWide ? "table-layout:fixed" : "table-layout:auto"
       ];
+      if (tbl.indentLeftPt && tbl.align === "left")
+        tblCss.push(`margin-left:${tbl.indentLeftPt.toFixed(1)}pt`);
       if (tbl.align === "center")
         tblCss.push("margin-left:auto;margin-right:auto");
       else if (tbl.align === "right")
         tblCss.push("margin-left:auto");
+      if (tbl.roundedPt)
+        tblCss.push(`border-radius:${tbl.roundedPt.toFixed(1)}pt;overflow:hidden`);
       const tb = tbl.borders;
-      const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
-      const defaultBdr = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#D1D5DB" };
+      const defaultBdr = undefined;
       const rowsHtml = tbl.rows.map((row, rIdx) => {
         const isFirstRow = rIdx === 0;
         const isLastRow = rIdx === tbl.rows.length - 1;
@@ -10831,6 +12776,9 @@ ${xrefOffset}
             "overflow-wrap:anywhere",
             "word-break:break-word"
           ];
+          if (tbl.roundedPt && isFirstRow && isLastRow && isFirstCol && isLastCol) {
+            cellCss.push(`border-radius:${tbl.roundedPt.toFixed(1)}pt`);
+          }
           if (cell.bgColor)
             cellCss.push(`background-color:${cell.bgColor}`);
           const tag = row.isHeader ? "th" : "td";
@@ -10842,9 +12790,14 @@ ${xrefOffset}
           const innerHtml = cell.blocks.map((b, bIdx) => renderBlock(b, bIdx === cell.blocks.length - 1, Math.max(40, scaledW - cell.padLeftPt - cell.padRightPt))).join("");
           return `<${tag} class="doc-td" ${attrs.join(" ")} style="${cellCss.join(";")}">${innerHtml}</${tag}>`;
         }).join("");
-        return `<tr class="doc-tr">${cellsHtml}<td class="fm-row-mark" aria-hidden="true">¤</td></tr>`;
+        const trCss = [];
+        if (row.cantSplit)
+          trCss.push("break-inside:avoid;page-break-inside:avoid");
+        if (row.heightPt && row.heightPt > 0)
+          trCss.push(`height:${row.heightPt.toFixed(1)}pt`);
+        return `<tr class="doc-tr"${trCss.length ? ` style="${trCss.join(";")}"` : ""}>${cellsHtml}<td class="fm-row-mark" aria-hidden="true">¤</td></tr>`;
       }).join("");
-      return `<table class="doc-table" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
+      return `<table class="doc-table${tbl.isBorderless ? " doc-table-borderless" : ""}" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
     };
     const renderBlock = (block, isLastInCell = false, availWidthPt = 468) => {
       if (block.kind === "paragraph")
@@ -10853,18 +12806,34 @@ ${xrefOffset}
     };
     const renderSection = (sec, sIdx) => {
       const contentW = Math.max(120, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
-      const pageCss = [
+      const pageCssParts = [
         `--page-w:${sec.widthPt.toFixed(1)}pt`,
         `--page-min-h:${sec.heightPt.toFixed(1)}pt`,
         `--pad-t:${sec.marginTopPt.toFixed(1)}pt`,
         `--pad-r:${sec.marginRightPt.toFixed(1)}pt`,
         `--pad-b:${sec.marginBottomPt.toFixed(1)}pt`,
         `--pad-l:${sec.marginLeftPt.toFixed(1)}pt`
-      ].join(";");
-      const headerHtml = sec.headerBlocks.length > 0 ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</header>` : "";
-      const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, contentW)).join("");
-      const footerHtml = sec.footerBlocks.length > 0 ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</footer>` : "";
-      return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCss}">${headerHtml}<div class="doc-body">${bodyHtml}</div>${footerHtml}</section>`;
+      ];
+      if (model.pageBackgroundColor)
+        pageCssParts.push(`background-color:${model.pageBackgroundColor}`);
+      if (sec.pageBorders) {
+        const pb = boxBordersCss(sec.pageBorders);
+        if (pb)
+          pageCssParts.push(pb);
+      }
+      const activeHeader = sec.titlePg ? sec.firstHeaderBlocks : sec.headerBlocks;
+      const activeFooter = sec.titlePg ? sec.firstFooterBlocks : sec.footerBlocks;
+      const headerHtml = activeHeader.length > 0 ? `<header class="doc-header" title="Document Header">${activeHeader.map((b) => renderBlock(b, false, contentW)).join("")}</header>` : "";
+      const bodyCssParts = [];
+      if (sec.columns.count > 1) {
+        bodyCssParts.push(`column-count:${sec.columns.count}`);
+        bodyCssParts.push(`column-gap:${sec.columns.spacePt.toFixed(1)}pt`);
+        if (sec.columns.sep)
+          bodyCssParts.push(`column-rule:0.6pt solid #CBD5E1`);
+      }
+      const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, sec.columns.count > 1 ? (contentW - sec.columns.spacePt * (sec.columns.count - 1)) / sec.columns.count : contentW)).join("");
+      const footerHtml = activeFooter.length > 0 ? `<footer class="doc-footer" title="Document Footer">${activeFooter.map((b) => renderBlock(b, false, contentW)).join("")}</footer>` : "";
+      return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCssParts.join(";")}">${headerHtml}<div class="doc-body"${bodyCssParts.length ? ` style="${bodyCssParts.join(";")}"` : ""}>${bodyHtml}</div>${footerHtml}</section>`;
     };
     let html = `<div class="doc-root">`;
     html += model.sections.map((s, idx) => renderSection(s, idx)).join("");
@@ -10896,7 +12865,13 @@ ${xrefOffset}
     html += `</div>`;
     return html;
   }
-  function buildStandaloneDocumentHtml(title, renderedHtml) {
+  function buildStandaloneDocumentHtml(title, renderedHtml, pageHint) {
+    const pw = pageHint ? `${pageHint.widthPt.toFixed(1)}pt` : "612pt";
+    const ph = pageHint ? `${pageHint.heightPt.toFixed(1)}pt` : "792pt";
+    const mt = pageHint ? `${pageHint.marginTopPt.toFixed(1)}pt` : "72pt";
+    const mr = pageHint ? `${pageHint.marginRightPt.toFixed(1)}pt` : "72pt";
+    const mb = pageHint ? `${pageHint.marginBottomPt.toFixed(1)}pt` : "72pt";
+    const ml = pageHint ? `${pageHint.marginLeftPt.toFixed(1)}pt` : "72pt";
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -10904,15 +12879,16 @@ ${xrefOffset}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${escHtml(title || "Repaired Document")}</title>
 <style>
-  body { margin: 0; padding: 24px; background: #F1F5F9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #111827; }
+  body { margin: 0; padding: 24px; background: #F1F5F9; font-family: Calibri, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #111827; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .toolbar { max-width: 650pt; margin: 0 auto 14px; display: flex; gap: 10px; align-items: center; font-size: 13px; }
   .toolbar button { padding: 5px 10px; border: 1px solid #CBD5E1; background: #fff; border-radius: 6px; cursor: pointer; font-weight: 500; }
   .toolbar button.active { background: #1E3A8A; color: #fff; border-color: #1E3A8A; }
   .doc-root { display: flex; flex-direction: column; align-items: center; gap: 18px; }
   .doc-sheet { width: var(--page-w, 612pt); max-width: 100%; min-height: var(--page-min-h, 792pt); box-sizing: border-box; background: #fff; padding: var(--pad-t, 72pt) var(--pad-r, 72pt) var(--pad-b, 72pt) var(--pad-l, 72pt); box-shadow: 0 2px 12px rgba(15,23,42,.08); border: 1px solid #E2E8F0; position: relative; }
   .doc-notes-sheet, .doc-comments-sheet { min-height: auto; padding: 28pt 48pt; }
-  .doc-header { border-bottom: 1px dashed #E2E8F0; padding-bottom: 8pt; margin-bottom: 14pt; opacity: .82; }
-  .doc-footer { border-top: 1px dashed #E2E8F0; padding-top: 8pt; margin-top: 18pt; opacity: .82; }
+  .doc-header { border-bottom: 1px dashed #E2E8F0; padding-bottom: 8pt; margin-bottom: 14pt; opacity: .88; }
+  .doc-footer { border-top: 1px dashed #E2E8F0; padding-top: 8pt; margin-top: 18pt; opacity: .88; }
+  .doc-body::after { content: ""; display: block; clear: both; }
   .doc-p { word-wrap: break-word; overflow-wrap: break-word; }
   .doc-list-marker { display: inline-block; padding-right: 4pt; }
   .doc-link { color: #1D4ED8; text-decoration: underline; }
@@ -10951,12 +12927,26 @@ ${xrefOffset}
   .show-fields .doc-field-val { display: none; }
   :target { animation: flashTarget 280ms cubic-bezier(0.23, 1, 0.32, 1); }
   @keyframes flashTarget { 0% { background: rgba(13, 116, 206, 0.16); } 100% { background: transparent; } }
+  @page { size: ${pw} ${ph}; margin: ${mt} ${mr} ${mb} ${ml}; }
+  @media print {
+    body { margin: 0; padding: 0; background: #FFFFFF !important; }
+    .toolbar { display: none !important; }
+    .doc-root { display: block; gap: 0; }
+    .doc-sheet { width: 100% !important; min-height: auto !important; padding: 0 !important; margin: 0 !important; border: none !important; box-shadow: none !important; break-after: page; page-break-after: always; }
+    .doc-sheet:last-child { break-after: auto; page-break-after: auto; }
+    .doc-header { border-bottom: none; opacity: 1; }
+    .doc-footer { border-top: none; opacity: 1; }
+    .fm-pilcrow, .fm-cell-mark, .fm-row-mark, .fm-br, .fm-bm-start, .fm-bm-end, .fm-field-code, .fm-sp::before, .fm-nbsp::before, .fm-tab::before { display: none !important; content: none !important; }
+    .fm-page-break { display: block !important; height: 0; margin: 0; border: none; break-after: page; page-break-after: always; visibility: hidden; }
+    .fm-page-break span { display: none !important; }
+  }
 </style>
 </head>
 <body>
 <div class="toolbar">
   <button id="btnFm" class="active" onclick="document.getElementById('root').classList.toggle('show-fm');this.classList.toggle('active')">¶ Formatting Marks</button>
   <button id="btnFld" onclick="document.getElementById('root').classList.toggle('show-fields');this.classList.toggle('active')">{ } Field Codes</button>
+  <button onclick="window.print()">Print / Save PDF</button>
 </div>
 <div id="root" class="show-fm">${renderedHtml}</div>
 </body>
@@ -11130,7 +13120,15 @@ ${xrefOffset}
         bookmarkPages: pdfResult.bookmarkPages,
         totalPages: pdfResult.pageCount
       });
-      standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
+      const firstSec = model.sections[0];
+      standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml, firstSec ? {
+        widthPt: firstSec.widthPt,
+        heightPt: firstSec.heightPt,
+        marginTopPt: firstSec.marginTopPt,
+        marginRightPt: firstSec.marginRightPt,
+        marginBottomPt: firstSec.marginBottomPt,
+        marginLeftPt: firstSec.marginLeftPt
+      } : undefined);
       pdfSummaryDiag = {
         id: "PDF-001",
         severity: "info",
@@ -11557,7 +13555,7 @@ ${xrefOffset}
   }
 
   // src/main.ts
-  var APP_VERSION = "1.5.2";
+  var APP_VERSION = "2.0.0";
   var activeRunSeq = 0;
   function sameSet(a, b) {
     if (a.size !== b.size)
@@ -11625,6 +13623,43 @@ ${xrefOffset}
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+  function printStandaloneHtml(html) {
+    const existing = document.getElementById("docxDoctorPrintFrame");
+    if (existing)
+      existing.remove();
+    const iframe = document.createElement("iframe");
+    iframe.id = "docxDoctorPrintFrame";
+    iframe.style.position = "fixed";
+    iframe.style.right = "0";
+    iframe.style.bottom = "0";
+    iframe.style.width = "0";
+    iframe.style.height = "0";
+    iframe.style.border = "0";
+    iframe.style.visibility = "hidden";
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      iframe.remove();
+      showToast("Print dialog unavailable in this browser context.");
+      return;
+    }
+    doc.open();
+    doc.write(html);
+    doc.close();
+    const triggerPrint = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(() => iframe.remove(), 60000);
+      }
+    };
+    if (doc.readyState === "complete") {
+      setTimeout(triggerPrint, 80);
+    } else {
+      iframe.onload = () => setTimeout(triggerPrint, 80);
+    }
   }
   function formatXmlPretty(xml) {
     return xml.replace(/(>)(<)(\/?)/g, `$1
@@ -11771,7 +13806,8 @@ $2$3`);
       <button id="btnOpen" ${state.busy ? "disabled" : ""}>Open .docx</button>
       ${r ? `
         <button id="btnDlDocx" class="primary" ${state.busy ? "disabled" : ""}>${state.busy ? "Rebuilding .docx…" : r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0 ? `Export Original .docx (unmodified · ${fmtBytes(r.stats.repairedDocxBytes)})` : `Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})`}</button>
-        <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""}>Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""} title="Direct offline vector PDF 1.7 with calibrated Word font metrics, clickable links, outlines, charts, and page-bottom footnotes">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnPrintPdf" ${state.busy ? "disabled" : ""} title="Open native browser Print / Save as PDF using your installed system Word fonts (Calibri, Cambria, CJK) with exact @page dimensions">Print / System-Font PDF</button>
         <button id="btnDlHtml" ${state.busy ? "disabled" : ""}>Export .html</button>
         <button id="btnDlReport" ${state.busy ? "disabled" : ""}>Report .json</button>
       ` : ""}
@@ -12254,6 +14290,10 @@ $2$3`);
       const outName = `${baseNameNoExt(r.filename)}-fixed.pdf`;
       downloadBlob(r.fixedPdfBytes, outName, "application/pdf");
       showToast(`Exported ${outName} (${fmtBytes(r.fixedPdfBytes.length)})`);
+    });
+    document.getElementById("btnPrintPdf")?.addEventListener("click", () => {
+      printStandaloneHtml(r.standaloneHtml);
+      showToast("Opened system-font Print / Save as PDF dialog");
     });
     document.getElementById("btnDlHtml")?.addEventListener("click", () => {
       const outName = `${baseNameNoExt(r.filename)}-rendered.html`;

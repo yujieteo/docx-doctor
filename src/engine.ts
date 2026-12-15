@@ -185,7 +185,21 @@ export async function diagnoseAndRepairDocx(
       bookmarkPages: pdfResult.bookmarkPages,
       totalPages: pdfResult.pageCount,
     });
-    standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
+    const firstSec = model.sections[0];
+    standaloneHtml = buildStandaloneDocumentHtml(
+      model.metadata.title || filename,
+      renderedHtml,
+      firstSec
+        ? {
+            widthPt: firstSec.widthPt,
+            heightPt: firstSec.heightPt,
+            marginTopPt: firstSec.marginTopPt,
+            marginRightPt: firstSec.marginRightPt,
+            marginBottomPt: firstSec.marginBottomPt,
+            marginLeftPt: firstSec.marginLeftPt,
+          }
+        : undefined,
+    );
     pdfSummaryDiag = {
       id: "PDF-001",
       severity: "info",

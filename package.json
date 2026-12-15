@@ -1,6 +1,6 @@
 {
   "name": "docx-doctor",
-  "version": "1.5.2",
+  "version": "2.0.0",
   "description": "Single offline HTML file with inline Javascript to diagnose and repair corrupt .docx files, render HTML with formatting marks, and export fixed .docx and native vector .pdf.",
   "type": "module",
   "scripts": {

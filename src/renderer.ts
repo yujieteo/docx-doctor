@@ -1,6 +1,7 @@
 import type {
   BorderSpec,
   BoxBorders,
+  ChartModel,
   DocBlock,
   DocInline,
   DocModel,
@@ -58,13 +59,151 @@ function runStyleToCss(st: ResolvedRunStyle): string {
     else if (st.underline === "dotted") parts.push("text-decoration-style:dotted");
     else if (st.underline === "dashed") parts.push("text-decoration-style:dashed");
     else if (st.underline === "wave") parts.push("text-decoration-style:wavy");
+    if (st.underlineColor) parts.push(`text-decoration-color:${st.underlineColor}`);
   }
   if (st.smallCaps) parts.push("font-variant:small-caps");
+  if (st.letterSpacingPt && Math.abs(st.letterSpacingPt) > 0.05) {
+    parts.push(`letter-spacing:${st.letterSpacingPt.toFixed(2)}pt`);
+  }
+  if (st.positionPt && Math.abs(st.positionPt) > 0.1) {
+    parts.push(`position:relative;top:${(-st.positionPt).toFixed(1)}pt`);
+  }
   if (st.vertAlign === "superscript") parts.push("vertical-align:super;font-size:0.72em");
   else if (st.vertAlign === "subscript") parts.push("vertical-align:sub;font-size:0.72em");
   if (st.highlight) parts.push(`background-color:${st.highlight}`);
   else if (st.shading) parts.push(`background-color:${st.shading}`);
   return parts.join(";");
+}
+
+function renderChartSvg(chart: ChartModel, widthPt: number, heightPt: number): string {
+  const w = Math.max(180, Math.min(540, widthPt));
+  const h = Math.max(120, Math.min(360, heightPt));
+  const padL = chart.chartType === "bar" ? 64 : 40;
+  const padR = 16;
+  const padT = chart.title ? 28 : 14;
+  const padB = chart.series.length > 1 ? 42 : 28;
+  const plotW = Math.max(40, w - padL - padR);
+  const plotH = Math.max(40, h - padT - padB);
+  const parts: string[] = [
+    `<svg class="doc-chart" viewBox="0 0 ${w.toFixed(1)} ${h.toFixed(1)}" style="width:${widthPt.toFixed(1)}pt;max-width:100%;height:auto;display:inline-block;vertical-align:middle;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${escHtml(chart.title || "Chart")}">`,
+    `<rect x="0.5" y="0.5" width="${(w - 1).toFixed(1)}" height="${(h - 1).toFixed(1)}" rx="3" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="0.75"/>`,
+  ];
+  if (chart.title) {
+    parts.push(`<text x="${(w / 2).toFixed(1)}" y="17" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1F2937" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(chart.title)}</text>`);
+  }
+  const allVals = chart.series.flatMap((s) => s.values);
+  const maxVal = Math.max(1, ...allVals.map((v) => Math.abs(v)));
+  const minVal = Math.min(0, ...allVals);
+  const span = Math.max(1e-6, maxVal - minVal);
+  const catCount = Math.max(1, chart.categories.length, ...chart.series.map((s) => s.values.length));
+
+  if (chart.chartType === "pie") {
+    const s = chart.series[0];
+    const total = s ? s.values.reduce((a, b) => a + Math.max(0, b), 0) : 0;
+    const cx = padL + plotW * 0.36;
+    const cy = padT + plotH * 0.5;
+    const r = Math.max(20, Math.min(plotW * 0.32, plotH * 0.44));
+    const palette = ["#2F5597", "#ED7D31", "#A5A5A5", "#FFC000", "#5B9BD5", "#70AD47", "#7030A0", "#C00000"];
+    if (s && total > 0) {
+      let angle = -Math.PI / 2;
+      for (let i = 0; i < s.values.length; i++) {
+        const v = Math.max(0, s.values[i]);
+        const frac = v / total;
+        const nextAngle = angle + frac * Math.PI * 2;
+        const x1 = cx + r * Math.cos(angle);
+        const y1 = cy + r * Math.sin(angle);
+        const x2 = cx + r * Math.cos(nextAngle);
+        const y2 = cy + r * Math.sin(nextAngle);
+        const largeArc = frac > 0.5 ? 1 : 0;
+        const col = palette[i % palette.length];
+        parts.push(`<path d="M ${cx.toFixed(1)} ${cy.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="#FFFFFF" stroke-width="1"/>`);
+        const ly = padT + 14 + i * 13;
+        if (ly < h - 8) {
+          const lx = cx + r + 16;
+          const lbl = `${chart.categories[i] ?? `Slice ${i + 1}`} (${Math.round(frac * 100)}%)`;
+          parts.push(`<rect x="${lx.toFixed(1)}" y="${(ly - 7).toFixed(1)}" width="8" height="8" rx="1.5" fill="${col}"/>`);
+          parts.push(`<text x="${(lx + 11).toFixed(1)}" y="${ly.toFixed(1)}" font-size="8" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(lbl.slice(0, 24))}</text>`);
+        }
+        angle = nextAngle;
+      }
+    }
+  } else if (chart.chartType === "bar") {
+    for (let t = 0; t <= 4; t++) {
+      const gx = padL + (plotW * t) / 4;
+      const val = minVal + (span * t) / 4;
+      parts.push(`<line x1="${gx.toFixed(1)}" y1="${padT}" x2="${gx.toFixed(1)}" y2="${(padT + plotH).toFixed(1)}" stroke="#E5E7EB" stroke-width="0.6"/>`);
+      parts.push(`<text x="${gx.toFixed(1)}" y="${(padT + plotH + 11).toFixed(1)}" text-anchor="middle" font-size="7.5" fill="#6B7280" font-family="Calibri,Helvetica,Arial,sans-serif">${Math.round(val)}</text>`);
+    }
+    const groupH = plotH / catCount;
+    const barH = Math.max(4, (groupH * 0.72) / Math.max(1, chart.series.length));
+    for (let c = 0; c < catCount; c++) {
+      const gy = padT + c * groupH;
+      const cat = chart.categories[c] ?? String(c + 1);
+      parts.push(`<text x="${(padL - 5).toFixed(1)}" y="${(gy + groupH / 2 + 2.5).toFixed(1)}" text-anchor="end" font-size="8" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(cat.slice(0, 12))}</text>`);
+      chart.series.forEach((s, sIdx) => {
+        const v = s.values[c] ?? 0;
+        const bw = Math.max(1, ((v - minVal) / span) * plotW);
+        const by = gy + groupH * 0.14 + sIdx * barH;
+        parts.push(`<rect x="${padL}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(2, barH - 1).toFixed(1)}" fill="${s.color}"/>`);
+      });
+    }
+  } else {
+    // Column / line / area
+    for (let t = 0; t <= 4; t++) {
+      const gy = padT + plotH - (plotH * t) / 4;
+      const val = minVal + (span * t) / 4;
+      parts.push(`<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${gy.toFixed(1)}" stroke="#E5E7EB" stroke-width="0.6"/>`);
+      parts.push(`<text x="${(padL - 5).toFixed(1)}" y="${(gy + 2.5).toFixed(1)}" text-anchor="end" font-size="7.5" fill="#6B7280" font-family="Calibri,Helvetica,Arial,sans-serif">${Math.round(val)}</text>`);
+    }
+    const zeroY = padT + plotH - ((0 - minVal) / span) * plotH;
+    parts.push(`<line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="#9CA3AF" stroke-width="0.9"/>`);
+    const groupW = plotW / catCount;
+    if (chart.chartType === "line" || chart.chartType === "area") {
+      chart.series.forEach((s) => {
+        const pts: string[] = [];
+        for (let c = 0; c < Math.min(catCount, s.values.length); c++) {
+          const px = padL + (c + 0.5) * groupW;
+          const py = padT + plotH - ((s.values[c] - minVal) / span) * plotH;
+          pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+        }
+        if (pts.length > 0) {
+          parts.push(`<polyline fill="none" stroke="${s.color}" stroke-width="1.8" points="${pts.join(" ")}"/>`);
+          for (const pt of pts) {
+            const [px, py] = pt.split(",");
+            parts.push(`<circle cx="${px}" cy="${py}" r="2.4" fill="${s.color}"/>`);
+          }
+        }
+      });
+    } else {
+      const barW = Math.max(4, (groupW * 0.72) / Math.max(1, chart.series.length));
+      for (let c = 0; c < catCount; c++) {
+        chart.series.forEach((s, sIdx) => {
+          const v = s.values[c] ?? 0;
+          const py = padT + plotH - ((v - minVal) / span) * plotH;
+          const bx = padL + c * groupW + groupW * 0.14 + sIdx * barW;
+          const topY = Math.min(py, zeroY);
+          const bh = Math.max(1, Math.abs(zeroY - py));
+          parts.push(`<rect x="${bx.toFixed(1)}" y="${topY.toFixed(1)}" width="${Math.max(2, barW - 1).toFixed(1)}" height="${bh.toFixed(1)}" fill="${s.color}"/>`);
+        });
+      }
+    }
+    for (let c = 0; c < catCount; c++) {
+      const cx = padL + (c + 0.5) * groupW;
+      const cat = chart.categories[c] ?? String(c + 1);
+      parts.push(`<text x="${cx.toFixed(1)}" y="${(padT + plotH + 11).toFixed(1)}" text-anchor="middle" font-size="7.5" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(cat.slice(0, 11))}</text>`);
+    }
+    if (chart.series.length > 1) {
+      let lx = padL;
+      const ly = h - 8;
+      for (const s of chart.series) {
+        parts.push(`<rect x="${lx.toFixed(1)}" y="${(ly - 6.5).toFixed(1)}" width="7" height="7" rx="1" fill="${s.color}"/>`);
+        parts.push(`<text x="${(lx + 10).toFixed(1)}" y="${ly.toFixed(1)}" font-size="7.5" fill="#374151" font-family="Calibri,Helvetica,Arial,sans-serif">${escHtml(s.name.slice(0, 16))}</text>`);
+        lx += Math.min(95, 22 + s.name.length * 4.5);
+      }
+    }
+  }
+  parts.push(`</svg>`);
+  return parts.join("");
 }
 
 function renderTextWithFormattingMarks(text: string): string {
@@ -163,13 +302,32 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
       case "math":
         return `<span class="doc-math" title="Office Math (OMML)">${escHtml(inl.text)}</span>`;
 
+      case "chart":
+        return renderChartSvg(inl.chart, inl.chart.widthPt, inl.chart.heightPt);
+
       case "image": {
         let imgTag: string;
+        const floatCss =
+          inl.anchor && (inl.anchor.wrap === "square" || inl.anchor.wrap === "tight")
+            ? inl.anchor.posHAlign === "right"
+              ? `float:right;margin:0 0 ${(inl.anchor.distBPt || 6).toFixed(1)}pt ${(inl.anchor.distLPt || 10).toFixed(1)}pt;`
+              : `float:left;margin:0 ${(inl.anchor.distRPt || 10).toFixed(1)}pt ${(inl.anchor.distBPt || 6).toFixed(1)}pt 0;`
+            : "";
         if (!inl.browserRenderable) {
-          imgTag = `<span class="doc-img-placeholder" style="width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
+          imgTag = `<span class="doc-img-placeholder" style="${floatCss}width:${Math.min(460, Math.max(110, inl.widthPt)).toFixed(1)}pt;min-height:${Math.min(260, Math.max(48, inl.heightPt)).toFixed(1)}pt;" title="${escHtml(inl.mediaPath)}"><strong>${escHtml(inl.format.toUpperCase())} Figure</strong><span>${escHtml(inl.alt)} (${Math.round(inl.widthPt)}×${Math.round(inl.heightPt)} pt — preserved in .docx)</span></span>`;
         } else {
           const src = getImgUrl(inl.mediaPath, inl.mime, inl.bytes);
-          imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+          if (inl.crop) {
+            const visW = Math.max(0.05, 1 - inl.crop.left - inl.crop.right);
+            const visH = Math.max(0.05, 1 - inl.crop.top - inl.crop.bottom);
+            const innerW = (100 / visW).toFixed(2);
+            const innerH = (100 / visH).toFixed(2);
+            const offL = (-(inl.crop.left / visW) * 100).toFixed(2);
+            const offT = (-(inl.crop.top / visH) * 100).toFixed(2);
+            imgTag = `<span class="doc-img-crop" style="${floatCss}display:inline-block;overflow:hidden;position:relative;width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;vertical-align:middle;"><img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="position:absolute;left:${offL}%;top:${offT}%;width:${innerW}%;height:${innerH}%;max-width:none;" /></span>`;
+          } else {
+            imgTag = `<img class="doc-img" src="${src}" alt="${escHtml(inl.alt)}" style="${floatCss}width:${inl.widthPt.toFixed(1)}pt;height:${inl.heightPt.toFixed(1)}pt;max-width:100%;height:auto;vertical-align:middle;" />`;
+          }
         }
         if (inl.link?.kind === "external" && inl.link.url) {
           return `<a class="doc-link doc-link-ext" href="${escHtml(inl.link.url)}" target="_blank" rel="noopener noreferrer">${imgTag}</a>`;
@@ -225,12 +383,19 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
   const renderParagraph = (p: ParagraphBlock, isLastInTableCell = false): string => {
     const st = p.style;
     const tag = st.headingLevel && st.headingLevel >= 1 && st.headingLevel <= 6 ? `h${st.headingLevel}` : "p";
+    const lineHeightCss =
+      st.lineRule === "exact" && st.lineValPt
+        ? `line-height:${st.lineValPt.toFixed(1)}pt`
+        : `line-height:${st.lineHeight.toFixed(2)}`;
     const cssParts: string[] = [
       `text-align:${st.align}`,
       `margin-top:${st.spaceBeforePt.toFixed(1)}pt`,
       `margin-bottom:${st.spaceAfterPt.toFixed(1)}pt`,
-      `line-height:${st.lineHeight.toFixed(2)}`,
+      lineHeightCss,
     ];
+    if (st.keepNext) cssParts.push("break-after:avoid;page-break-after:avoid");
+    if (st.keepLines) cssParts.push("break-inside:avoid;page-break-inside:avoid");
+    if (st.widowControl) cssParts.push("orphans:2;widows:2");
     const leftPadExtra = st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0 ? 8 : 0;
     if (st.indentLeftPt !== 0 || leftPadExtra > 0) cssParts.push(`padding-left:${(st.indentLeftPt + leftPadExtra).toFixed(1)}pt`);
     if (st.indentRightPt !== 0) cssParts.push(`padding-right:${st.indentRightPt.toFixed(1)}pt`);
@@ -259,20 +424,32 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
   };
 
   const renderTable = (tbl: TableBlock, availWidthPt = 468): string => {
-    const isWide = tbl.totalWidthPt > availWidthPt || tbl.colWidthsPt.length >= 6;
+    let targetW = tbl.totalWidthPt;
+    if (tbl.tableWidthPct && tbl.tableWidthPct > 0) {
+      targetW = availWidthPt * (tbl.tableWidthPct / 100);
+    } else if (tbl.tableWidthPt && tbl.tableWidthPt > 0) {
+      targetW = Math.min(availWidthPt, tbl.tableWidthPt);
+    }
+    const isWide = targetW > availWidthPt || tbl.colWidthsPt.length >= 6;
     const widthScale = tbl.totalWidthPt > availWidthPt && tbl.totalWidthPt > 0 ? availWidthPt / tbl.totalWidthPt : 1;
     const tblCss: string[] = [
-      "border-collapse:collapse",
+      tbl.roundedPt ? "border-collapse:separate;border-spacing:0" : "border-collapse:collapse",
       "margin:6pt 0",
-      "width:100%",
+      tbl.tableWidthPct
+        ? `width:${Math.min(100, tbl.tableWidthPct).toFixed(1)}%`
+        : tbl.isTextBox && tbl.tableWidthPt
+          ? `width:${Math.min(availWidthPt, tbl.tableWidthPt).toFixed(1)}pt`
+          : "width:100%",
       "max-width:100%",
       isWide ? "table-layout:fixed" : "table-layout:auto",
     ];
+    if (tbl.indentLeftPt && tbl.align === "left") tblCss.push(`margin-left:${tbl.indentLeftPt.toFixed(1)}pt`);
     if (tbl.align === "center") tblCss.push("margin-left:auto;margin-right:auto");
     else if (tbl.align === "right") tblCss.push("margin-left:auto");
+    if (tbl.roundedPt) tblCss.push(`border-radius:${tbl.roundedPt.toFixed(1)}pt;overflow:hidden`);
     const tb = tbl.borders;
-    const hasExplicitTblBorders = Boolean(tb.top || tb.bottom || tb.left || tb.right || tb.insideH || tb.insideV);
-    const defaultBdr: BorderSpec | undefined = hasExplicitTblBorders ? undefined : { style: "single", widthPt: 0.5, color: "#D1D5DB" };
+    // Respect borderless Word layout tables — never invent gridlines when none exist!
+    const defaultBdr: BorderSpec | undefined = undefined;
 
     const rowsHtml = tbl.rows
       .map((row, rIdx) => {
@@ -301,6 +478,9 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
               "overflow-wrap:anywhere",
               "word-break:break-word",
             ];
+            if (tbl.roundedPt && isFirstRow && isLastRow && isFirstCol && isLastCol) {
+              cellCss.push(`border-radius:${tbl.roundedPt.toFixed(1)}pt`);
+            }
             if (cell.bgColor) cellCss.push(`background-color:${cell.bgColor}`);
 
             const tag = row.isHeader ? "th" : "td";
@@ -315,11 +495,14 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
             return `<${tag} class="doc-td" ${attrs.join(" ")} style="${cellCss.join(";")}">${innerHtml}</${tag}>`;
           })
           .join("");
-        return `<tr class="doc-tr">${cellsHtml}<td class="fm-row-mark" aria-hidden="true">¤</td></tr>`;
+        const trCss: string[] = [];
+        if (row.cantSplit) trCss.push("break-inside:avoid;page-break-inside:avoid");
+        if (row.heightPt && row.heightPt > 0) trCss.push(`height:${row.heightPt.toFixed(1)}pt`);
+        return `<tr class="doc-tr"${trCss.length ? ` style="${trCss.join(";")}"` : ""}>${cellsHtml}<td class="fm-row-mark" aria-hidden="true">¤</td></tr>`;
       })
       .join("");
 
-    return `<table class="doc-table" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
+    return `<table class="doc-table${tbl.isBorderless ? " doc-table-borderless" : ""}" style="${tblCss.join(";")}"><tbody>${rowsHtml}</tbody></table>`;
   };
 
   const renderBlock = (block: DocBlock, isLastInCell = false, availWidthPt = 468): string => {
@@ -329,26 +512,40 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
 
   const renderSection = (sec: DocSection, sIdx: number): string => {
     const contentW = Math.max(120, sec.widthPt - sec.marginLeftPt - sec.marginRightPt);
-    const pageCss = [
+    const pageCssParts = [
       `--page-w:${sec.widthPt.toFixed(1)}pt`,
       `--page-min-h:${sec.heightPt.toFixed(1)}pt`,
       `--pad-t:${sec.marginTopPt.toFixed(1)}pt`,
       `--pad-r:${sec.marginRightPt.toFixed(1)}pt`,
       `--pad-b:${sec.marginBottomPt.toFixed(1)}pt`,
       `--pad-l:${sec.marginLeftPt.toFixed(1)}pt`,
-    ].join(";");
+    ];
+    if (model.pageBackgroundColor) pageCssParts.push(`background-color:${model.pageBackgroundColor}`);
+    if (sec.pageBorders) {
+      const pb = boxBordersCss(sec.pageBorders);
+      if (pb) pageCssParts.push(pb);
+    }
+
+    const activeHeader = sec.titlePg ? sec.firstHeaderBlocks : sec.headerBlocks;
+    const activeFooter = sec.titlePg ? sec.firstFooterBlocks : sec.footerBlocks;
 
     const headerHtml =
-      sec.headerBlocks.length > 0
-        ? `<header class="doc-header" title="Document Header">${sec.headerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</header>`
+      activeHeader.length > 0
+        ? `<header class="doc-header" title="Document Header">${activeHeader.map((b) => renderBlock(b, false, contentW)).join("")}</header>`
         : "";
-    const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, contentW)).join("");
+    const bodyCssParts: string[] = [];
+    if (sec.columns.count > 1) {
+      bodyCssParts.push(`column-count:${sec.columns.count}`);
+      bodyCssParts.push(`column-gap:${sec.columns.spacePt.toFixed(1)}pt`);
+      if (sec.columns.sep) bodyCssParts.push(`column-rule:0.6pt solid #CBD5E1`);
+    }
+    const bodyHtml = sec.blocks.map((b) => renderBlock(b, false, sec.columns.count > 1 ? (contentW - sec.columns.spacePt * (sec.columns.count - 1)) / sec.columns.count : contentW)).join("");
     const footerHtml =
-      sec.footerBlocks.length > 0
-        ? `<footer class="doc-footer" title="Document Footer">${sec.footerBlocks.map((b) => renderBlock(b, false, contentW)).join("")}</footer>`
+      activeFooter.length > 0
+        ? `<footer class="doc-footer" title="Document Footer">${activeFooter.map((b) => renderBlock(b, false, contentW)).join("")}</footer>`
         : "";
 
-    return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCss}">${headerHtml}<div class="doc-body">${bodyHtml}</div>${footerHtml}</section>`;
+    return `<section class="doc-sheet" data-section="${sIdx + 1}" style="${pageCssParts.join(";")}">${headerHtml}<div class="doc-body"${bodyCssParts.length ? ` style="${bodyCssParts.join(";")}"` : ""}>${bodyHtml}</div>${footerHtml}</section>`;
   };
 
   let html = `<div class="doc-root">`;
@@ -385,7 +582,22 @@ export function renderDocModelToHtml(model: DocModel, ctx: HtmlRenderContext = {
   return html;
 }
 
-export function buildStandaloneDocumentHtml(title: string, renderedHtml: string): string {
+export interface PrintPageHint {
+  widthPt: number;
+  heightPt: number;
+  marginTopPt: number;
+  marginRightPt: number;
+  marginBottomPt: number;
+  marginLeftPt: number;
+}
+
+export function buildStandaloneDocumentHtml(title: string, renderedHtml: string, pageHint?: PrintPageHint): string {
+  const pw = pageHint ? `${pageHint.widthPt.toFixed(1)}pt` : "612pt";
+  const ph = pageHint ? `${pageHint.heightPt.toFixed(1)}pt` : "792pt";
+  const mt = pageHint ? `${pageHint.marginTopPt.toFixed(1)}pt` : "72pt";
+  const mr = pageHint ? `${pageHint.marginRightPt.toFixed(1)}pt` : "72pt";
+  const mb = pageHint ? `${pageHint.marginBottomPt.toFixed(1)}pt` : "72pt";
+  const ml = pageHint ? `${pageHint.marginLeftPt.toFixed(1)}pt` : "72pt";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -393,15 +605,16 @@ export function buildStandaloneDocumentHtml(title: string, renderedHtml: string)
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${escHtml(title || "Repaired Document")}</title>
 <style>
-  body { margin: 0; padding: 24px; background: #F1F5F9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #111827; }
+  body { margin: 0; padding: 24px; background: #F1F5F9; font-family: Calibri, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #111827; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .toolbar { max-width: 650pt; margin: 0 auto 14px; display: flex; gap: 10px; align-items: center; font-size: 13px; }
   .toolbar button { padding: 5px 10px; border: 1px solid #CBD5E1; background: #fff; border-radius: 6px; cursor: pointer; font-weight: 500; }
   .toolbar button.active { background: #1E3A8A; color: #fff; border-color: #1E3A8A; }
   .doc-root { display: flex; flex-direction: column; align-items: center; gap: 18px; }
   .doc-sheet { width: var(--page-w, 612pt); max-width: 100%; min-height: var(--page-min-h, 792pt); box-sizing: border-box; background: #fff; padding: var(--pad-t, 72pt) var(--pad-r, 72pt) var(--pad-b, 72pt) var(--pad-l, 72pt); box-shadow: 0 2px 12px rgba(15,23,42,.08); border: 1px solid #E2E8F0; position: relative; }
   .doc-notes-sheet, .doc-comments-sheet { min-height: auto; padding: 28pt 48pt; }
-  .doc-header { border-bottom: 1px dashed #E2E8F0; padding-bottom: 8pt; margin-bottom: 14pt; opacity: .82; }
-  .doc-footer { border-top: 1px dashed #E2E8F0; padding-top: 8pt; margin-top: 18pt; opacity: .82; }
+  .doc-header { border-bottom: 1px dashed #E2E8F0; padding-bottom: 8pt; margin-bottom: 14pt; opacity: .88; }
+  .doc-footer { border-top: 1px dashed #E2E8F0; padding-top: 8pt; margin-top: 18pt; opacity: .88; }
+  .doc-body::after { content: ""; display: block; clear: both; }
   .doc-p { word-wrap: break-word; overflow-wrap: break-word; }
   .doc-list-marker { display: inline-block; padding-right: 4pt; }
   .doc-link { color: #1D4ED8; text-decoration: underline; }
@@ -440,12 +653,26 @@ export function buildStandaloneDocumentHtml(title: string, renderedHtml: string)
   .show-fields .doc-field-val { display: none; }
   :target { animation: flashTarget 280ms cubic-bezier(0.23, 1, 0.32, 1); }
   @keyframes flashTarget { 0% { background: rgba(13, 116, 206, 0.16); } 100% { background: transparent; } }
+  @page { size: ${pw} ${ph}; margin: ${mt} ${mr} ${mb} ${ml}; }
+  @media print {
+    body { margin: 0; padding: 0; background: #FFFFFF !important; }
+    .toolbar { display: none !important; }
+    .doc-root { display: block; gap: 0; }
+    .doc-sheet { width: 100% !important; min-height: auto !important; padding: 0 !important; margin: 0 !important; border: none !important; box-shadow: none !important; break-after: page; page-break-after: always; }
+    .doc-sheet:last-child { break-after: auto; page-break-after: auto; }
+    .doc-header { border-bottom: none; opacity: 1; }
+    .doc-footer { border-top: none; opacity: 1; }
+    .fm-pilcrow, .fm-cell-mark, .fm-row-mark, .fm-br, .fm-bm-start, .fm-bm-end, .fm-field-code, .fm-sp::before, .fm-nbsp::before, .fm-tab::before { display: none !important; content: none !important; }
+    .fm-page-break { display: block !important; height: 0; margin: 0; border: none; break-after: page; page-break-after: always; visibility: hidden; }
+    .fm-page-break span { display: none !important; }
+  }
 </style>
 </head>
 <body>
 <div class="toolbar">
   <button id="btnFm" class="active" onclick="document.getElementById('root').classList.toggle('show-fm');this.classList.toggle('active')">¶ Formatting Marks</button>
   <button id="btnFld" onclick="document.getElementById('root').classList.toggle('show-fields');this.classList.toggle('active')">{ } Field Codes</button>
+  <button onclick="window.print()">Print / Save PDF</button>
 </div>
 <div id="root" class="show-fm">${renderedHtml}</div>
 </body>
