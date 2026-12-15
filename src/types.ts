@@ -10,6 +10,8 @@ export interface RepairOptions {
   docxRepairIds?: ReadonlySet<string> | string[];
   /** Exact set of diagnostic IDs to apply to the rendered HTML & exported .pdf (defaults to same as .docx). */
   pdfRepairIds?: ReadonlySet<string> | string[];
+  /** Optional previous result whose PDF & rendered HTML can be reused when only .docx selection changed. */
+  reusePdfFrom?: RepairResult;
 }
 
 export interface Diagnostic {
@@ -46,6 +48,12 @@ export interface ZipEntryInfo {
   data: Uint8Array;
   source: "central-directory" | "lfh-carved" | "synthesized";
   corrupted: boolean;
+  /** Original raw compressed slice for lossless surgical ZIP preservation on untouched parts. */
+  rawCompressed?: Uint8Array;
+  rawFlags?: number;
+  rawDosTime?: number;
+  rawDosDate?: number;
+  originalIndex?: number;
 }
 
 export interface Relationship {

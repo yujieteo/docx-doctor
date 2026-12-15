@@ -442,6 +442,8 @@ interface ParsedZipCandidate {
   name: string;
   method: number;
   flags: number;
+  dosTime: number;
+  dosDate: number;
   crc32: number;
   compressedSize: number;
   uncompressedSize: number;
@@ -508,6 +510,8 @@ function carveLocalFileHeaders(bytes: Uint8Array, view: DataView): ParsedZipCand
     const off = lfhOffsets[idx];
     const flags = readU16(view, off + 6);
     const method = readU16(view, off + 8);
+    const dosTime = readU16(view, off + 10);
+    const dosDate = readU16(view, off + 12);
     let crc = readU32(view, off + 14);
     let compSize = readU32(view, off + 18);
     let uncompSize = readU32(view, off + 22);
@@ -551,6 +555,8 @@ function carveLocalFileHeaders(bytes: Uint8Array, view: DataView): ParsedZipCand
       name,
       method,
       flags,
+      dosTime,
+      dosDate,
       crc32: crc,
       compressedSize: Math.min(compSize, Math.max(0, bytes.length - dataStart)),
       uncompressedSize: uncompSize,
@@ -686,6 +692,8 @@ export async function parseAndSalvageZip(
       while (pos + 46 <= cdEnd && readU32(view, pos) === SIG_CDH) {
         const flags = readU16(view, pos + 8);
         const method = readU16(view, pos + 10);
+        const dosTime = readU16(view, pos + 12);
+        const dosDate = readU16(view, pos + 14);
         const crc = readU32(view, pos + 16);
         let compSize = readU32(view, pos + 20);
         let uncompSize = readU32(view, pos + 24);
@@ -746,6 +754,8 @@ export async function parseAndSalvageZip(
           name,
           method,
           flags,
+          dosTime,
+          dosDate,
           crc32: crc,
           compressedSize: compSize,
           uncompressedSize: uncompSize,
@@ -973,6 +983,11 @@ export async function parseAndSalvageZip(
       data,
       source: cand.source,
       corrupted,
+      rawCompressed: !corrupted && (method === 0 || method === 8) ? compSlice : undefined,
+      rawFlags: cand.flags & ~0x0008,
+      rawDosTime: cand.dosTime,
+      rawDosDate: cand.dosDate,
+      originalIndex: entries.size,
     };
 
     if (entries.has(cand.name)) {
@@ -1024,9 +1039,20 @@ function dosDateTime(date = new Date()): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate };
 }
 
-export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promise<Uint8Array> {
-  // Deterministic OPC order: [Content_Types].xml first, _rels/.rels second, then alphabetical
+export async function buildCanonicalZip(
+  entries: Map<string, Uint8Array>,
+  preserveMeta?: Map<string, ZipEntryInfo>,
+  dirtyNames?: ReadonlySet<string>,
+): Promise<Uint8Array> {
+  // Preserve original Word ZIP entry order when surgically patching, else deterministic OPC order
   const names = Array.from(entries.keys()).sort((a, b) => {
+    if (preserveMeta) {
+      const ia = preserveMeta.get(a)?.originalIndex;
+      const ib = preserveMeta.get(b)?.originalIndex;
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+    }
     if (a === "[Content_Types].xml") return -1;
     if (b === "[Content_Types].xml") return 1;
     if (a === "_rels/.rels") return -1;
@@ -1034,12 +1060,14 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
     return a.localeCompare(b);
   });
 
-  const { dosTime, dosDate } = dosDateTime();
+  const { dosTime: nowDosTime, dosDate: nowDosDate } = dosDateTime();
 
   interface PreparedEntry {
     nameBytes: Uint8Array;
     flags: number;
     method: number;
+    dosTime: number;
+    dosDate: number;
     crc: number;
     comp: Uint8Array;
     uncompSize: number;
@@ -1053,7 +1081,6 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
   for (const name of names) {
     const raw = entries.get(name)!;
     const nameBytes = encodeUtf8(name);
-    // Set General Purpose Bit 11 (UTF-8) ONLY when entry name contains non-ASCII bytes (matches Word & Info-ZIP)
     let hasNonAscii = false;
     for (let i = 0; i < nameBytes.length; i++) {
       if (nameBytes[i] >= 0x80) {
@@ -1061,6 +1088,34 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
         break;
       }
     }
+
+    // Surgical zero-recompression path: if this entry was NOT modified and its original compressed
+    // stream is intact, copy its exact original bytes, compression method, flags, CRC, and timestamps!
+    const orig = preserveMeta && (!dirtyNames || !dirtyNames.has(name)) ? preserveMeta.get(name) : undefined;
+    if (
+      orig &&
+      !orig.corrupted &&
+      orig.rawCompressed &&
+      orig.data === raw &&
+      (orig.method === 0 || orig.method === 8)
+    ) {
+      const origFlags = ((orig.rawFlags ?? 0) & ~0x0008) | (hasNonAscii ? 0x0800 : 0);
+      prepared.push({
+        nameBytes,
+        flags: origFlags,
+        method: orig.method,
+        dosTime: orig.rawDosTime ?? nowDosTime,
+        dosDate: orig.rawDosDate ?? nowDosDate,
+        crc: orig.computedCrc32,
+        comp: orig.rawCompressed,
+        uncompSize: raw.length,
+        offset: localTotal,
+      });
+      localTotal += 30 + nameBytes.length + orig.rawCompressed.length;
+      cdTotal += 46 + nameBytes.length;
+      continue;
+    }
+
     const flags = hasNonAscii ? 0x0800 : 0x0000;
     const crc = crc32(raw);
 
@@ -1078,6 +1133,8 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
       nameBytes,
       flags,
       method,
+      dosTime: orig?.rawDosTime ?? nowDosTime,
+      dosDate: orig?.rawDosDate ?? nowDosDate,
       crc,
       comp,
       uncompSize: raw.length,
@@ -1099,8 +1156,8 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
     view.setUint16(pos + 4, 20, true); // version needed 2.0
     view.setUint16(pos + 6, e.flags, true);
     view.setUint16(pos + 8, e.method, true);
-    view.setUint16(pos + 10, dosTime, true);
-    view.setUint16(pos + 12, dosDate, true);
+    view.setUint16(pos + 10, e.dosTime, true);
+    view.setUint16(pos + 12, e.dosDate, true);
     view.setUint32(pos + 14, e.crc, true);
     view.setUint32(pos + 18, e.comp.length, true);
     view.setUint32(pos + 22, e.uncompSize, true);
@@ -1119,8 +1176,8 @@ export async function buildCanonicalZip(entries: Map<string, Uint8Array>): Promi
     view.setUint16(pos + 6, 20, true); // version needed
     view.setUint16(pos + 8, e.flags, true);
     view.setUint16(pos + 10, e.method, true);
-    view.setUint16(pos + 12, dosTime, true);
-    view.setUint16(pos + 14, dosDate, true);
+    view.setUint16(pos + 12, e.dosTime, true);
+    view.setUint16(pos + 14, e.dosDate, true);
     view.setUint32(pos + 16, e.crc, true);
     view.setUint32(pos + 20, e.comp.length, true);
     view.setUint32(pos + 24, e.uncompSize, true);

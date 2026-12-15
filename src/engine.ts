@@ -1,6 +1,6 @@
 import type { Diagnostic, PackageStats, RepairMode, RepairOptions, RepairResult, Severity } from "./types";
 import { buildDocModel } from "./model";
-import { repairOpcPackage, serializeContentTypes, serializeRels, type RepairFilter } from "./opc";
+import { isRepairEnabled, repairOpcPackage, serializeContentTypes, serializeRels, type RepairFilter } from "./opc";
 import { generateNativePdf } from "./pdf";
 import { buildStandaloneDocumentHtml, renderDocModelToHtml } from "./renderer";
 import { repairWordprocessingML } from "./wml-repair";
@@ -24,15 +24,17 @@ function sameOptionalSet(a?: ReadonlySet<string>, b?: ReadonlySet<string>): bool
 async function runCoreStages(inputBytes: Uint8Array, filter: RepairFilter) {
   const diagnostics: Diagnostic[] = [];
   const zipEntries = await parseAndSalvageZip(inputBytes, diagnostics);
-  // Tag ZIP diagnostics with selectable flag based on filter
+  // Gate ZIP diagnostics consistently through isRepairEnabled (respects Critical-Only AND custom checkbox selection!)
   for (const d of diagnostics) {
     if (d.layer === "zip") {
       d.selectable = d.repaired && d.severity !== "info";
-      if (filter.enabledIds) {
-        d.repaired = d.selectable ? filter.enabledIds.has(d.id) : false;
-        if (!d.repaired && d.selectable && !d.fixApplied.startsWith("Skipped")) {
+      if (d.selectable) {
+        d.repaired = isRepairEnabled(filter, d.id, d.severity);
+        if (!d.repaired && !d.fixApplied.startsWith("Skipped")) {
           d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
         }
+      } else {
+        d.repaired = false;
       }
     }
   }
@@ -42,7 +44,7 @@ async function runCoreStages(inputBytes: Uint8Array, filter: RepairFilter) {
   }
   const opc = repairOpcPackage(entries, diagnostics, filter);
   const wml = repairWordprocessingML(opc, entries, diagnostics, filter);
-  return { diagnostics, entries, opc, wml };
+  return { diagnostics, entries, zipEntries, opc, wml };
 }
 
 export async function diagnoseAndRepairDocx(
@@ -61,78 +63,142 @@ export async function diagnoseAndRepairDocx(
 
   // Pass A: Build .docx package with docxFilter
   const passA = await runCoreStages(inputBytes, docxFilter);
-  const { opc, wml, entries, diagnostics } = passA;
+  const { opc, wml, entries, zipEntries, diagnostics } = passA;
 
-  // Pass B (only if user selected a different set of repairs for .pdf vs .docx!)
-  const passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
+  const reusePdf = options.reusePdfFrom;
 
-  // Stage 5: Build resolved Document Model & Native Vector PDF from passB (PDF selection)
-  const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
-  const pdfResult = await generateNativePdf(model);
+  // Pass B + Stage 5: Reuse existing PDF & HTML when only .docx checkboxes changed (instant on 35MB+ docs!)
+  let passB = passA;
+  let pdfBytes: Uint8Array;
+  let renderedHtml: string;
+  let standaloneHtml: string;
+  let outline: RepairResult["outline"];
+  let pageCount: number;
+  let paragraphCount: number;
+  let tableCount: number;
+  let footnoteCount: number;
+  let commentCount: number;
+  let pdfSummaryDiag: Diagnostic;
 
-  // Stamp computed PAGEREF page numbers back into document.xml ONLY in Full Repair mode with no custom restriction
-  const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
-  if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
-    for (const fs of findAll(mainDoc, "fldSimple")) {
-      const instr = (getAttr(fs, "w:instr") ?? "").trim();
-      const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
-      if (m && pdfResult.bookmarkPages.has(m[1])) {
-        const pgStr = String(pdfResult.bookmarkPages.get(m[1])!);
-        for (const t of findAll(fs, "t")) {
-          if (getTextContent(t).trim() !== pgStr) {
-            t.children = [makeText(pgStr)];
-            opc.dirtyParts.add(opc.mainDocumentPath);
-          }
-          break;
-        }
-      }
-    }
-    const stampPagerefsInContainer = (container: import("./xml").XmlElement) => {
-      let activePagerefTarget: string | null = null;
-      let inResult = false;
-      for (const ch of container.children) {
-        if (ch.kind !== "element") continue;
-        const ln = localName(ch.name);
-        if (ln === "hyperlink") {
-          stampPagerefsInContainer(ch);
-          continue;
-        }
-        if (ln !== "r") continue;
-        const fc = findAll(ch, "fldChar")[0];
-        if (fc) {
-          const ft = getAttr(fc, "w:fldCharType");
-          if (ft === "begin") {
-            activePagerefTarget = null;
-            inResult = false;
-          } else if (ft === "separate") {
-            inResult = true;
-          } else if (ft === "end") {
-            activePagerefTarget = null;
-            inResult = false;
-          }
-          continue;
-        }
-        if (!inResult) {
-          for (const it of findAll(ch, "instrText")) {
-            const m = /PAGEREF\s+"?([^\s"\\]+)"?/i.exec(getTextContent(it));
-            if (m) activePagerefTarget = m[1];
-          }
-        } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
-          const tEl = findAll(ch, "t")[0];
-          if (tEl) {
-            const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget)!);
-            if (getTextContent(tEl).trim() !== pgStr) {
-              tEl.children = [makeText(pgStr)];
+  if (reusePdf) {
+    pdfBytes = reusePdf.fixedPdfBytes;
+    renderedHtml = reusePdf.renderedHtml;
+    standaloneHtml = reusePdf.standaloneHtml;
+    outline = reusePdf.outline;
+    pageCount = reusePdf.stats.pageCount;
+    paragraphCount = reusePdf.stats.paragraphCount;
+    tableCount = reusePdf.stats.tableCount;
+    footnoteCount = reusePdf.stats.footnoteCount;
+    commentCount = reusePdf.stats.commentCount;
+    pdfSummaryDiag =
+      reusePdf.diagnostics.find((d) => d.id === "PDF-001") ?? {
+        id: "PDF-001",
+        severity: "info",
+        layer: "pdf",
+        rule: "ISO 32000-1 (PDF 1.7)",
+        part: filename.replace(/\.docx$/i, "") + ".pdf",
+        message: `Generated native vector PDF (${pageCount} page(s)).`,
+        fixApplied: "Reused existing PDF build.",
+        repaired: true,
+        selectable: false,
+        appliedToDocx: false,
+        appliedToPdf: true,
+      };
+  } else {
+    passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
+    const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
+    const pdfResult = await generateNativePdf(model);
+    pdfBytes = pdfResult.pdfBytes;
+    pageCount = pdfResult.pageCount;
+    paragraphCount = model.paragraphCount;
+    tableCount = model.tableCount;
+    footnoteCount = model.footnotes.length + model.endnotes.length;
+    commentCount = model.comments.length;
+    outline = model.outline;
+
+    // Stamp computed PAGEREF page numbers back into document.xml ONLY in Full Repair mode with no custom restriction
+    const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
+    if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
+      for (const fs of findAll(mainDoc, "fldSimple")) {
+        const instr = (getAttr(fs, "w:instr") ?? "").trim();
+        const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
+        if (m && pdfResult.bookmarkPages.has(m[1])) {
+          const pgStr = String(pdfResult.bookmarkPages.get(m[1])!);
+          for (const t of findAll(fs, "t")) {
+            if (getTextContent(t).trim() !== pgStr) {
+              t.children = [makeText(pgStr)];
               opc.dirtyParts.add(opc.mainDocumentPath);
             }
-            activePagerefTarget = null;
+            break;
           }
         }
       }
-    };
-    for (const p of findAll(mainDoc, "p")) {
-      stampPagerefsInContainer(p);
+      const stampPagerefsInContainer = (container: import("./xml").XmlElement) => {
+        let activePagerefTarget: string | null = null;
+        let inResult = false;
+        for (const ch of container.children) {
+          if (ch.kind !== "element") continue;
+          const ln = localName(ch.name);
+          if (ln === "hyperlink") {
+            stampPagerefsInContainer(ch);
+            continue;
+          }
+          if (ln !== "r") continue;
+          const fc = findAll(ch, "fldChar")[0];
+          if (fc) {
+            const ft = getAttr(fc, "w:fldCharType");
+            if (ft === "begin") {
+              activePagerefTarget = null;
+              inResult = false;
+            } else if (ft === "separate") {
+              inResult = true;
+            } else if (ft === "end") {
+              activePagerefTarget = null;
+              inResult = false;
+            }
+            continue;
+          }
+          if (!inResult) {
+            for (const it of findAll(ch, "instrText")) {
+              const m = /PAGEREF\s+"?([^\s"\\]+)"?/i.exec(getTextContent(it));
+              if (m) activePagerefTarget = m[1];
+            }
+          } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
+            const tEl = findAll(ch, "t")[0];
+            if (tEl) {
+              const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget)!);
+              if (getTextContent(tEl).trim() !== pgStr) {
+                tEl.children = [makeText(pgStr)];
+                opc.dirtyParts.add(opc.mainDocumentPath);
+              }
+              activePagerefTarget = null;
+            }
+          }
+        }
+      };
+      for (const p of findAll(mainDoc, "p")) {
+        stampPagerefsInContainer(p);
+      }
     }
+
+    renderedHtml = renderDocModelToHtml(model, {
+      bookmarkPages: pdfResult.bookmarkPages,
+      totalPages: pdfResult.pageCount,
+    });
+    standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
+    pdfSummaryDiag = {
+      id: "PDF-001",
+      severity: "info",
+      layer: "pdf",
+      rule: "ISO 32000-1 (PDF 1.7)",
+      part: filename.replace(/\.docx$/i, "") + ".pdf",
+      message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
+      fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
+      repaired: true,
+      selectable: false,
+      appliedToDocx: false,
+      appliedToPdf: true,
+    };
   }
 
   // Stage 6: Lossless assembly — start from EVERY original entry verbatim, and ONLY overwrite parts actually mutated!
@@ -183,14 +249,18 @@ export async function diagnoseAndRepairDocx(
   const anyZipApplied = zeroDocxRepairs ? false : diagnostics.some((d) => d.layer === "zip" && d.repaired);
   // Zero-modification guarantee: if 0 parts were modified & 0 ZIP fixes applied (or None(0) selected),
   // NEVER re-serialize or repack — return the EXACT original uploaded bytes verbatim!
+  // When 1+ parts ARE modified, surgically preserve every untouched entry's raw compressed stream, method, CRC, and order!
   const fixedDocxBytes =
     zeroDocxRepairs || (modifiedDocxParts.length === 0 && !anyZipApplied)
       ? new Uint8Array(inputBytes)
-      : await buildCanonicalZip(finalEntries);
+      : await buildCanonicalZip(finalEntries, zipEntries, opc.dirtyParts);
 
   // Merge appliedToDocx & appliedToPdf flags onto unified diagnostics list
   const pdfDiagById = new Map<string, Diagnostic>();
-  for (const d of passB.diagnostics) pdfDiagById.set(d.id, d);
+  const reusedPdfSet = reusePdf ? new Set(reusePdf.appliedPdfIds) : null;
+  if (!reusePdf) {
+    for (const d of passB.diagnostics) pdfDiagById.set(d.id, d);
+  }
   const appliedDocxIds: string[] = [];
   const appliedPdfIds: string[] = [];
   for (const d of diagnostics) {
@@ -205,32 +275,15 @@ export async function diagnoseAndRepairDocx(
     } else {
       d.appliedToDocx = d.repaired && d.severity !== "info";
     }
-    d.appliedToPdf = (dPdf ? dPdf.repaired : d.repaired) && d.severity !== "info";
+    d.appliedToPdf = reusedPdfSet
+      ? reusedPdfSet.has(d.id)
+      : (dPdf ? dPdf.repaired : d.repaired) && d.severity !== "info";
     if (d.appliedToDocx) appliedDocxIds.push(d.id);
     if (d.appliedToPdf) appliedPdfIds.push(d.id);
   }
 
-  // Render high-fidelity HTML with exact computed PAGEREF / NUMPAGES numbers
-  const renderedHtml = renderDocModelToHtml(model, {
-    bookmarkPages: pdfResult.bookmarkPages,
-    totalPages: pdfResult.pageCount,
-  });
-  const standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
-
   // Record PDF export summary diagnostic (info, not toggleable)
-  diagnostics.push({
-    id: "PDF-001",
-    severity: "info",
-    layer: "pdf",
-    rule: "ISO 32000-1 (PDF 1.7)",
-    part: filename.replace(/\.docx$/i, "") + ".pdf",
-    message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
-    fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
-    repaired: true,
-    selectable: false,
-    appliedToDocx: false,
-    appliedToPdf: true,
-  });
+  diagnostics.push(pdfSummaryDiag);
 
   const bySeverity: Record<Severity, number> = { critical: 0, error: 0, warning: 0, info: 0 };
   let repairedCount = 0;
@@ -254,18 +307,18 @@ export async function diagnoseAndRepairDocx(
   const stats: PackageStats = {
     originalBytes: inputBytes.length,
     repairedDocxBytes: fixedDocxBytes.length,
-    repairedPdfBytes: pdfResult.pdfBytes.length,
+    repairedPdfBytes: pdfBytes.length,
     entryCount: finalEntries.size,
     xmlPartCount,
     mediaCount,
-    paragraphCount: model.paragraphCount,
-    tableCount: model.tableCount,
+    paragraphCount,
+    tableCount,
     bookmarkCount: wml.bookmarks.length,
     hyperlinkCount: wml.hyperlinks.length,
     crossRefCount: wml.crossRefs.length,
-    footnoteCount: model.footnotes.length + model.endnotes.length,
-    commentCount: model.comments.length,
-    pageCount: pdfResult.pageCount,
+    footnoteCount,
+    commentCount,
+    pageCount,
     diagnosticsBySeverity: bySeverity,
     repairedCount,
     unrepairedCount,
@@ -284,13 +337,13 @@ export async function diagnoseAndRepairDocx(
     crossRefs: wml.crossRefs,
     stats,
     fixedDocxBytes,
-    fixedPdfBytes: pdfResult.pdfBytes,
+    fixedPdfBytes: pdfBytes,
     renderedHtml,
     standaloneHtml,
     packageEntries: finalEntries,
     originalXml: opc.originalXml,
     repairedXml,
     rels: opc.rels,
-    outline: model.outline,
+    outline,
   };
 }

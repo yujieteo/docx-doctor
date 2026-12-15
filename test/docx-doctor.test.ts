@@ -1056,4 +1056,52 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(round2.diagnostics.filter((d) => d.severity === "critical").length).toBe(0);
     expect(round2.packageEntries.get("word/media/huge.pdf")).toEqual(bigBlob);
   });
+
+  test("gates non-critical ZIP warnings in Critical-Only mode and preserves untouched ZIP streams surgically when 1 part is modified", async () => {
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+    const docRelsClean = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/clean" TargetMode="External"/></Relationships>`;
+    const docRelsDirty = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/Report [1].pdf" TargetMode="External"/></Relationships>`;
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`;
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:hyperlink r:id="rId1"><w:r><w:t>Report</w:t></w:r></w:hyperlink></w:p></w:body></w:document>`;
+
+    // 1. Clean doc + trailing ZIP bytes (warning): in Critical-Only mode, MUST NOT repack!
+    const cleanZip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRelsClean)],
+        ["word/document.xml", encodeUtf8(docXml)],
+      ]),
+    );
+    const cleanWithTrailing = new Uint8Array(cleanZip.length + 16);
+    cleanWithTrailing.set(cleanZip, 0);
+    cleanWithTrailing.set(encodeUtf8("0123456789ABCDEF"), cleanZip.length);
+
+    const critClean = await diagnoseAndRepairDocx(cleanWithTrailing, "trailing-only.docx", { mode: "critical" });
+    expect(critClean.appliedDocxIds).toEqual([]);
+    expect(critClean.modifiedDocxParts).toEqual([]);
+    expect(critClean.fixedDocxBytes).toEqual(cleanWithTrailing);
+
+    // 2. Dirty rels: surgical ZIP preserves exact untouched compressed stream + supports reusePdfFrom!
+    const dirtyZip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRelsDirty)],
+        ["word/document.xml", encodeUtf8(docXml)],
+      ]),
+    );
+    const r0 = await diagnoseAndRepairDocx(dirtyZip, "surgical.docx", { mode: "critical", docxRepairIds: [], pdfRepairIds: [] });
+    expect(r0.fixedDocxBytes).toEqual(dirtyZip);
+    const uriId = r0.diagnostics.find((d) => d.part === "word/_rels/document.xml.rels")!.id;
+    const r1 = await diagnoseAndRepairDocx(dirtyZip, "surgical.docx", {
+      mode: "critical",
+      docxRepairIds: [uriId],
+      pdfRepairIds: [],
+      reusePdfFrom: r0,
+    });
+    expect(r1.fixedPdfBytes).toBe(r0.fixedPdfBytes);
+    expect(r1.modifiedDocxParts).toEqual(["word/_rels/document.xml.rels"]);
+    expect(Math.abs(r1.fixedDocxBytes.length - dirtyZip.length)).toBeLessThan(64);
+  });
 });

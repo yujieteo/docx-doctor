@@ -2,8 +2,23 @@ import { diagnoseAndRepairDocx } from "./engine";
 import { sanitizeAnchorId } from "./renderer";
 import { buildTortureCorruptDocx, buildTruncatedZipDocx } from "./samples";
 import type { Diagnostic, RepairMode, RepairOptions, RepairResult } from "./types";
+import { crc32 } from "./zip";
+
+const APP_VERSION = "1.5.2";
 
 type TabId = "preview" | "diagnostics" | "links" | "package";
+
+let activeRunSeq = 0;
+
+function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+function fmtExactBytes(n: number): string {
+  return `${n.toLocaleString("en-US")} B`;
+}
 
 interface AppState {
   result: RepairResult | null;
@@ -95,6 +110,7 @@ function baseNameNoExt(filename: string): string {
 }
 
 async function processBytes(bytes: Uint8Array, filename: string, options?: RepairOptions): Promise<RepairResult> {
+  const runSeq = ++activeRunSeq;
   const mode = options?.mode ?? state.repairMode;
   state.repairMode = mode;
   state.lastBytes = bytes;
@@ -109,7 +125,9 @@ async function processBytes(bytes: Uint8Array, filename: string, options?: Repai
       mode,
       docxRepairIds: options?.docxRepairIds,
       pdfRepairIds: options?.pdfRepairIds,
+      reusePdfFrom: options?.reusePdfFrom,
     });
+    if (runSeq !== activeRunSeq) return res; // Discard stale out-of-order async run!
     state.result = res;
     state.selectedDocxIds = new Set(res.appliedDocxIds);
     state.selectedPdfIds = new Set(res.appliedPdfIds);
@@ -118,24 +136,73 @@ async function processBytes(bytes: Uint8Array, filename: string, options?: Repai
       : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
     return res;
   } catch (err) {
-    state.error = err instanceof Error ? err.message : String(err);
+    if (runSeq === activeRunSeq) {
+      state.error = err instanceof Error ? err.message : String(err);
+    }
     throw err;
   } finally {
-    state.busy = false;
-    render();
+    if (runSeq === activeRunSeq) {
+      state.busy = false;
+      render();
+    }
   }
 }
 
 async function applyCustomSelection(nextDocxIds: Set<string>, nextPdfIds: Set<string>, toast?: string): Promise<RepairResult | null> {
   if (!state.lastBytes || !state.lastFilename) return null;
+  const prevResult = state.result;
+  const prevPdfIds = state.selectedPdfIds;
+  const pdfUnchanged = prevResult !== null && sameSet(prevPdfIds, nextPdfIds);
+
   state.selectedDocxIds = new Set(nextDocxIds);
   state.selectedPdfIds = new Set(nextPdfIds);
   state.usingCustomSelection = true;
+
+  // Instant (<1 ms) zero-reparse fast path when 0 .docx repairs are selected & .pdf selection is unchanged!
+  if (nextDocxIds.size === 0 && pdfUnchanged && prevResult) {
+    activeRunSeq++;
+    const origBytes = state.lastBytes;
+    const updatedDiags = prevResult.diagnostics.map((d) => {
+      if (d.layer === "pdf") return d;
+      const skippedMsg =
+        d.selectable !== false && d.severity !== "info" && !d.fixApplied.startsWith("Skipped") && !d.fixApplied.startsWith("Audit")
+          ? `Skipped (unchecked) — would apply: ${d.fixApplied}`
+          : d.fixApplied;
+      return {
+        ...d,
+        repaired: false,
+        appliedToDocx: false,
+        fixApplied: skippedMsg,
+      };
+    });
+    const unchangedXml = new Map<string, string>(prevResult.originalXml);
+    state.result = {
+      ...prevResult,
+      diagnostics: updatedDiags,
+      modifiedDocxParts: [],
+      appliedDocxIds: [],
+      fixedDocxBytes: origBytes,
+      repairedXml: unchangedXml,
+      stats: {
+        ...prevResult.stats,
+        repairedDocxBytes: origBytes.byteLength,
+        repairedCount: 0,
+        unrepairedCount: updatedDiags.filter((d) => d.layer !== "pdf").length,
+      },
+    };
+    state.busy = false;
+    state.error = null;
+    render();
+    if (toast) showToast(toast);
+    return state.result;
+  }
+
   try {
     const res = await processBytes(state.lastBytes, state.lastFilename, {
       mode: state.repairMode,
       docxRepairIds: state.selectedDocxIds,
       pdfRepairIds: state.selectedPdfIds,
+      reusePdfFrom: pdfUnchanged && prevResult ? prevResult : undefined,
     });
     if (toast) showToast(toast);
     return res;
@@ -148,7 +215,13 @@ async function applyCustomSelection(nextDocxIds: Set<string>, nextPdfIds: Set<st
 
 async function openFile(file: File): Promise<RepairResult> {
   const buf = await file.arrayBuffer();
-  return processBytes(new Uint8Array(buf), file.name);
+  const bytes = new Uint8Array(buf);
+  // Default on UI file open: 0 repairs applied (100% original bytes) until user explicitly declares repairs!
+  return processBytes(bytes, file.name, {
+    mode: state.repairMode,
+    docxRepairIds: [],
+    pdfRepairIds: [],
+  });
 }
 
 function jumpToAnchor(anchorName: string) {
@@ -168,19 +241,21 @@ function jumpToAnchor(anchorName: string) {
 
 function renderTopbar(): string {
   const r = state.result;
+  const isZeroMode = Boolean(r && state.usingCustomSelection && r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0);
   return `
   <header class="topbar">
     <div class="brand">
       <h1>docx-doctor</h1>
-      <span class="tag">Offline OOXML Forensics · Lossless Repair · HTML &amp; Vector PDF</span>
+      <span class="tag">v${APP_VERSION} · Offline OOXML Forensics · Surgical Repair · HTML &amp; Vector PDF</span>
     </div>
     <div class="actions">
       <div class="mode-switch" role="group" aria-label="Repair Mode">
-        <button data-mode="critical" data-active="${state.repairMode === "critical" ? "true" : "false"}" title="Fix ONLY critical Word-crashing errors (invalid URIs, unclosed fields, fatal XML/ZIP/table bugs); zero formatting edits">Critical Only (Safe)</button>
-        <button data-mode="full" data-active="${state.repairMode === "full" ? "true" : "false"}" title="Run full exhaustive repair including styling, table layout, figure scaling, and cross-reference rewriting">Full Repair</button>
+        <button data-mode="none" data-active="${isZeroMode ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Inspect only — apply 0 repairs so exported .docx is 100% byte-for-byte identical to your original file">0 Repairs (Original)</button>
+        <button data-mode="critical" data-active="${!isZeroMode && !state.usingCustomSelection && state.repairMode === "critical" ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Fix ONLY critical Word-crashing errors (invalid URIs, unclosed fields, fatal XML/ZIP/table bugs); zero formatting edits">Critical Only</button>
+        <button data-mode="full" data-active="${!isZeroMode && !state.usingCustomSelection && state.repairMode === "full" ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Run full exhaustive repair including styling, table layout, figure scaling, and cross-reference rewriting">Full Repair</button>
       </div>
       <input id="fileInput" type="file" accept=".docx,.zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document" style="display:none" />
-      <button id="btnOpen">Open .docx</button>
+      <button id="btnOpen" ${state.busy ? "disabled" : ""}>Open .docx</button>
       ${
         r
           ? `
@@ -243,26 +318,30 @@ function renderSummaryBar(r: RepairResult): string {
   const s = r.stats;
   const docxCount = r.appliedDocxIds.length;
   const pdfCount = r.appliedPdfIds.length;
-  const partsNote =
-    r.modifiedDocxParts.length === 0
-      ? "0 .docx parts modified (100% original)"
-      : `${r.modifiedDocxParts.length} .docx part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified`;
-  const modeLabel = state.usingCustomSelection
-    ? "Custom Selection"
-    : r.mode === "critical"
-      ? "Critical-Only (Safe)"
-      : "Full Repair";
+  const isExactOriginal = docxCount === 0 && r.modifiedDocxParts.length === 0 && r.fixedDocxBytes.byteLength === s.originalBytes;
+  const exactByteInfo = isExactOriginal
+    ? `Exact Original: ${fmtExactBytes(s.originalBytes)} (0 B changed)`
+    : `${fmtExactBytes(s.originalBytes)} → ${fmtExactBytes(s.repairedDocxBytes)} (${r.modifiedDocxParts.length} part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified)`;
+  const modeLabel =
+    isExactOriginal
+      ? "0 Repairs (Original)"
+      : state.usingCustomSelection
+        ? "Custom Selection"
+        : r.mode === "critical"
+          ? "Critical-Only"
+          : "Full Repair";
   return `
   <section class="summary-bar">
     <div class="file-meta">
       <span class="file-name">${esc(r.filename)}</span>
-      <span class="pill ${r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
-      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} (${partsNote})</span>
+      <span class="pill ${isExactOriginal || r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
+      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts 100% byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} · ${exactByteInfo}</span>
       <span class="pill pill-info">.pdf: ${pdfCount} fix${pdfCount === 1 ? "" : "es"}</span>
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
       ${state.error ? `<span class="pill pill-crit">Error: ${esc(state.error)}</span>` : ""}
+      ${isExactOriginal && s.diagnosticsBySeverity.critical > 0 ? `<button type="button" class="btn-mini" id="btnApplyCritQuick" ${state.busy ? "disabled" : ""}>Apply ${s.diagnosticsBySeverity.critical} Critical Fix${s.diagnosticsBySeverity.critical === 1 ? "" : "es"}</button>` : ""}
       <button type="button" class="btn-mini" id="btnPickRepairs">Pick &amp; Choose Repairs</button>
     </div>
     <span class="elapsed-meta">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.elapsedMs} ms</span>
@@ -358,24 +437,25 @@ function renderDiagnosticsTab(r: RepairResult): string {
 
   const modPartsLabel =
     r.modifiedDocxParts.length === 0
-      ? "0 parts modified — exported .docx is 100% byte-for-byte original"
-      : `Exported .docx modifies only: ${r.modifiedDocxParts.join(", ")} (all other parts copied byte-for-byte)`;
+      ? `0 parts modified — exported .docx is 100% byte-for-byte original (${fmtExactBytes(r.stats.originalBytes)} · CRC 0x${crc32(r.fixedDocxBytes).toString(16).toUpperCase().padStart(8, "0")})`
+      : `Exported .docx surgically modifies ONLY: ${r.modifiedDocxParts.join(", ")} (all untouched ZIP streams copied verbatim)`;
 
+  const dis = state.busy ? "disabled" : "";
   return `
   <div class="panel-container">
     <div class="selection-bar">
       <div class="selection-group">
         <span class="filter-label">Apply to .docx (${r.appliedDocxIds.length}):</span>
-        <button type="button" class="btn-mini" data-preset="docx-none">None (0)</button>
-        <button type="button" class="btn-mini" data-preset="docx-critical">Critical Only</button>
-        <button type="button" class="btn-mini" data-preset="docx-all">All</button>
+        <button type="button" class="btn-mini" data-preset="docx-none" ${dis}>None (0)</button>
+        <button type="button" class="btn-mini" data-preset="docx-critical" ${dis}>Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="docx-all" ${dis}>All</button>
       </div>
       <div class="selection-group">
         <span class="filter-label">Apply to .pdf (${r.appliedPdfIds.length}):</span>
-        <button type="button" class="btn-mini" data-preset="pdf-sync">Match .docx</button>
-        <button type="button" class="btn-mini" data-preset="pdf-none">None (0)</button>
-        <button type="button" class="btn-mini" data-preset="pdf-critical">Critical Only</button>
-        <button type="button" class="btn-mini" data-preset="pdf-all">All</button>
+        <button type="button" class="btn-mini" data-preset="pdf-sync" ${dis}>Match .docx</button>
+        <button type="button" class="btn-mini" data-preset="pdf-none" ${dis}>None (0)</button>
+        <button type="button" class="btn-mini" data-preset="pdf-critical" ${dis}>Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="pdf-all" ${dis}>All</button>
       </div>
       <div class="selection-parts mono">${esc(modPartsLabel)}</div>
     </div>
@@ -419,14 +499,14 @@ function renderDiagnosticsTab(r: RepairResult): string {
             <td class="col-check">
               ${
                 canToggle
-                  ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .docx" />`
+                  ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} ${dis} aria-label="Apply ${esc(d.id)} to .docx" />`
                   : `<span class="mono" style="color:var(--muted)">—</span>`
               }
             </td>
             <td class="col-check">
               ${
                 canToggle
-                  ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .pdf" />`
+                  ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} ${dis} aria-label="Apply ${esc(d.id)} to .pdf" />`
                   : `<span class="mono" style="color:var(--muted)">—</span>`
               }
             </td>
@@ -632,6 +712,16 @@ function bindEvents() {
     render();
   });
 
+  document.getElementById("btnApplyCritQuick")?.addEventListener("click", async () => {
+    if (!state.result || state.busy) return;
+    const critIds = new Set(
+      state.result.diagnostics
+        .filter((d) => d.selectable !== false && d.layer !== "pdf" && d.severity === "critical")
+        .map((d) => d.id),
+    );
+    await applyCustomSelection(critIds, critIds, `Applied ${critIds.size} critical fix(es)`);
+  });
+
   document.querySelectorAll<HTMLInputElement>("[data-toggle-docx]").forEach((chk) => {
     chk.addEventListener("change", async () => {
       const id = chk.dataset.toggleDocx!;
@@ -671,13 +761,23 @@ function bindEvents() {
 
   document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const nextMode = btn.dataset.mode as RepairMode;
+      if (state.busy) return;
+      const target = btn.dataset.mode!;
+      if (target === "none") {
+        if (state.lastBytes && state.lastFilename) {
+          await applyCustomSelection(new Set(), state.selectedPdfIds, "0 repairs selected — exact original .docx bytes");
+        } else {
+          render();
+        }
+        return;
+      }
+      const nextMode = target as RepairMode;
       if (nextMode === state.repairMode && !state.usingCustomSelection) return;
       state.repairMode = nextMode;
       state.usingCustomSelection = false;
       if (state.lastBytes && state.lastFilename) {
         await processBytes(state.lastBytes, state.lastFilename, { mode: nextMode });
-        showToast(nextMode === "critical" ? "Switched to Critical-Only (Safe) mode" : "Switched to Full Repair mode");
+        showToast(nextMode === "critical" ? "Switched to Critical-Only mode" : "Switched to Full Repair mode");
       } else {
         render();
       }
@@ -741,17 +841,22 @@ function bindEvents() {
   if (!r) return;
 
   document.getElementById("btnDlDocx")?.addEventListener("click", () => {
-    const isUnmodified = r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0;
-    const outName = `${baseNameNoExt(r.filename)}-fixed.docx`;
+    if (state.busy) return;
+    const isUnmodified =
+      state.selectedDocxIds.size === 0 || (r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0);
+    const bytesToExport = isUnmodified && state.lastBytes ? state.lastBytes : r.fixedDocxBytes;
+    const outName = isUnmodified
+      ? `${baseNameNoExt(r.filename)}-original.docx`
+      : `${baseNameNoExt(r.filename)}-fixed.docx`;
     downloadBlob(
-      r.fixedDocxBytes,
+      bytesToExport,
       outName,
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
     showToast(
       isUnmodified
-        ? `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · 100% original bytes, 0 modifications)`
-        : `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · ${r.modifiedDocxParts.length} part(s) modified)`,
+        ? `Exported ${outName} (${fmtExactBytes(bytesToExport.byteLength)} · 100% exact original bytes, 0 modifications)`
+        : `Exported ${outName} (${fmtExactBytes(bytesToExport.byteLength)} · ${r.modifiedDocxParts.length} part(s) surgically modified)`,
     );
   });
 
@@ -770,8 +875,12 @@ function bindEvents() {
   document.getElementById("btnDlReport")?.addEventListener("click", () => {
     const outName = `${baseNameNoExt(r.filename)}-report.json`;
     const report = {
+      version: APP_VERSION,
       filename: r.filename,
       stats: r.stats,
+      modifiedDocxParts: r.modifiedDocxParts,
+      appliedDocxIds: r.appliedDocxIds,
+      appliedPdfIds: r.appliedPdfIds,
       diagnostics: r.diagnostics,
       bookmarks: r.bookmarks,
       hyperlinks: r.hyperlinks,

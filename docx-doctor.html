@@ -2433,6 +2433,8 @@ button.accent {
       const off = lfhOffsets[idx];
       const flags = readU16(view, off + 6);
       const method = readU16(view, off + 8);
+      const dosTime = readU16(view, off + 10);
+      const dosDate = readU16(view, off + 12);
       let crc = readU32(view, off + 14);
       let compSize = readU32(view, off + 18);
       let uncompSize = readU32(view, off + 22);
@@ -2472,6 +2474,8 @@ button.accent {
         name,
         method,
         flags,
+        dosTime,
+        dosDate,
         crc32: crc,
         compressedSize: Math.min(compSize, Math.max(0, bytes.length - dataStart)),
         uncompressedSize: uncompSize,
@@ -2549,6 +2553,8 @@ button.accent {
         while (pos + 46 <= cdEnd && readU32(view, pos) === SIG_CDH) {
           const flags = readU16(view, pos + 8);
           const method = readU16(view, pos + 10);
+          const dosTime = readU16(view, pos + 12);
+          const dosDate = readU16(view, pos + 14);
           const crc = readU32(view, pos + 16);
           let compSize = readU32(view, pos + 20);
           let uncompSize = readU32(view, pos + 24);
@@ -2602,6 +2608,8 @@ button.accent {
             name,
             method,
             flags,
+            dosTime,
+            dosDate,
             crc32: crc,
             compressedSize: compSize,
             uncompressedSize: uncompSize,
@@ -2730,7 +2738,12 @@ button.accent {
         uncompressedSize: data.length,
         data,
         source: cand.source,
-        corrupted
+        corrupted,
+        rawCompressed: !corrupted && (method === 0 || method === 8) ? compSlice : undefined,
+        rawFlags: cand.flags & ~8,
+        rawDosTime: cand.dosTime,
+        rawDosDate: cand.dosDate,
+        originalIndex: entries.size
       };
       if (entries.has(cand.name)) {
         const prev = entries.get(cand.name);
@@ -2774,8 +2787,18 @@ button.accent {
     const dosDate = (year - 1980 & 127) << 9 | (date.getMonth() + 1 & 15) << 5 | date.getDate() & 31;
     return { dosTime, dosDate };
   }
-  async function buildCanonicalZip(entries) {
+  async function buildCanonicalZip(entries, preserveMeta, dirtyNames) {
     const names = Array.from(entries.keys()).sort((a, b) => {
+      if (preserveMeta) {
+        const ia = preserveMeta.get(a)?.originalIndex;
+        const ib = preserveMeta.get(b)?.originalIndex;
+        if (ia !== undefined && ib !== undefined)
+          return ia - ib;
+        if (ia !== undefined)
+          return -1;
+        if (ib !== undefined)
+          return 1;
+      }
       if (a === "[Content_Types].xml")
         return -1;
       if (b === "[Content_Types].xml")
@@ -2786,7 +2809,7 @@ button.accent {
         return 1;
       return a.localeCompare(b);
     });
-    const { dosTime, dosDate } = dosDateTime();
+    const { dosTime: nowDosTime, dosDate: nowDosDate } = dosDateTime();
     const prepared = [];
     let localTotal = 0;
     let cdTotal = 0;
@@ -2799,6 +2822,24 @@ button.accent {
           hasNonAscii = true;
           break;
         }
+      }
+      const orig = preserveMeta && (!dirtyNames || !dirtyNames.has(name)) ? preserveMeta.get(name) : undefined;
+      if (orig && !orig.corrupted && orig.rawCompressed && orig.data === raw && (orig.method === 0 || orig.method === 8)) {
+        const origFlags = (orig.rawFlags ?? 0) & ~8 | (hasNonAscii ? 2048 : 0);
+        prepared.push({
+          nameBytes,
+          flags: origFlags,
+          method: orig.method,
+          dosTime: orig.rawDosTime ?? nowDosTime,
+          dosDate: orig.rawDosDate ?? nowDosDate,
+          crc: orig.computedCrc32,
+          comp: orig.rawCompressed,
+          uncompSize: raw.length,
+          offset: localTotal
+        });
+        localTotal += 30 + nameBytes.length + orig.rawCompressed.length;
+        cdTotal += 46 + nameBytes.length;
+        continue;
       }
       const flags = hasNonAscii ? 2048 : 0;
       const crc = crc32(raw);
@@ -2815,6 +2856,8 @@ button.accent {
         nameBytes,
         flags,
         method,
+        dosTime: orig?.rawDosTime ?? nowDosTime,
+        dosDate: orig?.rawDosDate ?? nowDosDate,
         crc,
         comp,
         uncompSize: raw.length,
@@ -2832,8 +2875,8 @@ button.accent {
       view.setUint16(pos + 4, 20, true);
       view.setUint16(pos + 6, e.flags, true);
       view.setUint16(pos + 8, e.method, true);
-      view.setUint16(pos + 10, dosTime, true);
-      view.setUint16(pos + 12, dosDate, true);
+      view.setUint16(pos + 10, e.dosTime, true);
+      view.setUint16(pos + 12, e.dosDate, true);
       view.setUint32(pos + 14, e.crc, true);
       view.setUint32(pos + 18, e.comp.length, true);
       view.setUint32(pos + 22, e.uncompSize, true);
@@ -2850,8 +2893,8 @@ button.accent {
       view.setUint16(pos + 6, 20, true);
       view.setUint16(pos + 8, e.flags, true);
       view.setUint16(pos + 10, e.method, true);
-      view.setUint16(pos + 12, dosTime, true);
-      view.setUint16(pos + 14, dosDate, true);
+      view.setUint16(pos + 12, e.dosTime, true);
+      view.setUint16(pos + 14, e.dosDate, true);
       view.setUint32(pos + 16, e.crc, true);
       view.setUint32(pos + 20, e.comp.length, true);
       view.setUint32(pos + 24, e.uncompSize, true);
@@ -10943,11 +10986,13 @@ ${xrefOffset}
     for (const d of diagnostics) {
       if (d.layer === "zip") {
         d.selectable = d.repaired && d.severity !== "info";
-        if (filter.enabledIds) {
-          d.repaired = d.selectable ? filter.enabledIds.has(d.id) : false;
-          if (!d.repaired && d.selectable && !d.fixApplied.startsWith("Skipped")) {
+        if (d.selectable) {
+          d.repaired = isRepairEnabled(filter, d.id, d.severity);
+          if (!d.repaired && !d.fixApplied.startsWith("Skipped")) {
             d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
           }
+        } else {
+          d.repaired = false;
         }
       }
     }
@@ -10957,7 +11002,7 @@ ${xrefOffset}
     }
     const opc = repairOpcPackage(entries, diagnostics, filter);
     const wml = repairWordprocessingML(opc, entries, diagnostics, filter);
-    return { diagnostics, entries, opc, wml };
+    return { diagnostics, entries, zipEntries, opc, wml };
   }
   async function diagnoseAndRepairDocx(inputBytes, filename = "document.docx", options = {}) {
     const mode = options.mode ?? "critical";
@@ -10968,75 +11013,137 @@ ${xrefOffset}
     const sameFilters = sameOptionalSet(docxIds, pdfIds);
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     const passA = await runCoreStages(inputBytes, docxFilter);
-    const { opc, wml, entries, diagnostics } = passA;
-    const passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
-    const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
-    const pdfResult = await generateNativePdf(model);
-    const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
-    if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
-      for (const fs of findAll(mainDoc, "fldSimple")) {
-        const instr = (getAttr(fs, "w:instr") ?? "").trim();
-        const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
-        if (m && pdfResult.bookmarkPages.has(m[1])) {
-          const pgStr = String(pdfResult.bookmarkPages.get(m[1]));
-          for (const t of findAll(fs, "t")) {
-            if (getTextContent(t).trim() !== pgStr) {
-              t.children = [makeText(pgStr)];
-              opc.dirtyParts.add(opc.mainDocumentPath);
-            }
-            break;
-          }
-        }
-      }
-      const stampPagerefsInContainer = (container) => {
-        let activePagerefTarget = null;
-        let inResult = false;
-        for (const ch of container.children) {
-          if (ch.kind !== "element")
-            continue;
-          const ln = localName(ch.name);
-          if (ln === "hyperlink") {
-            stampPagerefsInContainer(ch);
-            continue;
-          }
-          if (ln !== "r")
-            continue;
-          const fc = findAll(ch, "fldChar")[0];
-          if (fc) {
-            const ft = getAttr(fc, "w:fldCharType");
-            if (ft === "begin") {
-              activePagerefTarget = null;
-              inResult = false;
-            } else if (ft === "separate") {
-              inResult = true;
-            } else if (ft === "end") {
-              activePagerefTarget = null;
-              inResult = false;
-            }
-            continue;
-          }
-          if (!inResult) {
-            for (const it of findAll(ch, "instrText")) {
-              const m = /PAGEREF\s+"?([^\s"\\]+)"?/i.exec(getTextContent(it));
-              if (m)
-                activePagerefTarget = m[1];
-            }
-          } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
-            const tEl = findAll(ch, "t")[0];
-            if (tEl) {
-              const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget));
-              if (getTextContent(tEl).trim() !== pgStr) {
-                tEl.children = [makeText(pgStr)];
+    const { opc, wml, entries, zipEntries, diagnostics } = passA;
+    const reusePdf = options.reusePdfFrom;
+    let passB = passA;
+    let pdfBytes;
+    let renderedHtml;
+    let standaloneHtml;
+    let outline;
+    let pageCount;
+    let paragraphCount;
+    let tableCount;
+    let footnoteCount;
+    let commentCount;
+    let pdfSummaryDiag;
+    if (reusePdf) {
+      pdfBytes = reusePdf.fixedPdfBytes;
+      renderedHtml = reusePdf.renderedHtml;
+      standaloneHtml = reusePdf.standaloneHtml;
+      outline = reusePdf.outline;
+      pageCount = reusePdf.stats.pageCount;
+      paragraphCount = reusePdf.stats.paragraphCount;
+      tableCount = reusePdf.stats.tableCount;
+      footnoteCount = reusePdf.stats.footnoteCount;
+      commentCount = reusePdf.stats.commentCount;
+      pdfSummaryDiag = reusePdf.diagnostics.find((d) => d.id === "PDF-001") ?? {
+        id: "PDF-001",
+        severity: "info",
+        layer: "pdf",
+        rule: "ISO 32000-1 (PDF 1.7)",
+        part: filename.replace(/\.docx$/i, "") + ".pdf",
+        message: `Generated native vector PDF (${pageCount} page(s)).`,
+        fixApplied: "Reused existing PDF build.",
+        repaired: true,
+        selectable: false,
+        appliedToDocx: false,
+        appliedToPdf: true
+      };
+    } else {
+      passB = sameFilters ? passA : await runCoreStages(inputBytes, pdfFilter);
+      const model = buildDocModel(passB.opc, passB.entries, passB.wml.bookmarks, passB.wml.headingAnchors, passB.wml.mediaInfo);
+      const pdfResult = await generateNativePdf(model);
+      pdfBytes = pdfResult.pdfBytes;
+      pageCount = pdfResult.pageCount;
+      paragraphCount = model.paragraphCount;
+      tableCount = model.tableCount;
+      footnoteCount = model.footnotes.length + model.endnotes.length;
+      commentCount = model.comments.length;
+      outline = model.outline;
+      const mainDoc = opc.xmlDocs.get(opc.mainDocumentPath);
+      if (mode === "full" && !docxIds && mainDoc && pdfResult.bookmarkPages.size > 0) {
+        for (const fs of findAll(mainDoc, "fldSimple")) {
+          const instr = (getAttr(fs, "w:instr") ?? "").trim();
+          const m = /^PAGEREF\s+"?([^\s"\\]+)"?/i.exec(instr);
+          if (m && pdfResult.bookmarkPages.has(m[1])) {
+            const pgStr = String(pdfResult.bookmarkPages.get(m[1]));
+            for (const t of findAll(fs, "t")) {
+              if (getTextContent(t).trim() !== pgStr) {
+                t.children = [makeText(pgStr)];
                 opc.dirtyParts.add(opc.mainDocumentPath);
               }
-              activePagerefTarget = null;
+              break;
             }
           }
         }
-      };
-      for (const p of findAll(mainDoc, "p")) {
-        stampPagerefsInContainer(p);
+        const stampPagerefsInContainer = (container) => {
+          let activePagerefTarget = null;
+          let inResult = false;
+          for (const ch of container.children) {
+            if (ch.kind !== "element")
+              continue;
+            const ln = localName(ch.name);
+            if (ln === "hyperlink") {
+              stampPagerefsInContainer(ch);
+              continue;
+            }
+            if (ln !== "r")
+              continue;
+            const fc = findAll(ch, "fldChar")[0];
+            if (fc) {
+              const ft = getAttr(fc, "w:fldCharType");
+              if (ft === "begin") {
+                activePagerefTarget = null;
+                inResult = false;
+              } else if (ft === "separate") {
+                inResult = true;
+              } else if (ft === "end") {
+                activePagerefTarget = null;
+                inResult = false;
+              }
+              continue;
+            }
+            if (!inResult) {
+              for (const it of findAll(ch, "instrText")) {
+                const m = /PAGEREF\s+"?([^\s"\\]+)"?/i.exec(getTextContent(it));
+                if (m)
+                  activePagerefTarget = m[1];
+              }
+            } else if (activePagerefTarget && pdfResult.bookmarkPages.has(activePagerefTarget)) {
+              const tEl = findAll(ch, "t")[0];
+              if (tEl) {
+                const pgStr = String(pdfResult.bookmarkPages.get(activePagerefTarget));
+                if (getTextContent(tEl).trim() !== pgStr) {
+                  tEl.children = [makeText(pgStr)];
+                  opc.dirtyParts.add(opc.mainDocumentPath);
+                }
+                activePagerefTarget = null;
+              }
+            }
+          }
+        };
+        for (const p of findAll(mainDoc, "p")) {
+          stampPagerefsInContainer(p);
+        }
       }
+      renderedHtml = renderDocModelToHtml(model, {
+        bookmarkPages: pdfResult.bookmarkPages,
+        totalPages: pdfResult.pageCount
+      });
+      standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
+      pdfSummaryDiag = {
+        id: "PDF-001",
+        severity: "info",
+        layer: "pdf",
+        rule: "ISO 32000-1 (PDF 1.7)",
+        part: filename.replace(/\.docx$/i, "") + ".pdf",
+        message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
+        fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
+        repaired: true,
+        selectable: false,
+        appliedToDocx: false,
+        appliedToPdf: true
+      };
     }
     const zeroDocxRepairs = docxIds !== undefined && docxIds.size === 0;
     const repairedXml = new Map;
@@ -11077,10 +11184,13 @@ ${xrefOffset}
     }
     const modifiedDocxParts = zeroDocxRepairs ? [] : Array.from(opc.dirtyParts).sort();
     const anyZipApplied = zeroDocxRepairs ? false : diagnostics.some((d) => d.layer === "zip" && d.repaired);
-    const fixedDocxBytes = zeroDocxRepairs || modifiedDocxParts.length === 0 && !anyZipApplied ? new Uint8Array(inputBytes) : await buildCanonicalZip(finalEntries);
+    const fixedDocxBytes = zeroDocxRepairs || modifiedDocxParts.length === 0 && !anyZipApplied ? new Uint8Array(inputBytes) : await buildCanonicalZip(finalEntries, zipEntries, opc.dirtyParts);
     const pdfDiagById = new Map;
-    for (const d of passB.diagnostics)
-      pdfDiagById.set(d.id, d);
+    const reusedPdfSet = reusePdf ? new Set(reusePdf.appliedPdfIds) : null;
+    if (!reusePdf) {
+      for (const d of passB.diagnostics)
+        pdfDiagById.set(d.id, d);
+    }
     const appliedDocxIds = [];
     const appliedPdfIds = [];
     for (const d of diagnostics) {
@@ -11096,30 +11206,13 @@ ${xrefOffset}
       } else {
         d.appliedToDocx = d.repaired && d.severity !== "info";
       }
-      d.appliedToPdf = (dPdf ? dPdf.repaired : d.repaired) && d.severity !== "info";
+      d.appliedToPdf = reusedPdfSet ? reusedPdfSet.has(d.id) : (dPdf ? dPdf.repaired : d.repaired) && d.severity !== "info";
       if (d.appliedToDocx)
         appliedDocxIds.push(d.id);
       if (d.appliedToPdf)
         appliedPdfIds.push(d.id);
     }
-    const renderedHtml = renderDocModelToHtml(model, {
-      bookmarkPages: pdfResult.bookmarkPages,
-      totalPages: pdfResult.pageCount
-    });
-    const standaloneHtml = buildStandaloneDocumentHtml(model.metadata.title || filename, renderedHtml);
-    diagnostics.push({
-      id: "PDF-001",
-      severity: "info",
-      layer: "pdf",
-      rule: "ISO 32000-1 (PDF 1.7)",
-      part: filename.replace(/\.docx$/i, "") + ".pdf",
-      message: `Generated native vector PDF (${pdfResult.pageCount} page(s), ${pdfResult.externalLinkCount} external URI link(s), ${pdfResult.internalLinkCount} internal GoTo cross-ref link(s), ${pdfResult.outlineCount} PDF outline bookmark(s)).`,
-      fixApplied: "Built selectable text streams, live /Annot /Link dictionaries, and /Outlines tree.",
-      repaired: true,
-      selectable: false,
-      appliedToDocx: false,
-      appliedToPdf: true
-    });
+    diagnostics.push(pdfSummaryDiag);
     const bySeverity = { critical: 0, error: 0, warning: 0, info: 0 };
     let repairedCount = 0;
     let unrepairedCount = 0;
@@ -11144,18 +11237,18 @@ ${xrefOffset}
     const stats = {
       originalBytes: inputBytes.length,
       repairedDocxBytes: fixedDocxBytes.length,
-      repairedPdfBytes: pdfResult.pdfBytes.length,
+      repairedPdfBytes: pdfBytes.length,
       entryCount: finalEntries.size,
       xmlPartCount,
       mediaCount,
-      paragraphCount: model.paragraphCount,
-      tableCount: model.tableCount,
+      paragraphCount,
+      tableCount,
       bookmarkCount: wml.bookmarks.length,
       hyperlinkCount: wml.hyperlinks.length,
       crossRefCount: wml.crossRefs.length,
-      footnoteCount: model.footnotes.length + model.endnotes.length,
-      commentCount: model.comments.length,
-      pageCount: pdfResult.pageCount,
+      footnoteCount,
+      commentCount,
+      pageCount,
       diagnosticsBySeverity: bySeverity,
       repairedCount,
       unrepairedCount,
@@ -11173,14 +11266,14 @@ ${xrefOffset}
       crossRefs: wml.crossRefs,
       stats,
       fixedDocxBytes,
-      fixedPdfBytes: pdfResult.pdfBytes,
+      fixedPdfBytes: pdfBytes,
       renderedHtml,
       standaloneHtml,
       packageEntries: finalEntries,
       originalXml: opc.originalXml,
       repairedXml,
       rels: opc.rels,
-      outline: model.outline
+      outline
     };
   }
 
@@ -11464,6 +11557,19 @@ ${xrefOffset}
   }
 
   // src/main.ts
+  var APP_VERSION = "1.5.2";
+  var activeRunSeq = 0;
+  function sameSet(a, b) {
+    if (a.size !== b.size)
+      return false;
+    for (const x of a)
+      if (!b.has(x))
+        return false;
+    return true;
+  }
+  function fmtExactBytes(n) {
+    return `${n.toLocaleString("en-US")} B`;
+  }
   var state = {
     result: null,
     lastBytes: null,
@@ -11528,6 +11634,7 @@ $2$3`);
     return filename.replace(/\.docx$/i, "") || "document";
   }
   async function processBytes(bytes, filename, options) {
+    const runSeq = ++activeRunSeq;
     const mode = options?.mode ?? state.repairMode;
     state.repairMode = mode;
     state.lastBytes = bytes;
@@ -11541,32 +11648,79 @@ $2$3`);
       const res = await diagnoseAndRepairDocx(bytes, filename, {
         mode,
         docxRepairIds: options?.docxRepairIds,
-        pdfRepairIds: options?.pdfRepairIds
+        pdfRepairIds: options?.pdfRepairIds,
+        reusePdfFrom: options?.reusePdfFrom
       });
+      if (runSeq !== activeRunSeq)
+        return res;
       state.result = res;
       state.selectedDocxIds = new Set(res.appliedDocxIds);
       state.selectedPdfIds = new Set(res.appliedPdfIds);
       state.selectedPart = res.repairedXml.has("word/document.xml") ? "word/document.xml" : Array.from(res.repairedXml.keys())[0] ?? "[Content_Types].xml";
       return res;
     } catch (err) {
-      state.error = err instanceof Error ? err.message : String(err);
+      if (runSeq === activeRunSeq) {
+        state.error = err instanceof Error ? err.message : String(err);
+      }
       throw err;
     } finally {
-      state.busy = false;
-      render();
+      if (runSeq === activeRunSeq) {
+        state.busy = false;
+        render();
+      }
     }
   }
   async function applyCustomSelection(nextDocxIds, nextPdfIds, toast) {
     if (!state.lastBytes || !state.lastFilename)
       return null;
+    const prevResult = state.result;
+    const prevPdfIds = state.selectedPdfIds;
+    const pdfUnchanged = prevResult !== null && sameSet(prevPdfIds, nextPdfIds);
     state.selectedDocxIds = new Set(nextDocxIds);
     state.selectedPdfIds = new Set(nextPdfIds);
     state.usingCustomSelection = true;
+    if (nextDocxIds.size === 0 && pdfUnchanged && prevResult) {
+      activeRunSeq++;
+      const origBytes = state.lastBytes;
+      const updatedDiags = prevResult.diagnostics.map((d) => {
+        if (d.layer === "pdf")
+          return d;
+        const skippedMsg = d.selectable !== false && d.severity !== "info" && !d.fixApplied.startsWith("Skipped") && !d.fixApplied.startsWith("Audit") ? `Skipped (unchecked) — would apply: ${d.fixApplied}` : d.fixApplied;
+        return {
+          ...d,
+          repaired: false,
+          appliedToDocx: false,
+          fixApplied: skippedMsg
+        };
+      });
+      const unchangedXml = new Map(prevResult.originalXml);
+      state.result = {
+        ...prevResult,
+        diagnostics: updatedDiags,
+        modifiedDocxParts: [],
+        appliedDocxIds: [],
+        fixedDocxBytes: origBytes,
+        repairedXml: unchangedXml,
+        stats: {
+          ...prevResult.stats,
+          repairedDocxBytes: origBytes.byteLength,
+          repairedCount: 0,
+          unrepairedCount: updatedDiags.filter((d) => d.layer !== "pdf").length
+        }
+      };
+      state.busy = false;
+      state.error = null;
+      render();
+      if (toast)
+        showToast(toast);
+      return state.result;
+    }
     try {
       const res = await processBytes(state.lastBytes, state.lastFilename, {
         mode: state.repairMode,
         docxRepairIds: state.selectedDocxIds,
-        pdfRepairIds: state.selectedPdfIds
+        pdfRepairIds: state.selectedPdfIds,
+        reusePdfFrom: pdfUnchanged && prevResult ? prevResult : undefined
       });
       if (toast)
         showToast(toast);
@@ -11579,7 +11733,12 @@ $2$3`);
   }
   async function openFile(file) {
     const buf = await file.arrayBuffer();
-    return processBytes(new Uint8Array(buf), file.name);
+    const bytes = new Uint8Array(buf);
+    return processBytes(bytes, file.name, {
+      mode: state.repairMode,
+      docxRepairIds: [],
+      pdfRepairIds: []
+    });
   }
   function jumpToAnchor(anchorName) {
     state.activeTab = "preview";
@@ -11595,19 +11754,21 @@ $2$3`);
   }
   function renderTopbar() {
     const r = state.result;
+    const isZeroMode = Boolean(r && state.usingCustomSelection && r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0);
     return `
   <header class="topbar">
     <div class="brand">
       <h1>docx-doctor</h1>
-      <span class="tag">Offline OOXML Forensics · Lossless Repair · HTML &amp; Vector PDF</span>
+      <span class="tag">v${APP_VERSION} · Offline OOXML Forensics · Surgical Repair · HTML &amp; Vector PDF</span>
     </div>
     <div class="actions">
       <div class="mode-switch" role="group" aria-label="Repair Mode">
-        <button data-mode="critical" data-active="${state.repairMode === "critical" ? "true" : "false"}" title="Fix ONLY critical Word-crashing errors (invalid URIs, unclosed fields, fatal XML/ZIP/table bugs); zero formatting edits">Critical Only (Safe)</button>
-        <button data-mode="full" data-active="${state.repairMode === "full" ? "true" : "false"}" title="Run full exhaustive repair including styling, table layout, figure scaling, and cross-reference rewriting">Full Repair</button>
+        <button data-mode="none" data-active="${isZeroMode ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Inspect only — apply 0 repairs so exported .docx is 100% byte-for-byte identical to your original file">0 Repairs (Original)</button>
+        <button data-mode="critical" data-active="${!isZeroMode && !state.usingCustomSelection && state.repairMode === "critical" ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Fix ONLY critical Word-crashing errors (invalid URIs, unclosed fields, fatal XML/ZIP/table bugs); zero formatting edits">Critical Only</button>
+        <button data-mode="full" data-active="${!isZeroMode && !state.usingCustomSelection && state.repairMode === "full" ? "true" : "false"}" ${state.busy ? "disabled" : ""} title="Run full exhaustive repair including styling, table layout, figure scaling, and cross-reference rewriting">Full Repair</button>
       </div>
       <input id="fileInput" type="file" accept=".docx,.zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document" style="display:none" />
-      <button id="btnOpen">Open .docx</button>
+      <button id="btnOpen" ${state.busy ? "disabled" : ""}>Open .docx</button>
       ${r ? `
         <button id="btnDlDocx" class="primary" ${state.busy ? "disabled" : ""}>${state.busy ? "Rebuilding .docx…" : r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0 ? `Export Original .docx (unmodified · ${fmtBytes(r.stats.repairedDocxBytes)})` : `Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})`}</button>
         <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""}>Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
@@ -11658,19 +11819,21 @@ $2$3`);
     const s = r.stats;
     const docxCount = r.appliedDocxIds.length;
     const pdfCount = r.appliedPdfIds.length;
-    const partsNote = r.modifiedDocxParts.length === 0 ? "0 .docx parts modified (100% original)" : `${r.modifiedDocxParts.length} .docx part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified`;
-    const modeLabel = state.usingCustomSelection ? "Custom Selection" : r.mode === "critical" ? "Critical-Only (Safe)" : "Full Repair";
+    const isExactOriginal = docxCount === 0 && r.modifiedDocxParts.length === 0 && r.fixedDocxBytes.byteLength === s.originalBytes;
+    const exactByteInfo = isExactOriginal ? `Exact Original: ${fmtExactBytes(s.originalBytes)} (0 B changed)` : `${fmtExactBytes(s.originalBytes)} → ${fmtExactBytes(s.repairedDocxBytes)} (${r.modifiedDocxParts.length} part${r.modifiedDocxParts.length === 1 ? "" : "s"} modified)`;
+    const modeLabel = isExactOriginal ? "0 Repairs (Original)" : state.usingCustomSelection ? "Custom Selection" : r.mode === "critical" ? "Critical-Only" : "Full Repair";
     return `
   <section class="summary-bar">
     <div class="file-meta">
       <span class="file-name">${esc(r.filename)}</span>
-      <span class="pill ${r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
-      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} (${partsNote})</span>
+      <span class="pill ${isExactOriginal || r.mode === "critical" || state.usingCustomSelection ? "pill-info" : "pill-neutral"}">${modeLabel}</span>
+      <span class="pill pill-ok" title="${esc(r.modifiedDocxParts.join(", ") || "All parts 100% byte-for-byte original")}">.docx: ${docxCount} fix${docxCount === 1 ? "" : "es"} · ${exactByteInfo}</span>
       <span class="pill pill-info">.pdf: ${pdfCount} fix${pdfCount === 1 ? "" : "es"}</span>
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
       ${state.error ? `<span class="pill pill-crit">Error: ${esc(state.error)}</span>` : ""}
+      ${isExactOriginal && s.diagnosticsBySeverity.critical > 0 ? `<button type="button" class="btn-mini" id="btnApplyCritQuick" ${state.busy ? "disabled" : ""}>Apply ${s.diagnosticsBySeverity.critical} Critical Fix${s.diagnosticsBySeverity.critical === 1 ? "" : "es"}</button>` : ""}
       <button type="button" class="btn-mini" id="btnPickRepairs">Pick &amp; Choose Repairs</button>
     </div>
     <span class="elapsed-meta">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.elapsedMs} ms</span>
@@ -11732,22 +11895,23 @@ $2$3`);
     });
     const sevBtn = (s, label) => `<button data-active="${state.filterSeverity === s ? "true" : "false"}" data-fsev="${s}">${label}</button>`;
     const layBtn = (l, label) => `<button data-active="${state.filterLayer === l ? "true" : "false"}" data-flay="${l}">${label}</button>`;
-    const modPartsLabel = r.modifiedDocxParts.length === 0 ? "0 parts modified — exported .docx is 100% byte-for-byte original" : `Exported .docx modifies only: ${r.modifiedDocxParts.join(", ")} (all other parts copied byte-for-byte)`;
+    const modPartsLabel = r.modifiedDocxParts.length === 0 ? `0 parts modified — exported .docx is 100% byte-for-byte original (${fmtExactBytes(r.stats.originalBytes)} · CRC 0x${crc32(r.fixedDocxBytes).toString(16).toUpperCase().padStart(8, "0")})` : `Exported .docx surgically modifies ONLY: ${r.modifiedDocxParts.join(", ")} (all untouched ZIP streams copied verbatim)`;
+    const dis = state.busy ? "disabled" : "";
     return `
   <div class="panel-container">
     <div class="selection-bar">
       <div class="selection-group">
         <span class="filter-label">Apply to .docx (${r.appliedDocxIds.length}):</span>
-        <button type="button" class="btn-mini" data-preset="docx-none">None (0)</button>
-        <button type="button" class="btn-mini" data-preset="docx-critical">Critical Only</button>
-        <button type="button" class="btn-mini" data-preset="docx-all">All</button>
+        <button type="button" class="btn-mini" data-preset="docx-none" ${dis}>None (0)</button>
+        <button type="button" class="btn-mini" data-preset="docx-critical" ${dis}>Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="docx-all" ${dis}>All</button>
       </div>
       <div class="selection-group">
         <span class="filter-label">Apply to .pdf (${r.appliedPdfIds.length}):</span>
-        <button type="button" class="btn-mini" data-preset="pdf-sync">Match .docx</button>
-        <button type="button" class="btn-mini" data-preset="pdf-none">None (0)</button>
-        <button type="button" class="btn-mini" data-preset="pdf-critical">Critical Only</button>
-        <button type="button" class="btn-mini" data-preset="pdf-all">All</button>
+        <button type="button" class="btn-mini" data-preset="pdf-sync" ${dis}>Match .docx</button>
+        <button type="button" class="btn-mini" data-preset="pdf-none" ${dis}>None (0)</button>
+        <button type="button" class="btn-mini" data-preset="pdf-critical" ${dis}>Critical Only</button>
+        <button type="button" class="btn-mini" data-preset="pdf-all" ${dis}>All</button>
       </div>
       <div class="selection-parts mono">${esc(modPartsLabel)}</div>
     </div>
@@ -11788,10 +11952,10 @@ $2$3`);
       return `
           <tr class="${!inDocx && !inPdf && canToggle ? "diag-row-skipped" : ""}">
             <td class="col-check">
-              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .docx" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
+              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-docx="${esc(d.id)}" ${inDocx ? "checked" : ""} ${dis} aria-label="Apply ${esc(d.id)} to .docx" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
             </td>
             <td class="col-check">
-              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} aria-label="Apply ${esc(d.id)} to .pdf" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
+              ${canToggle ? `<input type="checkbox" class="repair-chk" data-toggle-pdf="${esc(d.id)}" ${inPdf ? "checked" : ""} ${dis} aria-label="Apply ${esc(d.id)} to .pdf" />` : `<span class="mono" style="color:var(--muted)">—</span>`}
             </td>
             <td class="mono" style="white-space:nowrap">${esc(d.id)}</td>
             <td>${severityPill(d.severity)}</td>
@@ -11948,6 +12112,12 @@ $2$3`);
       state.activeTab = "diagnostics";
       render();
     });
+    document.getElementById("btnApplyCritQuick")?.addEventListener("click", async () => {
+      if (!state.result || state.busy)
+        return;
+      const critIds = new Set(state.result.diagnostics.filter((d) => d.selectable !== false && d.layer !== "pdf" && d.severity === "critical").map((d) => d.id));
+      await applyCustomSelection(critIds, critIds, `Applied ${critIds.size} critical fix(es)`);
+    });
     document.querySelectorAll("[data-toggle-docx]").forEach((chk) => {
       chk.addEventListener("change", async () => {
         const id = chk.dataset.toggleDocx;
@@ -11996,14 +12166,25 @@ $2$3`);
     });
     document.querySelectorAll("[data-mode]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const nextMode = btn.dataset.mode;
+        if (state.busy)
+          return;
+        const target = btn.dataset.mode;
+        if (target === "none") {
+          if (state.lastBytes && state.lastFilename) {
+            await applyCustomSelection(new Set, state.selectedPdfIds, "0 repairs selected — exact original .docx bytes");
+          } else {
+            render();
+          }
+          return;
+        }
+        const nextMode = target;
         if (nextMode === state.repairMode && !state.usingCustomSelection)
           return;
         state.repairMode = nextMode;
         state.usingCustomSelection = false;
         if (state.lastBytes && state.lastFilename) {
           await processBytes(state.lastBytes, state.lastFilename, { mode: nextMode });
-          showToast(nextMode === "critical" ? "Switched to Critical-Only (Safe) mode" : "Switched to Full Repair mode");
+          showToast(nextMode === "critical" ? "Switched to Critical-Only mode" : "Switched to Full Repair mode");
         } else {
           render();
         }
@@ -12061,10 +12242,13 @@ $2$3`);
     if (!r)
       return;
     document.getElementById("btnDlDocx")?.addEventListener("click", () => {
-      const isUnmodified = r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0;
-      const outName = `${baseNameNoExt(r.filename)}-fixed.docx`;
-      downloadBlob(r.fixedDocxBytes, outName, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-      showToast(isUnmodified ? `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · 100% original bytes, 0 modifications)` : `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · ${r.modifiedDocxParts.length} part(s) modified)`);
+      if (state.busy)
+        return;
+      const isUnmodified = state.selectedDocxIds.size === 0 || r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0;
+      const bytesToExport = isUnmodified && state.lastBytes ? state.lastBytes : r.fixedDocxBytes;
+      const outName = isUnmodified ? `${baseNameNoExt(r.filename)}-original.docx` : `${baseNameNoExt(r.filename)}-fixed.docx`;
+      downloadBlob(bytesToExport, outName, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      showToast(isUnmodified ? `Exported ${outName} (${fmtExactBytes(bytesToExport.byteLength)} · 100% exact original bytes, 0 modifications)` : `Exported ${outName} (${fmtExactBytes(bytesToExport.byteLength)} · ${r.modifiedDocxParts.length} part(s) surgically modified)`);
     });
     document.getElementById("btnDlPdf")?.addEventListener("click", () => {
       const outName = `${baseNameNoExt(r.filename)}-fixed.pdf`;
@@ -12079,8 +12263,12 @@ $2$3`);
     document.getElementById("btnDlReport")?.addEventListener("click", () => {
       const outName = `${baseNameNoExt(r.filename)}-report.json`;
       const report = {
+        version: APP_VERSION,
         filename: r.filename,
         stats: r.stats,
+        modifiedDocxParts: r.modifiedDocxParts,
+        appliedDocxIds: r.appliedDocxIds,
+        appliedPdfIds: r.appliedPdfIds,
         diagnostics: r.diagnostics,
         bookmarks: r.bookmarks,
         hyperlinks: r.hyperlinks,
