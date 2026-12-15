@@ -968,6 +968,97 @@ async def main():
                 diag_shot_path.write_bytes(base64.b64decode(shot_diag["data"]))
                 print(f"  [OK] Captured Diagnostics pick-and-choose screenshot -> {diag_shot_path}")
 
+                # Case 8: Real Chrome UI Click 'None (0)' & Single-Fix Pick-and-Choose Byte-for-Byte Guarantee!
+                print("\n--- Case 8: Real Chrome UI None (0) Byte-for-Byte Passthrough & Single-Fix Isolation ---")
+                bad_b64 = base64.b64encode(bad_bytes).decode("ascii")
+                await cdp.eval_js(
+                    f"""
+                    (async () => {{
+                      const bin = atob({json.dumps(bad_b64)});
+                      const arr = new Uint8Array(bin.length);
+                      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                      await window.docxDoctor.diagnoseAndRepair(arr, "ui-none-test.docx", {{ mode: "full" }});
+                      document.querySelector('[data-tab="diagnostics"]')?.click();
+                    }})()
+                    """,
+                )
+                await asyncio.sleep(0.2)
+                # Click the real 'None (0)' button in the DOM!
+                none_ui = await cdp.eval_js(
+                    """
+                    (async () => {
+                      const btn = document.querySelector('[data-preset="docx-none"]');
+                      if (!btn) throw new Error("Missing docx-none preset button");
+                      btn.click();
+                      // Wait for async rebuild to finish
+                      for (let i = 0; i < 60; i++) {
+                        await new Promise(r => setTimeout(r, 50));
+                        const dlBtn = document.getElementById("btnDlDocx");
+                        const res = window.docxDoctor.getResult();
+                        if (dlBtn && !dlBtn.disabled && res && res.appliedDocxIds.length === 0) break;
+                      }
+                      const res = window.docxDoctor.getResult();
+                      let bin = "";
+                      for (let i = 0; i < res.fixedDocxBytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...res.fixedDocxBytes.subarray(i, i + 0x8000));
+                      }
+                      return {
+                        appliedDocxIds: res.appliedDocxIds,
+                        modifiedDocxParts: res.modifiedDocxParts,
+                        btnText: document.getElementById("btnDlDocx")?.textContent ?? "",
+                        docxB64: btoa(bin),
+                      };
+                    })()
+                    """,
+                )
+                none_out_bytes = base64.b64decode(none_ui["docxB64"])
+                assert none_ui["appliedDocxIds"] == [], f"Expected 0 appliedDocxIds on None(0), got {none_ui['appliedDocxIds']}"
+                assert none_ui["modifiedDocxParts"] == [], f"Expected 0 modifiedDocxParts on None(0), got {none_ui['modifiedDocxParts']}"
+                assert "unmodified" in none_ui["btnText"].lower(), f"Expected 'unmodified' in export button text, got {none_ui['btnText']}"
+                assert none_out_bytes == bad_bytes, (
+                    f"None (0) modified bytes! orig={len(bad_bytes)} bytes, out={len(none_out_bytes)} bytes"
+                )
+                print(f"  [OK] Real Chrome UI 'None (0)' returned 100% IDENTICAL original bytes ({len(none_out_bytes)} B, 0 bytes modified)!")
+
+                # Now check ONLY a single OPC external-URI checkbox in Chrome UI and confirm ONLY .rels changed!
+                one_ui = await cdp.eval_js(
+                    """
+                    (async () => {
+                      const res0 = window.docxDoctor.getResult();
+                      const uriDiag = res0.diagnostics.find(d => d.part === "word/_rels/document.xml.rels" && /URI|TargetMode/i.test(d.message));
+                      if (!uriDiag) throw new Error("No URI diagnostic found");
+                      const chk = document.querySelector(`[data-toggle-docx="${uriDiag.id}"]`);
+                      if (!chk) throw new Error("Checkbox not found for " + uriDiag.id);
+                      chk.click();
+                      for (let i = 0; i < 60; i++) {
+                        await new Promise(r => setTimeout(r, 50));
+                        const dlBtn = document.getElementById("btnDlDocx");
+                        const res = window.docxDoctor.getResult();
+                        if (dlBtn && !dlBtn.disabled && res && res.appliedDocxIds.includes(uriDiag.id)) break;
+                      }
+                      const res = window.docxDoctor.getResult();
+                      let bin = "";
+                      for (let i = 0; i < res.fixedDocxBytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...res.fixedDocxBytes.subarray(i, i + 0x8000));
+                      }
+                      return {
+                        targetId: uriDiag.id,
+                        appliedDocxIds: res.appliedDocxIds,
+                        modifiedDocxParts: res.modifiedDocxParts,
+                        docxB64: btoa(bin),
+                      };
+                    })()
+                    """,
+                )
+                assert one_ui["appliedDocxIds"] == [one_ui["targetId"]], f"Expected only {one_ui['targetId']}, got {one_ui['appliedDocxIds']}"
+                assert one_ui["modifiedDocxParts"] == ["word/_rels/document.xml.rels"], f"Expected only rels modified, got {one_ui['modifiedDocxParts']}"
+                d8 = out_dir / "single-fix-isolated.docx"
+                d8.write_bytes(base64.b64decode(one_ui["docxB64"]))
+                with zipfile.ZipFile(io.BytesIO(bad_bytes), "r") as zin8, zipfile.ZipFile(d8, "r") as zout8:
+                    assert zin8.read("word/document.xml") == zout8.read("word/document.xml"), "Single rels fix mutated word/document.xml!"
+                    assert zin8.read("word/styles.xml") == zout8.read("word/styles.xml"), "Single rels fix mutated word/styles.xml!"
+                print(f"  [OK] Real Chrome UI single-fix ({one_ui['targetId']}) modified ONLY word/_rels/document.xml.rels; word/document.xml & styles.xml 100% byte-for-byte original!")
+
                 # Render PDF pages (Case 5 + Case 6) to PNG via pypdfium2 for visual inspection!
                 try:
                     import pypdfium2 as pdfium

@@ -478,12 +478,12 @@ export function repairOpcPackage(
       for (let di = beforeDiagLen; di < diagnostics.length; di++) {
         const d = diagnostics[di];
         if (d.layer === "xml" && d.part === partName) {
-          const applyXml = isRepairEnabled(filter, d.id, d.severity);
-          d.repaired = applyXml;
           d.selectable = d.severity !== "info";
-          if (!applyXml) {
+          const applyXml = d.severity !== "info" && isRepairEnabled(filter, d.id, d.severity);
+          d.repaired = applyXml;
+          if (!applyXml && d.selectable) {
             d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
-          } else {
+          } else if (applyXml) {
             anyXmlApplied = true;
           }
         }
@@ -522,12 +522,16 @@ export function repairOpcPackage(
       if (alt) {
         mainDocumentPath = alt;
       } else {
+        const apply = canApply("critical");
         pushDiag(
           "critical",
           "ECMA-376 Part 1 §11.3.10",
           "word/document.xml",
           "Main document part 'word/document.xml' is missing from package.",
           "Synthesized minimal valid word/document.xml skeleton.",
+          undefined,
+          undefined,
+          { repaired: apply },
         );
         const docRoot = makeElement(
           "w:document",
@@ -538,9 +542,11 @@ export function repairOpcPackage(
           [makeElement("w:body", {}, [makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:t", {}, [])])])])],
         );
         xmlDocs.set("word/document.xml", docRoot);
-        dirtyParts.add("word/document.xml");
-        entries.set("word/document.xml", encodeUtf8(serializeXml(docRoot)));
-        lowerToActual.set("word/document.xml", "word/document.xml");
+        if (apply) {
+          dirtyParts.add("word/document.xml");
+          entries.set("word/document.xml", encodeUtf8(serializeXml(docRoot)));
+          lowerToActual.set("word/document.xml", "word/document.xml");
+        }
       }
     }
   }
@@ -548,14 +554,18 @@ export function repairOpcPackage(
   // 3. Parse and validate all existing .rels files
   const allRelsPaths = Array.from(entries.keys()).filter((k) => k.toLowerCase().endsWith(".rels"));
   if (!allRelsPaths.includes("_rels/.rels")) {
+    const apply = canApply("critical");
     allRelsPaths.unshift("_rels/.rels");
-    dirtyParts.add("_rels/.rels");
+    if (apply) dirtyParts.add("_rels/.rels");
     pushDiag(
       "critical",
       "ECMA-376 Part 2 §9.3",
       "_rels/.rels",
       "Package root relationships part '_rels/.rels' is missing.",
       "Synthesized '_rels/.rels' pointing to main document part.",
+      undefined,
+      undefined,
+      { repaired: apply },
     );
   }
   const docRelsPath = relsPathForPart(mainDocumentPath);
@@ -583,7 +593,7 @@ export function repairOpcPackage(
     const renamedMap = new Map<string, string>();
     removedRelIds.set(rPath, removedSet);
     renamedRelIds.set(rPath, renamedMap);
-    let relsMutated = !doc;
+    let relsMutated = false;
 
     if (doc) {
       const relEls = childElements(doc, "Relationship");
@@ -775,16 +785,22 @@ export function repairOpcPackage(
   const rootRels = rels.get("_rels/.rels")!;
   let officeRel = rootRels.find((r) => r.type === REL_TYPES.officeDocument || r.type === REL_TYPES.officeDocumentStrict || /\/relationships\/officeDocument$/i.test(r.type));
   if (!officeRel) {
+    const apply = canApply("critical");
     const id = nextRelId(rootRels);
-    officeRel = { id, type: REL_TYPES.officeDocument, target: mainDocumentPath };
-    rootRels.push(officeRel);
-    dirtyParts.add("_rels/.rels");
+    if (apply) {
+      officeRel = { id, type: REL_TYPES.officeDocument, target: mainDocumentPath };
+      rootRels.push(officeRel);
+      dirtyParts.add("_rels/.rels");
+    }
     pushDiag(
       "critical",
       "ECMA-376 Part 1 §11.3.10",
       "_rels/.rels",
       "Root relationships missing 'officeDocument' relationship to main document part.",
       `Added Relationship ${id} -> '${mainDocumentPath}'.`,
+      undefined,
+      undefined,
+      { repaired: apply },
     );
   } else {
     mainDocumentPath = safeDecodeOpcPath(resolveOpcTarget("_rels/.rels", officeRel.target));
@@ -851,14 +867,19 @@ export function repairOpcPackage(
     overrides: new Map<string, string>(),
   };
   const ctDoc = xmlDocs.get("[Content_Types].xml");
-  let ctMutated = !ctDoc;
+  let ctMutated = false;
   if (!ctDoc) {
+    const apply = canApply("critical");
+    if (apply) ctMutated = true;
     pushDiag(
       "critical",
       "ECMA-376 Part 2 §10.1.2",
       "[Content_Types].xml",
       "Required '[Content_Types].xml' part is missing or unrecoverable.",
       "Synthesized complete '[Content_Types].xml' from package contents.",
+      undefined,
+      undefined,
+      { repaired: apply },
     );
   } else {
     for (const el of childElements(ctDoc, "Default")) {
@@ -871,10 +892,24 @@ export function repairOpcPackage(
       const mime = (el.attrs.get("ContentType") ?? "").trim();
       if (pn && mime) {
         if (!pn.startsWith("/")) {
-          pn = "/" + pn;
-          ctMutated = true;
+          const applyLead = canApply("warning");
+          const fixedPn = "/" + pn;
+          pushDiag(
+            "warning",
+            "ECMA-376 Part 2 §10.1.2.3",
+            "[Content_Types].xml",
+            `Override PartName "${pn}" is missing leading '/'.`,
+            `Normalized PartName to "${fixedPn}".`,
+            undefined,
+            undefined,
+            { repaired: applyLead },
+          );
+          if (applyLead) {
+            pn = fixedPn;
+            ctMutated = true;
+          }
         }
-        const relPath = pn.slice(1);
+        const relPath = pn.startsWith("/") ? pn.slice(1) : pn;
         const decodedRelPath = safeDecodeOpcPath(relPath);
         if (
           !entries.has(relPath) &&
@@ -915,7 +950,7 @@ export function repairOpcPackage(
   }
   for (const ext of requiredExts) {
     if (!ct.defaults.has(ext)) {
-      const apply = !ctDoc || canApply("critical");
+      const apply = (!ctDoc && ctMutated) || canApply("critical");
       const mime = DEFAULT_EXT_MIME[ext] ?? "application/octet-stream";
       if (apply) {
         ct.defaults.set(ext, mime);
@@ -952,7 +987,7 @@ export function repairOpcPackage(
           /^word\/document\.xml$/i.test(name) && existing !== undefined && VALID_DOC_MAIN_MIMES.has(existing);
         if (existing !== spec.contentType && !isAllowedDocVariant) {
           const sev: Severity = existing ? "warning" : "critical";
-          const apply = !ctDoc || canApply(sev);
+          const apply = (!ctDoc && ctMutated) || canApply(sev);
           if (apply) {
             ctMutated = true;
             ct.overrides.set(pn, spec.contentType);

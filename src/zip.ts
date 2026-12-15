@@ -304,7 +304,14 @@ async function streamTransform(data: Uint8Array, stream: TransformStream<BufferS
 
   const writePromise = (async () => {
     try {
-      await writer.write(data as unknown as BufferSource);
+      const CHUNK = 262144; // 256 KB chunks avoid browser transform-stream backpressure spikes on multi-MB entries
+      if (data.length <= CHUNK) {
+        await writer.write(data as unknown as BufferSource);
+      } else {
+        for (let off = 0; off < data.length; off += CHUNK) {
+          await writer.write(data.subarray(off, Math.min(data.length, off + CHUNK)) as unknown as BufferSource);
+        }
+      }
       await writer.close();
     } catch {
       // Errors surfaced by reader
@@ -797,10 +804,15 @@ export async function parseAndSalvageZip(
   for (let r = 0; r < cdRanges.length; r++) {
     cdCoveredBytes += cdRanges[r][1] - cdRanges[r][0];
   }
+  const cdAndEocdOverhead =
+    eocdOff >= 0
+      ? (rawBytes.length - eocdOff) + readU32(view, eocdOff + 12) + candidates.length * 24
+      : 0;
+  const unindexedBytes = rawBytes.length - baseOffset - cdCoveredBytes - cdAndEocdOverhead;
   const hasUnindexedGap =
     !cdValid ||
     !cdComplete ||
-    (eocdOff >= 0 && cdRanges.length > 0 && rawBytes.length - baseOffset - cdCoveredBytes > 65536);
+    (eocdOff >= 0 && cdRanges.length > 0 && unindexedBytes > 65536);
 
   if (hasUnindexedGap) {
     const carved = carveLocalFileHeaders(rawBytes, view);
@@ -859,8 +871,11 @@ export async function parseAndSalvageZip(
     const lfhExtraLen = readU16(view, cand.lfhOffset + 28);
     const dataStart = cand.lfhOffset + 30 + lfhNameLen + lfhExtraLen;
 
-    const method = cand.method || lfhMethod;
-    let compSize = cand.compressedSize || lfhCompSize;
+    const method = cand.source === "central-directory" ? cand.method : lfhMethod;
+    let compSize =
+      cand.source === "central-directory"
+        ? (cand.compressedSize > 0 || cand.uncompressedSize === 0 ? cand.compressedSize : lfhCompSize)
+        : (cand.compressedSize || lfhCompSize);
 
     // Cross-check CD vs LFH filename mismatch
     const lfhName = decodeUtf8(rawBytes.subarray(cand.lfhOffset + 30, cand.lfhOffset + 30 + lfhNameLen));
@@ -986,7 +1001,9 @@ export async function parseAndSalvageZip(
 // Canonical PKZIP Writer (ECMA-376 Part 2 / APPNOTE Compliant)
 // ============================================================================
 
-const ALREADY_COMPRESSED_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".mp4", ".mp3"]);
+const ALREADY_COMPRESSED_EXTS = new Set([
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".zip", ".gz", ".pdf", ".docx", ".xlsx", ".pptx", ".mp4", ".mp3", ".woff2",
+]);
 
 function isAlreadyCompressed(name: string): boolean {
   const dot = name.lastIndexOf(".");

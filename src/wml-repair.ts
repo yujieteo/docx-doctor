@@ -197,7 +197,7 @@ export function repairWordprocessingML(
     repaired = true,
     ctx?: DiagContext,
   ) => {
-    if (repaired && (part.toLowerCase().endsWith(".xml") || part.toLowerCase().endsWith(".rels"))) {
+    if (repaired && severity !== "info" && (part.toLowerCase().endsWith(".xml") || part.toLowerCase().endsWith(".rels"))) {
       opc.dirtyParts.add(part);
     }
     const prefix = layer === "wml" ? "WML" : layer === "crossref" ? "XREF" : "MED";
@@ -276,8 +276,9 @@ export function repairWordprocessingML(
       if (c.kind !== "element") continue;
       const v = getAttr(c, "w:val");
       if (v && v.toLowerCase() === "solid") {
-        c.attrs.set("w:val", "single");
-        pushDiag("error", "wml", "ECMA-376 §17.18.2 (ST_Border)", part, `Border <${c.name} w:val="solid"/> uses invalid CSS enum 'solid'.`, 'Normalized border w:val to "single".');
+        const apply = canApply("wml", "error");
+        if (apply) c.attrs.set("w:val", "single");
+        pushDiag("error", "wml", "ECMA-376 §17.18.2 (ST_Border)", part, `Border <${c.name} w:val="solid"/> uses invalid CSS enum 'solid'.`, 'Normalized border w:val to "single".', undefined, undefined, apply);
       }
     }
   };
@@ -288,15 +289,18 @@ export function repairWordprocessingML(
     if (fill) {
       const norm = sanitizeColorHex(fill);
       if (!norm) {
-        shd.attrs.set("w:fill", "auto");
-        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Invalid shading color '${fill}'.`, 'Normalized w:fill to "auto".');
+        const apply = canApply("wml", "warning");
+        if (apply) shd.attrs.set("w:fill", "auto");
+        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Invalid shading color '${fill}'.`, 'Normalized w:fill to "auto".', undefined, undefined, apply);
       } else if (norm !== fill) {
-        shd.attrs.set("w:fill", norm);
-        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Non-canonical shading color '${fill}'.`, `Normalized w:fill to '${norm}'.`);
+        const apply = canApply("wml", "warning");
+        if (apply) shd.attrs.set("w:fill", norm);
+        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31", part, `Non-canonical shading color '${fill}'.`, `Normalized w:fill to '${norm}'.`, undefined, undefined, apply);
       }
       if (!getAttr(shd, "w:val")) {
-        shd.attrs.set("w:val", "clear");
-        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31 (CT_Shd)", part, `<w:shd w:fill="${shd.attrs.get("w:fill")}"/> was missing required w:val attribute.`, 'Added w:val="clear".');
+        const apply = canApply("wml", "warning");
+        if (apply) shd.attrs.set("w:val", "clear");
+        pushDiag("warning", "wml", "ECMA-376 §17.3.1.31 (CT_Shd)", part, `<w:shd w:fill="${shd.attrs.get("w:fill")}"/> was missing required w:val attribute.`, 'Added w:val="clear".', undefined, undefined, apply);
       }
     }
   };
@@ -327,11 +331,14 @@ export function repairWordprocessingML(
       else rest.push(ch);
     }
     if (prs.length > 1) {
-      const merged = prs[0];
-      for (let i = 1; i < prs.length; i++) {
-        for (const c of prs[i].children) merged.children.push(c);
+      const apply = canApply("wml", "error");
+      if (apply) {
+        const merged = prs[0];
+        for (let i = 1; i < prs.length; i++) {
+          for (const c of prs[i].children) merged.children.push(c);
+        }
+        parent.children = [merged, ...rest];
       }
-      parent.children = [merged, ...rest];
       pushDiag(
         "error",
         "wml",
@@ -339,9 +346,13 @@ export function repairWordprocessingML(
         part,
         `Found ${prs.length} duplicate <w:${prName}> elements inside <${parent.name}>.`,
         `Merged duplicate <w:${prName}> elements into a single first-child container.`,
+        undefined,
+        undefined,
+        apply,
       );
     } else if (seenOtherElemBefore) {
-      parent.children = [prs[0], ...rest];
+      const apply = canApply("wml", "error");
+      if (apply) parent.children = [prs[0], ...rest];
       pushDiag(
         "error",
         "wml",
@@ -349,6 +360,9 @@ export function repairWordprocessingML(
         part,
         `<w:${prName}> was not the first child of <${parent.name}> (violates XSD sequence).`,
         `Moved <w:${prName}> to first child position of <${parent.name}>.`,
+        undefined,
+        undefined,
+        apply,
       );
     }
   };
@@ -398,8 +412,11 @@ export function repairWordprocessingML(
       if (!criticalOnly && insp.format !== "unknown" && !extMatchesFormat(partName, insp.format)) {
         const pn = "/" + partName;
         if (opc.contentTypes.overrides.get(pn) !== insp.mime) {
-          opc.contentTypes.overrides.set(pn, insp.mime);
-          opc.dirtyParts.add("[Content_Types].xml");
+          const apply = canApply("media", "warning");
+          if (apply) {
+            opc.contentTypes.overrides.set(pn, insp.mime);
+            opc.dirtyParts.add("[Content_Types].xml");
+          }
           pushDiag(
             "warning",
             "media",
@@ -407,6 +424,9 @@ export function repairWordprocessingML(
             partName,
             `File extension of '${partName}' disagrees with actual binary signature (${insp.format.toUpperCase()} / ${insp.mime}).`,
             `Added explicit [Content_Types].xml <Override PartName="${pn}" ContentType="${insp.mime}"/> and used sniffed MIME for rendering & PDF.`,
+            undefined,
+            undefined,
+            apply,
           );
         }
       }
@@ -418,6 +438,10 @@ export function repairWordprocessingML(
           partName,
           `Media '${partName}' is legacy ${insp.format.toUpperCase()} format (${insp.width}×${insp.height}); preserved losslessly in fixed .docx.`,
           "Rendered informative vector placeholder box in HTML/PDF where no raster fallback is present.",
+          undefined,
+          undefined,
+          false,
+          { selectable: false },
         );
       }
     }
@@ -465,11 +489,13 @@ export function repairWordprocessingML(
         if (!styleById.has(target)) {
           const ci = validStyleIds.get(target.toLowerCase());
           if (ci) {
-            basedOn.attrs.set("w:val", ci);
-            pushDiag("warning", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Style '${sid}' basedOn '${target}' had case mismatch.`, `Updated basedOn to '${ci}'.`);
+            const apply = canApply("wml", "warning");
+            if (apply) basedOn.attrs.set("w:val", ci);
+            pushDiag("warning", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Style '${sid}' basedOn '${target}' had case mismatch.`, `Updated basedOn to '${ci}'.`, undefined, undefined, apply);
           } else {
-            st.children = st.children.filter((c) => c !== basedOn);
-            pushDiag("error", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Style '${sid}' references nonexistent basedOn style '${target}'.`, `Removed dangling <w:basedOn w:val="${target}"/>.`);
+            const apply = canApply("wml", "error");
+            if (apply) st.children = st.children.filter((c) => c !== basedOn);
+            pushDiag("error", "wml", "ECMA-376 §17.7.4.3", "word/styles.xml", `Style '${sid}' references nonexistent basedOn style '${target}'.`, `Removed dangling <w:basedOn w:val="${target}"/>.`, undefined, undefined, apply);
           }
         }
       }
@@ -506,8 +532,9 @@ export function repairWordprocessingML(
           if (refEl) {
             const val = getAttr(refEl, "w:val") ?? "";
             if (val && !styleById.has(val)) {
-              st.children = st.children.filter((c) => c !== refEl);
-              pushDiag("warning", "wml", "ECMA-376 §17.7.4", "word/styles.xml", `Style '${sid}' <w:${refTag}> references nonexistent style '${val}'.`, `Removed dangling <w:${refTag} w:val="${val}"/>.`);
+              const apply = canApply("wml", "warning");
+              if (apply) st.children = st.children.filter((c) => c !== refEl);
+              pushDiag("warning", "wml", "ECMA-376 §17.7.4", "word/styles.xml", `Style '${sid}' <w:${refTag}> references nonexistent style '${val}'.`, `Removed dangling <w:${refTag} w:val="${val}"/>.`, undefined, undefined, apply);
             }
           }
         }
@@ -594,17 +621,24 @@ export function repairWordprocessingML(
     for (const an of abstractNums) {
       const aid = getAttr(an, "w:abstractNumId");
       if (!aid || validAbstractIds.has(aid)) {
-        numMutated = true;
-        pushDiag("error", "wml", "ECMA-376 §17.9.1", "word/numbering.xml", `Duplicate or missing abstractNumId '${aid ?? ""}'.`, "Dropped duplicate/invalid abstractNum entry.");
-        continue;
-      }
-      validAbstractIds.add(aid);
-      for (const lvl of childElements(an, "lvl")) {
-        const ilvl = parseInt(getAttr(lvl, "w:ilvl") ?? "0", 10);
-        if (Number.isNaN(ilvl) || ilvl < 0 || ilvl > 8) {
+        const apply = canApply("wml", "error");
+        pushDiag("error", "wml", "ECMA-376 §17.9.1", "word/numbering.xml", `Duplicate or missing abstractNumId '${aid ?? ""}'.`, "Dropped duplicate/invalid abstractNum entry.", undefined, undefined, apply);
+        if (apply) {
           numMutated = true;
-          lvl.attrs.set("w:ilvl", String(Math.max(0, Math.min(8, Number.isNaN(ilvl) ? 0 : ilvl))));
-          pushDiag("error", "wml", "ECMA-376 §17.9.6", "word/numbering.xml", `Invalid numbering level ilvl='${getAttr(lvl, "w:ilvl")}' in abstractNum ${aid}.`, "Clamped ilvl to valid range 0..8.");
+          continue;
+        }
+      }
+      if (aid) validAbstractIds.add(aid);
+      for (const lvl of childElements(an, "lvl")) {
+        const rawIlvl = getAttr(lvl, "w:ilvl");
+        const ilvl = parseInt(rawIlvl ?? "0", 10);
+        if (Number.isNaN(ilvl) || ilvl < 0 || ilvl > 8) {
+          const apply = canApply("wml", "error");
+          if (apply) {
+            numMutated = true;
+            lvl.attrs.set("w:ilvl", String(Math.max(0, Math.min(8, Number.isNaN(ilvl) ? 0 : ilvl))));
+          }
+          pushDiag("error", "wml", "ECMA-376 §17.9.6", "word/numbering.xml", `Invalid numbering level ilvl='${rawIlvl ?? ""}' in abstractNum ${aid ?? ""}.`, "Clamped ilvl to valid range 0..8.", undefined, undefined, apply);
         }
         const pPr = firstChild(lvl, "pPr");
         if (pPr && enforceOrder(pPr, RANK_PPR, "word/numbering.xml", "ECMA-376 CT_PPr")) numMutated = true;
@@ -618,43 +652,52 @@ export function repairWordprocessingML(
     for (const nm of nums) {
       const nid = getAttr(nm, "w:numId");
       if (!nid || validNumIds.has(nid)) {
-        numMutated = true;
-        pushDiag("error", "wml", "ECMA-376 §17.9.15", "word/numbering.xml", `Duplicate or missing numId '${nid ?? ""}'.`, "Dropped duplicate/invalid <w:num>.");
-        continue;
+        const apply = canApply("wml", "error");
+        pushDiag("error", "wml", "ECMA-376 §17.9.15", "word/numbering.xml", `Duplicate or missing numId '${nid ?? ""}'.`, "Dropped duplicate/invalid <w:num>.", undefined, undefined, apply);
+        if (apply) {
+          numMutated = true;
+          continue;
+        }
       }
       let refEl = firstChild(nm, "abstractNumId");
       const targetAid = refEl ? getAttr(refEl, "w:val") : undefined;
       if (!targetAid || !validAbstractIds.has(targetAid)) {
-        numMutated = true;
+        const apply = canApply("wml", "critical");
         const synthAid = targetAid && /^\d+$/.test(targetAid) ? targetAid : String(dedupAbstract.length + 100);
-        const synth = makeElement("w:abstractNum", { "w:abstractNumId": synthAid }, [
-          makeElement("w:multiLevelType", { "w:val": "hybridMultilevel" }),
-          makeElement("w:lvl", { "w:ilvl": "0" }, [
-            makeElement("w:start", { "w:val": "1" }),
-            makeElement("w:numFmt", { "w:val": "decimal" }),
-            makeElement("w:lvlText", { "w:val": "%1." }),
-            makeElement("w:lvlJc", { "w:val": "left" }),
-            makeElement("w:pPr", {}, [makeElement("w:ind", { "w:left": "720", "w:hanging": "360" })]),
-          ]),
-        ]);
-        dedupAbstract.push(synth);
-        validAbstractIds.add(synthAid);
-        if (!refEl) {
-          refEl = makeElement("w:abstractNumId", { "w:val": synthAid });
-          nm.children.unshift(refEl);
-        } else {
-          refEl.attrs.set("w:val", synthAid);
+        if (apply) {
+          numMutated = true;
+          const synth = makeElement("w:abstractNum", { "w:abstractNumId": synthAid }, [
+            makeElement("w:multiLevelType", { "w:val": "hybridMultilevel" }),
+            makeElement("w:lvl", { "w:ilvl": "0" }, [
+              makeElement("w:start", { "w:val": "1" }),
+              makeElement("w:numFmt", { "w:val": "decimal" }),
+              makeElement("w:lvlText", { "w:val": "%1." }),
+              makeElement("w:lvlJc", { "w:val": "left" }),
+              makeElement("w:pPr", {}, [makeElement("w:ind", { "w:left": "720", "w:hanging": "360" })]),
+            ]),
+          ]);
+          dedupAbstract.push(synth);
+          validAbstractIds.add(synthAid);
+          if (!refEl) {
+            refEl = makeElement("w:abstractNumId", { "w:val": synthAid });
+            nm.children.unshift(refEl);
+          } else {
+            refEl.attrs.set("w:val", synthAid);
+          }
         }
         pushDiag(
           "critical",
           "wml",
           "ECMA-376 §17.9.15",
           "word/numbering.xml",
-          `<w:num w:numId="${nid}"> referenced missing abstractNumId='${targetAid ?? "<none>"}'.`,
-          `Synthesized valid <w:abstractNum w:abstractNumId="${synthAid}"> and linked numId ${nid} to it.`,
+          `<w:num w:numId="${nid ?? ""}"> referenced missing abstractNumId='${targetAid ?? "<none>"}'.`,
+          `Synthesized valid <w:abstractNum w:abstractNumId="${synthAid}"> and linked numId ${nid ?? ""} to it.`,
+          undefined,
+          undefined,
+          apply,
         );
       }
-      validNumIds.add(nid);
+      if (nid) validNumIds.add(nid);
       dedupNums.push(nm);
     }
 
@@ -681,19 +724,23 @@ export function repairWordprocessingML(
           const val = getTextContent(el).trim();
           const isoRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
           if (val && !isoRe.test(val)) {
+            const apply = canApply("wml", "warning");
             const parsed = new Date(val);
             const fixed = Number.isNaN(parsed.getTime())
               ? new Date().toISOString().replace(/\.\d{3}Z$/, "Z")
               : parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
-            el.children = [makeText(fixed)];
-            pushDiag("warning", "wml", "ECMA-376 Part 2 §11.1 (W3CDTF)", "docProps/core.xml", `Malformed <dcterms:${tag}> timestamp '${val}'.`, `Normalized timestamp to valid W3CDTF '${fixed}'.`);
+            if (apply) el.children = [makeText(fixed)];
+            pushDiag("warning", "wml", "ECMA-376 Part 2 §11.1 (W3CDTF)", "docProps/core.xml", `Malformed <dcterms:${tag}> timestamp '${val}'.`, `Normalized timestamp to valid W3CDTF '${fixed}'.`, undefined, undefined, apply);
           }
           if (el.attrs.get("xsi:type") !== "dcterms:W3CDTF") {
-            el.attrs.set("xsi:type", "dcterms:W3CDTF");
-            if (!coreDoc.attrs.has("xmlns:xsi")) {
-              coreDoc.attrs.set("xmlns:xsi", KNOWN_NAMESPACES.xsi);
+            const apply = canApply("wml", "warning");
+            if (apply) {
+              el.attrs.set("xsi:type", "dcterms:W3CDTF");
+              if (!coreDoc.attrs.has("xmlns:xsi")) {
+                coreDoc.attrs.set("xmlns:xsi", KNOWN_NAMESPACES.xsi);
+              }
             }
-            pushDiag("warning", "wml", "ECMA-376 Part 2 §11.1", "docProps/core.xml", `<dcterms:${tag}> missing xsi:type="dcterms:W3CDTF".`, `Added xsi:type="dcterms:W3CDTF".`);
+            pushDiag("warning", "wml", "ECMA-376 Part 2 §11.1", "docProps/core.xml", `<dcterms:${tag}> missing xsi:type="dcterms:W3CDTF".`, `Added xsi:type="dcterms:W3CDTF".`, undefined, undefined, apply);
           }
         }
       }
@@ -718,11 +765,15 @@ export function repairWordprocessingML(
         const id = getAttr(ch, "w:id");
         if (id !== undefined && seenIds.has(id)) {
           if (!criticalOnly) {
-            mutated = true;
-            pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `Duplicate <w:${itemTag} w:id="${id}"> entry.`, `Removed duplicate ${itemTag} id="${id}".`);
-            continue;
+            const apply = canApply("wml", "error");
+            pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `Duplicate <w:${itemTag} w:id="${id}"> entry.`, `Removed duplicate ${itemTag} id="${id}".`, undefined, undefined, apply);
+            if (apply) {
+              mutated = true;
+              continue;
+            }
+          } else {
+            pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `Duplicate <w:${itemTag} w:id="${id}"> entry.`, "Audit only in Critical-Only mode.", undefined, undefined, false);
           }
-          pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `Duplicate <w:${itemTag} w:id="${id}"> entry.`, "Audit only in Critical-Only mode.", undefined, undefined, false);
         }
         if (id !== undefined) {
           seenIds.add(id);
@@ -730,9 +781,12 @@ export function repairWordprocessingML(
         }
         const blocks = ch.children.filter((c) => c.kind === "element");
         if (!criticalOnly && (blocks.length === 0 || localName((blocks[blocks.length - 1] as XmlElement).name) !== "p")) {
-          ch.children.push(makeElement("w:p"));
-          mutated = true;
-          pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `<w:${itemTag} w:id="${id ?? "?"}"> did not end with a <w:p>.`, "Appended empty trailing <w:p/>.");
+          const apply = canApply("wml", "error");
+          if (apply) {
+            ch.children.push(makeElement("w:p"));
+            mutated = true;
+          }
+          pushDiag("error", "wml", "ECMA-376 §17.11", partPath, `<w:${itemTag} w:id="${id ?? "?"}"> did not end with a <w:p>.`, "Appended empty trailing <w:p/>.", undefined, undefined, apply);
         }
         keptItems.push(ch);
       } else {
@@ -743,24 +797,30 @@ export function repairWordprocessingML(
 
     if (!criticalOnly && needsSeparators) {
       if (!idSet.has("-1")) {
-        doc.children.unshift(
-          makeElement(`w:${itemTag}`, { "w:type": "separator", "w:id": "-1" }, [
-            makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:separator")])]),
-          ]),
-        );
-        idSet.add("-1");
-        pushDiag("warning", "wml", "ECMA-376 §17.11.10", partPath, `Missing required separator ${itemTag} (id="-1").`, `Inserted standard separator ${itemTag}.`);
+        const apply = canApply("wml", "warning");
+        if (apply) {
+          doc.children.unshift(
+            makeElement(`w:${itemTag}`, { "w:type": "separator", "w:id": "-1" }, [
+              makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:separator")])]),
+            ]),
+          );
+          idSet.add("-1");
+        }
+        pushDiag("warning", "wml", "ECMA-376 §17.11.10", partPath, `Missing required separator ${itemTag} (id="-1").`, `Inserted standard separator ${itemTag}.`, undefined, undefined, apply);
       }
       if (!idSet.has("0")) {
-        doc.children.splice(
-          1,
-          0,
-          makeElement(`w:${itemTag}`, { "w:type": "continuationSeparator", "w:id": "0" }, [
-            makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:continuationSeparator")])]),
-          ]),
-        );
-        idSet.add("0");
-        pushDiag("warning", "wml", "ECMA-376 §17.11.10", partPath, `Missing required continuationSeparator ${itemTag} (id="0").`, `Inserted standard continuationSeparator ${itemTag}.`);
+        const apply = canApply("wml", "warning");
+        if (apply) {
+          doc.children.splice(
+            1,
+            0,
+            makeElement(`w:${itemTag}`, { "w:type": "continuationSeparator", "w:id": "0" }, [
+              makeElement("w:p", {}, [makeElement("w:r", {}, [makeElement("w:continuationSeparator")])]),
+            ]),
+          );
+          idSet.add("0");
+        }
+        pushDiag("warning", "wml", "ECMA-376 §17.11.10", partPath, `Missing required continuationSeparator ${itemTag} (id="0").`, `Inserted standard continuationSeparator ${itemTag}.`, undefined, undefined, apply);
       }
     }
   };
@@ -777,6 +837,7 @@ export function repairWordprocessingML(
       if (ch.kind === "element" && localName(ch.name) === "attachedTemplate") {
         const rid = getAttr(ch, "r:id");
         if (rid && !settingsRelIds.has(rid)) {
+          const apply = canApply("wml", "error");
           pushDiag(
             "error",
             "wml",
@@ -784,8 +845,11 @@ export function repairWordprocessingML(
             "word/settings.xml",
             `<w:attachedTemplate r:id="${rid}"/> references a missing relationship in settings.xml.rels.`,
             "Removed dangling attachedTemplate reference.",
+            undefined,
+            undefined,
+            apply,
           );
-          return false;
+          return !apply;
         }
       }
       return true;
@@ -878,28 +942,31 @@ export function repairWordprocessingML(
         if (sectPrIndices.length > 1) {
           for (let k = sectPrIndices.length - 2; k >= 0; k--) {
             const idx = sectPrIndices[k];
-            const straySect = container.children[idx] as XmlElement;
-            container.children.splice(idx, 1);
-            let prevP: XmlElement | undefined;
-            for (let j = idx - 1; j >= 0; j--) {
-              const c = container.children[j];
-              if (c.kind === "element" && localName(c.name) === "p") {
-                prevP = c;
-                break;
+            const apply = canApply("wml", "critical");
+            if (apply) {
+              const straySect = container.children[idx] as XmlElement;
+              container.children.splice(idx, 1);
+              let prevP: XmlElement | undefined;
+              for (let j = idx - 1; j >= 0; j--) {
+                const c = container.children[j];
+                if (c.kind === "element" && localName(c.name) === "p") {
+                  prevP = c;
+                  break;
+                }
               }
-            }
-            if (prevP) {
-              let pPr = firstChild(prevP, "pPr");
-              if (!pPr) {
-                pPr = makeElement("w:pPr");
-                prevP.children.unshift(pPr);
+              if (prevP) {
+                let pPr = firstChild(prevP, "pPr");
+                if (!pPr) {
+                  pPr = makeElement("w:pPr");
+                  prevP.children.unshift(pPr);
+                }
+                if (!firstChild(pPr, "sectPr")) {
+                  pPr.children.push(straySect);
+                }
+              } else {
+                const p = makeElement("w:p", {}, [makeElement("w:pPr", {}, [straySect])]);
+                container.children.splice(idx, 0, p);
               }
-              if (!firstChild(pPr, "sectPr")) {
-                pPr.children.push(straySect);
-              }
-            } else {
-              const p = makeElement("w:p", {}, [makeElement("w:pPr", {}, [straySect])]);
-              container.children.splice(idx, 0, p);
             }
             pushDiag(
               "critical",
@@ -908,6 +975,9 @@ export function repairWordprocessingML(
               part,
               "Found mid-body direct child <w:sectPr> (only one direct-child <w:sectPr> is allowed, and it must be the last element of <w:body>).",
               "Moved mid-body section break into preceding paragraph's <w:pPr>.",
+              undefined,
+              undefined,
+              apply,
             );
           }
         }
@@ -919,8 +989,11 @@ export function repairWordprocessingML(
           return -1;
         })();
         if (finalSectIdx >= 0 && finalSectIdx < lastElemIdx) {
-          const [sect] = container.children.splice(finalSectIdx, 1);
-          container.children.push(sect);
+          const apply = canApply("wml", "critical");
+          if (apply) {
+            const [sect] = container.children.splice(finalSectIdx, 1);
+            container.children.push(sect);
+          }
           pushDiag(
             "critical",
             "wml",
@@ -928,13 +1001,17 @@ export function repairWordprocessingML(
             part,
             "Body-level <w:sectPr> appeared before trailing content elements.",
             "Moved <w:sectPr> to the final child position of <w:body>.",
+            undefined,
+            undefined,
+            apply,
           );
         }
       }
       const hasBlock = container.children.some((c) => c.kind === "element" && (localName(c.name) === "p" || localName(c.name) === "tbl"));
       if (!hasBlock) {
-        container.children.unshift(makeElement("w:p"));
-        pushDiag("warning", "wml", "ECMA-376 §17.2.2", part, "<w:body> contained no paragraphs or tables.", "Inserted empty <w:p/>.");
+        const apply = canApply("wml", "warning");
+        if (apply) container.children.unshift(makeElement("w:p"));
+        pushDiag("warning", "wml", "ECMA-376 §17.2.2", part, "<w:body> contained no paragraphs or tables.", "Inserted empty <w:p/>.", undefined, undefined, apply);
       }
     }
 
@@ -950,11 +1027,13 @@ export function repairWordprocessingML(
           const wVal = parseInt(getAttr(tblW, "w:w") ?? "0", 10);
           const wType = getAttr(tblW, "w:type");
           if (Number.isNaN(wVal) || wVal < 0 || (wType === "pct" && wVal > 5000)) {
-            tblW.attrs.set("w:w", wType === "pct" ? "5000" : "0");
-            tblW.attrs.set("w:type", wType === "pct" ? "pct" : "auto");
-            pushDiag("error", "wml", "ECMA-376 §17.4.64", part, `Invalid <w:tblW w:w="${wVal}" w:type="${wType ?? ""}"/>.`, "Normalized table width.");
-          }
-          if (!wType) {
+            const apply = canApply("wml", "error");
+            if (apply) {
+              tblW.attrs.set("w:w", wType === "pct" ? "5000" : "0");
+              tblW.attrs.set("w:type", wType === "pct" ? "pct" : "auto");
+            }
+            pushDiag("error", "wml", "ECMA-376 §17.4.64", part, `Invalid <w:tblW w:w="${wVal}" w:type="${wType ?? ""}"/>.`, "Normalized table width.", undefined, undefined, apply);
+          } else if (!wType && !filter.enabledIds) {
             tblW.attrs.set("w:type", wVal === 0 ? "auto" : "dxa");
           }
         }
@@ -962,48 +1041,71 @@ export function repairWordprocessingML(
 
       const rows = childElements(tbl, "tr");
       if (rows.length === 0) {
-        const emptyTr = makeElement("w:tr", {}, [makeElement("w:tc", {}, [makeElement("w:p")])]);
-        tbl.children.push(emptyTr);
-        rows.push(emptyTr);
-        pushDiag("critical", "wml", "ECMA-376 §17.4.38 (CT_Tbl)", part, "Table <w:tbl> contained zero <w:tr> rows (fatal Word corruption).", "Inserted valid empty <w:tr><w:tc><w:p/></w:tc></w:tr>.");
+        const apply = canApply("wml", "critical");
+        if (apply) {
+          const emptyTr = makeElement("w:tr", {}, [makeElement("w:tc", {}, [makeElement("w:p")])]);
+          tbl.children.push(emptyTr);
+          rows.push(emptyTr);
+        }
+        pushDiag("critical", "wml", "ECMA-376 §17.4.38 (CT_Tbl)", part, "Table <w:tbl> contained zero <w:tr> rows (fatal Word corruption).", "Inserted valid empty <w:tr><w:tc><w:p/></w:tc></w:tr>.", undefined, undefined, apply);
       }
       let maxCols = 0;
       rows.forEach((tr, rowIdx) => {
         // Normalize legacy <w:hMerge> horizontal merge sequences into canonical <w:gridSpan> (Full Repair only)
         const rawCells = childElements(tr, "tc");
         if (!criticalOnly && rawCells.length > 0 && rawCells.some((tc) => firstChild(firstChild(tc, "tcPr") ?? makeElement("x"), "hMerge"))) {
-          const mergedCells: XmlElement[] = [];
+          const apply = canApply("wml", "warning");
           let convertedCount = 0;
-          for (const tc of rawCells) {
-            const tcPr = firstChild(tc, "tcPr");
-            const hm = tcPr ? firstChild(tcPr, "hMerge") : undefined;
-            if (hm) {
-              const hmVal = (getAttr(hm, "w:val") ?? "continue").toLowerCase();
-              tcPr!.children = tcPr!.children.filter((c) => c !== hm);
-              if (hmVal !== "restart" && mergedCells.length > 0) {
-                const prevTc = mergedCells[mergedCells.length - 1];
-                let prevPr = firstChild(prevTc, "tcPr");
-                if (!prevPr) {
-                  prevPr = makeElement("w:tcPr");
-                  prevTc.children.unshift(prevPr);
+          if (apply) {
+            const mergedCells: XmlElement[] = [];
+            for (const tc of rawCells) {
+              const tcPr = firstChild(tc, "tcPr");
+              const hm = tcPr ? firstChild(tcPr, "hMerge") : undefined;
+              if (hm) {
+                const hmVal = (getAttr(hm, "w:val") ?? "continue").toLowerCase();
+                tcPr!.children = tcPr!.children.filter((c) => c !== hm);
+                if (hmVal !== "restart" && mergedCells.length > 0) {
+                  const prevTc = mergedCells[mergedCells.length - 1];
+                  let prevPr = firstChild(prevTc, "tcPr");
+                  if (!prevPr) {
+                    prevPr = makeElement("w:tcPr");
+                    prevTc.children.unshift(prevPr);
+                  }
+                  let gs = firstChild(prevPr, "gridSpan");
+                  const prevSpan = gs ? parseInt(getAttr(gs, "w:val") ?? "1", 10) || 1 : 1;
+                  if (!gs) {
+                    gs = makeElement("w:gridSpan", { "w:val": String(prevSpan + 1) });
+                    prevPr.children.push(gs);
+                  } else {
+                    gs.attrs.set("w:val", String(prevSpan + 1));
+                  }
+                  convertedCount++;
+                  continue;
                 }
-                let gs = firstChild(prevPr, "gridSpan");
-                const prevSpan = gs ? parseInt(getAttr(gs, "w:val") ?? "1", 10) || 1 : 1;
-                if (!gs) {
-                  gs = makeElement("w:gridSpan", { "w:val": String(prevSpan + 1) });
-                  prevPr.children.push(gs);
-                } else {
-                  gs.attrs.set("w:val", String(prevSpan + 1));
-                }
-                convertedCount++;
-                continue;
               }
+              mergedCells.push(tc);
             }
-            mergedCells.push(tc);
+            if (convertedCount > 0) {
+              const nonTc = tr.children.filter((c) => !(c.kind === "element" && localName(c.name) === "tc"));
+              tr.children = [...nonTc, ...mergedCells];
+            }
+          } else {
+            // Count how many continuation hMerge cells exist without mutating
+            let seenAny = false;
+            for (const tc of rawCells) {
+              const tcPr = firstChild(tc, "tcPr");
+              const hm = tcPr ? firstChild(tcPr, "hMerge") : undefined;
+              if (hm) {
+                const hmVal = (getAttr(hm, "w:val") ?? "continue").toLowerCase();
+                if (hmVal !== "restart" && seenAny) {
+                  convertedCount++;
+                  continue;
+                }
+              }
+              seenAny = true;
+            }
           }
           if (convertedCount > 0) {
-            const nonTc = tr.children.filter((c) => !(c.kind === "element" && localName(c.name) === "tc"));
-            tr.children = [...nonTc, ...mergedCells];
             pushDiag(
               "warning",
               "wml",
@@ -1011,16 +1113,22 @@ export function repairWordprocessingML(
               part,
               `Row ${rowIdx + 1} used deprecated <w:hMerge> horizontal merges (${convertedCount} continuation cell(s)).`,
               "Converted legacy <w:hMerge> sequence to canonical <w:gridSpan>.",
+              undefined,
+              undefined,
+              apply,
             );
           }
         }
 
         const cells = childElements(tr, "tc");
         if (cells.length === 0) {
-          const emptyTc = makeElement("w:tc", {}, [makeElement("w:p")]);
-          tr.children.push(emptyTc);
-          cells.push(emptyTc);
-          pushDiag("critical", "wml", "ECMA-376 §17.4.79", part, `Table row ${rowIdx + 1} contained zero <w:tc> cells (invalid OOXML).`, "Inserted valid empty <w:tc><w:p/></w:tc>.");
+          const apply = canApply("wml", "critical");
+          if (apply) {
+            const emptyTc = makeElement("w:tc", {}, [makeElement("w:p")]);
+            tr.children.push(emptyTc);
+            cells.push(emptyTc);
+          }
+          pushDiag("critical", "wml", "ECMA-376 §17.4.79", part, `Table row ${rowIdx + 1} contained zero <w:tc> cells (invalid OOXML).`, "Inserted valid empty <w:tc><w:p/></w:tc>.", undefined, undefined, apply);
         }
 
         const trPr = firstChild(tr, "trPr");
@@ -1038,17 +1146,19 @@ export function repairWordprocessingML(
             repairShdEl(firstChild(tcPr, "shd"), part);
             const vAlignEl = firstChild(tcPr, "vAlign");
             if (vAlignEl && getAttr(vAlignEl, "w:val")?.toLowerCase() === "middle") {
-              vAlignEl.attrs.set("w:val", "center");
-              pushDiag("error", "wml", "ECMA-376 §17.4.83 (ST_VerticalJc)", part, '<w:vAlign w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized vAlign to "center".');
+              const apply = canApply("wml", "error");
+              if (apply) vAlignEl.attrs.set("w:val", "center");
+              pushDiag("error", "wml", "ECMA-376 §17.4.83 (ST_VerticalJc)", part, '<w:vAlign w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized vAlign to "center".', undefined, undefined, apply);
             }
             const gs = firstChild(tcPr, "gridSpan");
             if (gs) {
               const sv = parseInt(getAttr(gs, "w:val") ?? "1", 10);
               if (Number.isNaN(sv) || sv < 1 || sv > 63) {
+                const apply = canApply("wml", "error");
                 const fixed = Math.max(1, Math.min(63, Number.isNaN(sv) ? 1 : sv));
-                gs.attrs.set("w:val", String(fixed));
+                if (apply) gs.attrs.set("w:val", String(fixed));
                 span = fixed;
-                pushDiag("error", "wml", "ECMA-376 §17.4.17", part, `Invalid cell <w:gridSpan w:val="${sv}"/>.`, `Clamped gridSpan to ${fixed}.`);
+                pushDiag("error", "wml", "ECMA-376 §17.4.17", part, `Invalid cell <w:gridSpan w:val="${sv}"/>.`, `Clamped gridSpan to ${fixed}.`, undefined, undefined, apply);
               } else {
                 span = sv;
               }
@@ -1057,8 +1167,9 @@ export function repairWordprocessingML(
             if (vm && rowIdx === 0) {
               const vVal = getAttr(vm, "w:val");
               if (!vVal || vVal === "continue") {
-                vm.attrs.set("w:val", "restart");
-                pushDiag("warning", "wml", "ECMA-376 §17.4.84", part, "First row of table had a <w:vMerge/> continuation cell without a preceding restart.", 'Upgraded first-row <w:vMerge> to w:val="restart".');
+                const apply = canApply("wml", "warning");
+                if (apply) vm.attrs.set("w:val", "restart");
+                pushDiag("warning", "wml", "ECMA-376 §17.4.84", part, "First row of table had a <w:vMerge/> continuation cell without a preceding restart.", 'Upgraded first-row <w:vMerge> to w:val="restart".', undefined, undefined, apply);
               }
             }
             const tcW = firstChild(tcPr, "tcW");
@@ -1066,9 +1177,12 @@ export function repairWordprocessingML(
               const wv = parseInt(getAttr(tcW, "w:w") ?? "0", 10);
               const wt = getAttr(tcW, "w:type");
               if (Number.isNaN(wv) || wv < 0 || (wt === "pct" && wv > 5000)) {
-                tcW.attrs.set("w:w", wt === "pct" ? "5000" : "2400");
-                tcW.attrs.set("w:type", wt === "pct" ? "pct" : "dxa");
-                pushDiag("error", "wml", "ECMA-376 §17.4.72", part, `Invalid <w:tcW w:w="${wv}" w:type="${wt ?? ""}"/> cell width.`, "Normalized cell width.");
+                const apply = canApply("wml", "error");
+                if (apply) {
+                  tcW.attrs.set("w:w", wt === "pct" ? "5000" : "2400");
+                  tcW.attrs.set("w:type", wt === "pct" ? "pct" : "dxa");
+                }
+                pushDiag("error", "wml", "ECMA-376 §17.4.72", part, `Invalid <w:tcW w:w="${wv}" w:type="${wt ?? ""}"/> cell width.`, "Normalized cell width.", undefined, undefined, apply);
               }
             }
           }
@@ -1101,13 +1215,16 @@ export function repairWordprocessingML(
 
       let grid = firstChild(tbl, "tblGrid");
       if (!criticalOnly && !grid && maxCols > 0) {
-        grid = makeElement("w:tblGrid");
-        const colW = Math.max(480, Math.floor(9360 / maxCols));
-        for (let c = 0; c < maxCols; c++) {
-          grid.children.push(makeElement("w:gridCol", { "w:w": String(colW) }));
+        const apply = canApply("wml", "error");
+        if (apply) {
+          grid = makeElement("w:tblGrid");
+          const colW = Math.max(480, Math.floor(9360 / maxCols));
+          for (let c = 0; c < maxCols; c++) {
+            grid.children.push(makeElement("w:gridCol", { "w:w": String(colW) }));
+          }
+          const insertAt = tblPr ? tbl.children.indexOf(tblPr) + 1 : 0;
+          tbl.children.splice(insertAt, 0, grid);
         }
-        const insertAt = tblPr ? tbl.children.indexOf(tblPr) + 1 : 0;
-        tbl.children.splice(insertAt, 0, grid);
         pushDiag(
           "error",
           "wml",
@@ -1115,14 +1232,20 @@ export function repairWordprocessingML(
           part,
           `Table with ${maxCols} column(s) was missing required <w:tblGrid>.`,
           `Synthesized <w:tblGrid> with ${maxCols} evenly distributed <w:gridCol> definitions.`,
+          undefined,
+          undefined,
+          apply,
         );
       } else if (!criticalOnly && grid) {
         const cols = childElements(grid, "gridCol");
         if (cols.length < maxCols) {
+          const apply = canApply("wml", "error");
           const deficit = maxCols - cols.length;
-          const fallbackW = Math.max(480, Math.floor(9360 / maxCols));
-          for (let i = 0; i < deficit; i++) {
-            grid.children.push(makeElement("w:gridCol", { "w:w": String(fallbackW) }));
+          if (apply) {
+            const fallbackW = Math.max(480, Math.floor(9360 / maxCols));
+            for (let i = 0; i < deficit; i++) {
+              grid.children.push(makeElement("w:gridCol", { "w:w": String(fallbackW) }));
+            }
           }
           pushDiag(
             "error",
@@ -1131,13 +1254,17 @@ export function repairWordprocessingML(
             part,
             `<w:tblGrid> defined ${cols.length} column(s), but table rows span ${maxCols} column(s).`,
             `Added ${deficit} missing <w:gridCol> element(s) to <w:tblGrid>.`,
+            undefined,
+            undefined,
+            apply,
           );
         }
         for (const gc of childElements(grid, "gridCol")) {
           const gw = parseInt(getAttr(gc, "w:w") ?? "0", 10);
           if (Number.isNaN(gw) || gw <= 0) {
-            gc.attrs.set("w:w", "1800");
-            pushDiag("warning", "wml", "ECMA-376 §17.4.16", part, "Invalid or zero <w:gridCol w:w> width.", "Set gridCol width to 1800 dxa.");
+            const apply = canApply("wml", "warning");
+            if (apply) gc.attrs.set("w:w", "1800");
+            pushDiag("warning", "wml", "ECMA-376 §17.4.16", part, "Invalid or zero <w:gridCol w:w> width.", "Set gridCol width to 1800 dxa.", undefined, undefined, apply);
           }
         }
       }
@@ -1155,18 +1282,24 @@ export function repairWordprocessingML(
       for (const tbl of childElements(txbx, "tbl")) {
         repairTable(tbl);
       }
-      const elems = txbx.children.filter((c): c is XmlElement => c.kind === "element");
-      const lastEl = elems[elems.length - 1];
-      if (!lastEl || localName(lastEl.name) !== "p") {
-        txbx.children.push(makeElement("w:p"));
-        pushDiag(
-          "error",
-          "wml",
-          "ECMA-376 §17.3.1 (w:txbxContent)",
-          part,
-          "<w:txbxContent> text box container did not end with a <w:p>.",
-          "Appended mandatory trailing <w:p/> inside <w:txbxContent>.",
-        );
+      if (!criticalOnly) {
+        const elems = txbx.children.filter((c): c is XmlElement => c.kind === "element");
+        const lastEl = elems[elems.length - 1];
+        if (!lastEl || localName(lastEl.name) !== "p") {
+          const apply = canApply("wml", "error");
+          if (apply) txbx.children.push(makeElement("w:p"));
+          pushDiag(
+            "error",
+            "wml",
+            "ECMA-376 §17.3.1 (w:txbxContent)",
+            part,
+            "<w:txbxContent> text box container did not end with a <w:p>.",
+            "Appended mandatory trailing <w:p/> inside <w:txbxContent>.",
+            undefined,
+            undefined,
+            apply,
+          );
+        }
       }
     }
   };
@@ -1187,11 +1320,12 @@ export function repairWordprocessingML(
 
     const body = part === opc.mainDocumentPath ? firstChild(doc, "body") : doc;
     if (part === opc.mainDocumentPath && !body) {
+      const apply = canApply("wml", "critical");
       const newBody = makeElement("w:body", {}, [makeElement("w:p")]);
-      doc.children.push(newBody);
-      pushDiag("critical", "wml", "ECMA-376 §17.2.3", part, "<w:document> was missing <w:body>.", "Created <w:body> with initial paragraph.");
+      if (apply) doc.children.push(newBody);
+      pushDiag("critical", "wml", "ECMA-376 §17.2.3", part, "<w:document> was missing <w:body>.", "Created <w:body> with initial paragraph.", undefined, undefined, apply);
     }
-    const targetContainer = part === opc.mainDocumentPath ? firstChild(doc, "body")! : doc;
+    const targetContainer = part === opc.mainDocumentPath ? (firstChild(doc, "body") ?? doc) : doc;
 
     repairContainerBlocks(targetContainer, part, part === opc.mainDocumentPath);
 
@@ -1258,23 +1392,28 @@ export function repairWordprocessingML(
         if (ch.kind === "element" && (localName(ch.name) === "headerReference" || localName(ch.name) === "footerReference")) {
           const rid = getAttr(ch, "r:id");
           if (!rid || !relById.has(rid)) {
-            pushDiag("critical", "wml", "ECMA-376 §17.10.5", part, `<${ch.name} r:id="${rid ?? ""}"/> references a missing header/footer relationship.`, `Removed dangling <${ch.name}> to prevent Word crash.`);
-            return false;
+            const apply = canApply("wml", "critical");
+            pushDiag("critical", "wml", "ECMA-376 §17.10.5", part, `<${ch.name} r:id="${rid ?? ""}"/> references a missing header/footer relationship.`, `Removed dangling <${ch.name}> to prevent Word crash.`, undefined, undefined, apply);
+            return !apply;
           }
         }
         return true;
       });
-      const pgSz = firstChild(sp, "pgSz");
-      if (pgSz) {
-        const pw = parseInt(getAttr(pgSz, "w:w") ?? "12240", 10);
-        const ph = parseInt(getAttr(pgSz, "w:h") ?? "15840", 10);
-        if (Number.isNaN(pw) || pw < 1440) {
-          pgSz.attrs.set("w:w", "12240");
-          pushDiag("error", "wml", "ECMA-376 §17.6.13", part, "Invalid <w:pgSz> page width.", "Restored default page width (12240 twips / 8.5 in).");
-        }
-        if (Number.isNaN(ph) || ph < 1440) {
-          pgSz.attrs.set("w:h", "15840");
-          pushDiag("error", "wml", "ECMA-376 §17.6.13", part, "Invalid <w:pgSz> page height.", "Restored default page height (15840 twips / 11 in).");
+      if (!criticalOnly) {
+        const pgSz = firstChild(sp, "pgSz");
+        if (pgSz) {
+          const pw = parseInt(getAttr(pgSz, "w:w") ?? "12240", 10);
+          const ph = parseInt(getAttr(pgSz, "w:h") ?? "15840", 10);
+          if (Number.isNaN(pw) || pw < 1440) {
+            const apply = canApply("wml", "error");
+            if (apply) pgSz.attrs.set("w:w", "12240");
+            pushDiag("error", "wml", "ECMA-376 §17.6.13", part, "Invalid <w:pgSz> page width.", "Restored default page width (12240 twips / 8.5 in).", undefined, undefined, apply);
+          }
+          if (Number.isNaN(ph) || ph < 1440) {
+            const apply = canApply("wml", "error");
+            if (apply) pgSz.attrs.set("w:h", "15840");
+            pushDiag("error", "wml", "ECMA-376 §17.6.13", part, "Invalid <w:pgSz> page height.", "Restored default page height (15840 twips / 11 in).", undefined, undefined, apply);
+          }
         }
       }
     }
@@ -1451,9 +1590,10 @@ export function repairWordprocessingML(
               const rawId = getAttr(cNvPr, "id") ?? "";
               const numId = parseInt(rawId, 10);
               if (!/^\d+$/.test(rawId) || numId < 0 || localPicIds.has(numId)) {
+                const apply = canApply("media", "warning");
                 const assigned = allocPicId();
                 localPicIds.add(assigned);
-                cNvPr.attrs.set("id", String(assigned));
+                if (apply) cNvPr.attrs.set("id", String(assigned));
                 pushDiag(
                   "warning",
                   "media",
@@ -1461,6 +1601,9 @@ export function repairWordprocessingML(
                   part,
                   `Duplicate or invalid <pic:cNvPr id="${rawId}"/> inside <w:drawing>.`,
                   `Reassigned unique id="${assigned}".`,
+                  undefined,
+                  undefined,
+                  apply,
                 );
               } else {
                 localPicIds.add(numId);
@@ -1474,7 +1617,8 @@ export function repairWordprocessingML(
               const t = parseInt(getAttr(srcRect, "t") ?? "0", 10) || 0;
               const b = parseInt(getAttr(srcRect, "b") ?? "0", 10) || 0;
               if (l < 0 || r < 0 || t < 0 || b < 0 || l + r >= 95000 || t + b >= 95000) {
-                srcRect.attrs.clear();
+                const apply = canApply("media", "error");
+                if (apply) srcRect.attrs.clear();
                 pushDiag(
                   "error",
                   "media",
@@ -1482,6 +1626,9 @@ export function repairWordprocessingML(
                   part,
                   `Invalid image crop rectangle <a:srcRect l="${l}" r="${r}" t="${t}" b="${b}"/> collapses figure to zero area.`,
                   "Reset invalid crop rectangle to uncropped bounds.",
+                  undefined,
+                  undefined,
+                  apply,
                 );
               }
             }
@@ -1494,8 +1641,10 @@ export function repairWordprocessingML(
               let cy = parseInt(getAttr(ext, "cy") ?? "0", 10);
               const insp = resolvedTargetPath ? mediaInfo.get(resolvedTargetPath) : undefined;
               const dims = insp && insp.width > 0 && insp.height > 0 ? { width: insp.width, height: insp.height } : resolvedMediaBytes ? inspectImageDimensions(resolvedMediaBytes) : null;
+              let extApplied = false;
 
               if (isPictureDrawing && (Number.isNaN(cx) || cx <= 0 || Number.isNaN(cy) || cy <= 0)) {
+                const apply = canApply("media", "error");
                 cx = dims ? dims.width * 9525 : 2857500;
                 cy = dims ? dims.height * 9525 : 1905000;
                 if (cx > maxContentCxEmu) {
@@ -1503,9 +1652,12 @@ export function repairWordprocessingML(
                   cx = Math.round(cx * sc);
                   cy = Math.round(cy * sc);
                 }
-                ext.attrs.set("cx", String(cx));
-                ext.attrs.set("cy", String(cy));
-                markDirty(part);
+                if (apply) {
+                  ext.attrs.set("cx", String(cx));
+                  ext.attrs.set("cy", String(cy));
+                  markDirty(part);
+                  extApplied = true;
+                }
                 pushDiag(
                   "error",
                   "media",
@@ -1515,16 +1667,23 @@ export function repairWordprocessingML(
                   dims
                     ? `Repaired extent from binary image header (${dims.width}×${dims.height}px -> cx=${cx}, cy=${cy} EMU).`
                     : `Repaired extent to safe default (${cx}×${cy} EMU).`,
+                  undefined,
+                  undefined,
+                  apply,
                 );
               } else if (cx > maxContentCxEmu * 1.05 || cy > maxContentCyEmu * 1.05) {
+                const apply = canApply("media", "warning");
                 const origCx = cx;
                 const origCy = cy;
                 const scale = Math.min(maxContentCxEmu / cx, maxContentCyEmu / cy);
                 cx = Math.max(91440, Math.round(cx * scale));
                 cy = Math.max(91440, Math.round(cy * scale));
-                ext.attrs.set("cx", String(cx));
-                ext.attrs.set("cy", String(cy));
-                markDirty(part);
+                if (apply) {
+                  ext.attrs.set("cx", String(cx));
+                  ext.attrs.set("cy", String(cy));
+                  markDirty(part);
+                  extApplied = true;
+                }
                 pushDiag(
                   "warning",
                   "media",
@@ -1532,11 +1691,14 @@ export function repairWordprocessingML(
                   part,
                   `Oversized figure <wp:extent cx="${origCx}" cy="${origCy}"/> exceeded printable page area (${maxContentCxEmu}×${maxContentCyEmu} EMU).`,
                   `Scaled figure proportionally to fit page bounds (cx=${cx}, cy=${cy} EMU).`,
+                  undefined,
+                  undefined,
+                  apply,
                 );
               }
 
-              // Synchronize inner <a:xfrm><a:ext> if present and broken/mismatched
-              if (isPictureDrawing) {
+              // Synchronize inner <a:xfrm><a:ext> if present and broken/mismatched (only when extent was repaired or no custom filter!)
+              if (isPictureDrawing && (extApplied || !filter.enabledIds)) {
                 for (const xfrm of findAll(ch, "xfrm")) {
                   const aExt = firstChild(xfrm, "ext");
                   if (aExt) {
@@ -1573,8 +1735,9 @@ export function repairWordprocessingML(
           const rel = relById.get(rid);
           const targetPath = rel && !rel.targetMode ? resolveOpcTarget(relsPathForPart(part), rel.target) : null;
           if (!rel || (targetPath && (!entries.has(targetPath) || corruptMediaPaths.has(targetPath)))) {
-            vImg.attrs.delete("r:id");
-            pushDiag("error", "media", "ECMA-376 Part 4 (v:imagedata)", part, `Legacy VML <v:imagedata r:id="${rid}"/> references a missing or corrupt image.`, "Stripped broken r:id from VML imagedata.");
+            const apply = canApply("media", "error");
+            if (apply) vImg.attrs.delete("r:id");
+            pushDiag("error", "media", "ECMA-376 Part 4 (v:imagedata)", part, `Legacy VML <v:imagedata r:id="${rid}"/> references a missing or corrupt image.`, "Stripped broken r:id from VML imagedata.", undefined, undefined, apply);
           }
         }
       }
@@ -1585,9 +1748,10 @@ export function repairWordprocessingML(
       for (const rev of allRevs) {
         const curId = getAttr(rev, "w:id");
         if (!curId || usedRevIds.has(curId)) {
+          const apply = canApply("wml", "warning");
           while (usedRevIds.has(String(nextRevId))) nextRevId++;
           const assigned = String(nextRevId++);
-          rev.attrs.set("w:id", assigned);
+          if (apply) rev.attrs.set("w:id", assigned);
           usedRevIds.add(assigned);
           pushDiag(
             "warning",
@@ -1596,6 +1760,9 @@ export function repairWordprocessingML(
             part,
             curId ? `Duplicate tracked change w:id="${curId}" on <${rev.name}>.` : `Tracked change <${rev.name}> was missing required w:id attribute.`,
             `Assigned unique w:id="${assigned}".`,
+            undefined,
+            undefined,
+            apply,
           );
         } else {
           usedRevIds.add(curId);
@@ -1621,17 +1788,31 @@ export function repairWordprocessingML(
       }
       if (hasBareText) {
         const nextP: XmlNode[] = [];
+        let pChanged = false;
         for (let i = 0; i < p.children.length; i++) {
           const ch = p.children[i];
           if (ch.kind === "text") {
-            if (ch.value.trim().length === 0) continue;
-            pushDiag("error", "wml", "ECMA-376 §17.3.1.22", part, `Bare text node found directly inside <w:p>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:r><w:t>.");
-            nextP.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)])]));
+            if (ch.value.trim().length === 0) {
+              if (!filter.enabledIds) {
+                pChanged = true;
+                continue;
+              }
+              nextP.push(ch);
+              continue;
+            }
+            const apply = canApply("wml", "error");
+            pushDiag("error", "wml", "ECMA-376 §17.3.1.22", part, `Bare text node found directly inside <w:p>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:r><w:t>.", undefined, undefined, apply);
+            if (apply) {
+              pChanged = true;
+              nextP.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)])]));
+            } else {
+              nextP.push(ch);
+            }
           } else {
             nextP.push(ch);
           }
         }
-        p.children = nextP;
+        if (pChanged) p.children = nextP;
       }
 
       normalizePrPosition(p, "pPr", part);
@@ -1645,11 +1826,13 @@ export function repairWordprocessingML(
         if (jcEl) {
           const jv = getAttr(jcEl, "w:val")?.toLowerCase();
           if (jv === "justify") {
-            jcEl.attrs.set("w:val", "both");
-            pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="justify"/> is invalid in OOXML (use "both").', 'Normalized paragraph alignment to w:val="both".');
+            const apply = canApply("wml", "error");
+            if (apply) jcEl.attrs.set("w:val", "both");
+            pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="justify"/> is invalid in OOXML (use "both").', 'Normalized paragraph alignment to w:val="both".', undefined, undefined, apply);
           } else if (jv === "middle") {
-            jcEl.attrs.set("w:val", "center");
-            pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized paragraph alignment to w:val="center".');
+            const apply = canApply("wml", "error");
+            if (apply) jcEl.attrs.set("w:val", "center");
+            pushDiag("error", "wml", "ECMA-376 §17.18.44 (ST_Jc)", part, '<w:jc w:val="middle"/> is invalid in OOXML (use "center").', 'Normalized paragraph alignment to w:val="center".', undefined, undefined, apply);
           }
         }
 
@@ -1659,8 +1842,9 @@ export function repairWordprocessingML(
           if (val && !validStyleIdSet.has(val)) {
             const ci = validStyleIds.get(val.toLowerCase());
             if (ci) {
-              pStyle.attrs.set("w:val", ci);
-              pushDiag("warning", "wml", "ECMA-376 §17.3.1.27", part, `Paragraph style '${val}' had case mismatch.`, `Normalized pStyle to '${ci}'.`);
+              const apply = canApply("wml", "warning");
+              if (apply) pStyle.attrs.set("w:val", ci);
+              pushDiag("warning", "wml", "ECMA-376 §17.3.1.27", part, `Paragraph style '${val}' had case mismatch.`, `Normalized pStyle to '${ci}'.`, undefined, undefined, apply);
             }
           }
         }
@@ -1672,15 +1856,17 @@ export function repairWordprocessingML(
           if (ilvlEl) {
             const iv = parseInt(getAttr(ilvlEl, "w:val") ?? "0", 10);
             if (Number.isNaN(iv) || iv < 0 || iv > 8) {
-              ilvlEl.attrs.set("w:val", String(Math.max(0, Math.min(8, Number.isNaN(iv) ? 0 : iv))));
-              pushDiag("error", "wml", "ECMA-376 §17.3.1.12", part, `Invalid paragraph numbering level ilvl='${iv}'.`, "Clamped ilvl to 0..8.");
+              const apply = canApply("wml", "error");
+              if (apply) ilvlEl.attrs.set("w:val", String(Math.max(0, Math.min(8, Number.isNaN(iv) ? 0 : iv))));
+              pushDiag("error", "wml", "ECMA-376 §17.3.1.12", part, `Invalid paragraph numbering level ilvl='${iv}'.`, "Clamped ilvl to 0..8.", undefined, undefined, apply);
             }
           }
           if (numIdEl && numDoc) {
             const nid = getAttr(numIdEl, "w:val") ?? "";
             if (nid && nid !== "0" && !validNumIds.has(nid)) {
-              pPr.children = pPr.children.filter((c) => c !== numPr);
-              pushDiag("error", "wml", "ECMA-376 §17.3.1.19", part, `Paragraph references nonexistent numbering numId='${nid}'.`, "Removed dangling <w:numPr>.");
+              const apply = canApply("wml", "error");
+              if (apply) pPr.children = pPr.children.filter((c) => c !== numPr);
+              pushDiag("error", "wml", "ECMA-376 §17.3.1.19", part, `Paragraph references nonexistent numbering numId='${nid}'.`, "Removed dangling <w:numPr>.", undefined, undefined, apply);
             }
           }
         }
@@ -1697,10 +1883,15 @@ export function repairWordprocessingML(
             const ch = node.children[i];
             if (ch.kind === "element" && ch.ln === "hyperlink") {
               if (insideLink) {
-                mutated = true;
-                pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, "Illegal nested <w:hyperlink> inside another <w:hyperlink>.", "Flattened inner hyperlink while preserving its formatted runs.");
+                const apply = canApply("crossref", "error");
+                pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, "Illegal nested <w:hyperlink> inside another <w:hyperlink>.", "Flattened inner hyperlink while preserving its formatted runs.", undefined, undefined, apply);
                 flattenNestedHyperlinks(ch, true);
-                for (const sub of ch.children) out.push(sub);
+                if (apply) {
+                  mutated = true;
+                  for (const sub of ch.children) out.push(sub);
+                } else {
+                  out.push(ch);
+                }
               } else {
                 flattenNestedHyperlinks(ch, true);
                 out.push(ch);
@@ -1744,37 +1935,63 @@ export function repairWordprocessingML(
 
       if (needsRunRewrite) {
         const nextR: XmlNode[] = [];
+        let runChanged = false;
         for (let i = 0; i < r.children.length; i++) {
           const ch = r.children[i];
           if (ch.kind === "text") {
-            if (ch.value.trim().length === 0) continue;
-            pushDiag("error", "wml", "ECMA-376 §17.3.2.25", part, `Bare text directly inside <w:r>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:t>.");
-            nextR.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)]));
+            if (ch.value.trim().length === 0) {
+              if (!filter.enabledIds) {
+                runChanged = true;
+                continue;
+              }
+              nextR.push(ch);
+              continue;
+            }
+            const apply = canApply("wml", "error");
+            pushDiag("error", "wml", "ECMA-376 §17.3.2.25", part, `Bare text directly inside <w:r>: "${ch.value.slice(0, 40)}".`, "Wrapped bare text inside <w:t>.", undefined, undefined, apply);
+            if (apply) {
+              runChanged = true;
+              nextR.push(makeElement("w:t", { "xml:space": "preserve" }, [makeText(ch.value)]));
+            } else {
+              nextR.push(ch);
+            }
             continue;
           }
           const ln = ch.ln;
           if (ln === "footnoteReference" && hasFnPart) {
             const fid = getAttr(ch, "w:id") ?? "";
             if (!validFootnoteIds.has(fid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.11.14", part, `Dangling <w:footnoteReference w:id="${fid}"/> not found in word/footnotes.xml.`, "Removed dangling footnote reference.");
-              continue;
+              const apply = canApply("wml", "error");
+              pushDiag("error", "wml", "ECMA-376 §17.11.14", part, `Dangling <w:footnoteReference w:id="${fid}"/> not found in word/footnotes.xml.`, "Removed dangling footnote reference.", undefined, undefined, apply);
+              if (apply) {
+                runChanged = true;
+                continue;
+              }
             }
           } else if (ln === "endnoteReference" && hasEnPart) {
             const eid = getAttr(ch, "w:id") ?? "";
             if (!validEndnoteIds.has(eid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.11.7", part, `Dangling <w:endnoteReference w:id="${eid}"/> not found in word/endnotes.xml.`, "Removed dangling endnote reference.");
-              continue;
+              const apply = canApply("wml", "error");
+              pushDiag("error", "wml", "ECMA-376 §17.11.7", part, `Dangling <w:endnoteReference w:id="${eid}"/> not found in word/endnotes.xml.`, "Removed dangling endnote reference.", undefined, undefined, apply);
+              if (apply) {
+                runChanged = true;
+                continue;
+              }
             }
           } else if (ln === "commentReference" && hasCmPart) {
             const cid = getAttr(ch, "w:id") ?? "";
             if (!validCommentIds.has(cid)) {
-              pushDiag("error", "wml", "ECMA-376 §17.13.4.5", part, `Dangling <w:commentReference w:id="${cid}"/> not found in word/comments.xml.`, "Removed dangling comment reference.");
-              continue;
+              const apply = canApply("wml", "error");
+              pushDiag("error", "wml", "ECMA-376 §17.13.4.5", part, `Dangling <w:commentReference w:id="${cid}"/> not found in word/comments.xml.`, "Removed dangling comment reference.", undefined, undefined, apply);
+              if (apply) {
+                runChanged = true;
+                continue;
+              }
             }
           }
           nextR.push(ch);
         }
-        r.children = nextR;
+        if (runChanged) r.children = nextR;
       }
 
       normalizePrPosition(r, "rPr", part);
@@ -1788,11 +2005,13 @@ export function repairWordprocessingML(
           if (val) {
             const norm = sanitizeColorHex(val);
             if (!norm) {
-              color.attrs.set("w:val", "auto");
-              pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Invalid run color value '${val}'.`, 'Normalized w:color to "auto".');
+              const apply = canApply("wml", "warning");
+              if (apply) color.attrs.set("w:val", "auto");
+              pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Invalid run color value '${val}'.`, 'Normalized w:color to "auto".', undefined, undefined, apply);
             } else if (norm !== val) {
-              color.attrs.set("w:val", norm);
-              pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Non-canonical run color '${val}'.`, `Normalized w:color to '${norm}'.`);
+              const apply = canApply("wml", "warning");
+              if (apply) color.attrs.set("w:val", norm);
+              pushDiag("warning", "wml", "ECMA-376 §17.3.2.6", part, `Non-canonical run color '${val}'.`, `Normalized w:color to '${norm}'.`, undefined, undefined, apply);
             }
           }
         }
@@ -1800,23 +2019,27 @@ export function repairWordprocessingML(
           const szTag = si === 0 ? "sz" : "szCs";
           const sz = firstChild(rPr, szTag);
           if (sz) {
-            const sv = parseInt(getAttr(sz, "w:val") ?? "", 10);
+            const rawSzVal = getAttr(sz, "w:val");
+            const sv = parseInt(rawSzVal ?? "", 10);
             if (Number.isNaN(sv) || sv <= 0 || sv > 3276) {
-              sz.attrs.set("w:val", "22");
-              pushDiag("warning", "wml", "ECMA-376 §17.3.2.38", part, `Invalid font size <w:${szTag} w:val="${getAttr(sz, "w:val")}"/>.`, "Reset font size to 22 half-points (11 pt).");
+              const apply = canApply("wml", "warning");
+              if (apply) sz.attrs.set("w:val", "22");
+              pushDiag("warning", "wml", "ECMA-376 §17.3.2.38", part, `Invalid font size <w:${szTag} w:val="${rawSzVal ?? ""}"/>.`, "Reset font size to 22 half-points (11 pt).", undefined, undefined, apply);
             }
           }
         }
       }
 
-      for (let i = 0; i < r.children.length; i++) {
-        const ch = r.children[i];
-        if (ch.kind === "element" && (ch.ln === "t" || ch.ln === "instrText")) {
-          if (ch.attrs.get("xml:space") !== "preserve") {
-            const txt = getTextContent(ch);
-            if (txt.length > 0 && (txt.charCodeAt(0) <= 32 || txt.charCodeAt(txt.length - 1) <= 32 || txt.includes("  "))) {
-              ch.attrs.set("xml:space", "preserve");
-              markDirty(part);
+      if (!filter.enabledIds) {
+        for (let i = 0; i < r.children.length; i++) {
+          const ch = r.children[i];
+          if (ch.kind === "element" && (ch.ln === "t" || ch.ln === "instrText")) {
+            if (ch.attrs.get("xml:space") !== "preserve") {
+              const txt = getTextContent(ch);
+              if (txt.length > 0 && (txt.charCodeAt(0) <= 32 || txt.charCodeAt(txt.length - 1) <= 32 || txt.includes("  "))) {
+                ch.attrs.set("xml:space", "preserve");
+                markDirty(part);
+              }
             }
           }
         }
@@ -1828,22 +2051,31 @@ export function repairWordprocessingML(
       const openComments = new Map<string, XmlElement>();
       const repairCommentRanges = (node: XmlElement) => {
         const next: XmlNode[] = [];
+        let changed = false;
         for (const ch of node.children) {
           if (ch.kind === "element") {
             const ln = ch.ln;
             if (ln === "commentRangeStart") {
               const cid = getAttr(ch, "w:id") ?? "";
               if (hasCmPart && !validCommentIds.has(cid)) {
-                pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Orphan <w:commentRangeStart w:id="${cid}"/> points to nonexistent comment.`, "Removed dangling commentRangeStart.");
-                continue;
+                const apply = canApply("wml", "error");
+                pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Orphan <w:commentRangeStart w:id="${cid}"/> points to nonexistent comment.`, "Removed dangling commentRangeStart.", undefined, undefined, apply);
+                if (apply) {
+                  changed = true;
+                  continue;
+                }
               }
               openComments.set(cid, node);
               next.push(ch);
             } else if (ln === "commentRangeEnd") {
               const cid = getAttr(ch, "w:id") ?? "";
               if (!openComments.has(cid)) {
-                pushDiag("error", "wml", "ECMA-376 §17.13.4.3", part, `Orphan <w:commentRangeEnd w:id="${cid}"/> has no matching commentRangeStart.`, "Removed orphaned commentRangeEnd.");
-                continue;
+                const apply = canApply("wml", "error");
+                pushDiag("error", "wml", "ECMA-376 §17.13.4.3", part, `Orphan <w:commentRangeEnd w:id="${cid}"/> has no matching commentRangeStart.`, "Removed orphaned commentRangeEnd.", undefined, undefined, apply);
+                if (apply) {
+                  changed = true;
+                  continue;
+                }
               }
               openComments.delete(cid);
               next.push(ch);
@@ -1855,12 +2087,13 @@ export function repairWordprocessingML(
             next.push(ch);
           }
         }
-        node.children = next;
+        if (changed) node.children = next;
       };
       repairCommentRanges(targetContainer);
       for (const [cid, parentNode] of openComments.entries()) {
-        parentNode.children.push(makeElement("w:commentRangeEnd", { "w:id": cid }));
-        pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Unclosed <w:commentRangeStart w:id="${cid}"/>.`, `Inserted matching <w:commentRangeEnd w:id="${cid}"/>.`);
+        const apply = canApply("wml", "error");
+        if (apply) parentNode.children.push(makeElement("w:commentRangeEnd", { "w:id": cid }));
+        pushDiag("error", "wml", "ECMA-376 §17.13.4.4", part, `Unclosed <w:commentRangeStart w:id="${cid}"/>.`, `Inserted matching <w:commentRangeEnd w:id="${cid}"/>.`, undefined, undefined, apply);
       }
     }
 
@@ -1871,6 +2104,7 @@ export function repairWordprocessingML(
 
       const repairBookmarksWalk = (node: XmlElement) => {
         const next: XmlNode[] = [];
+        let changed = false;
         for (const ch of node.children) {
           if (ch.kind === "element") {
             const ln = ch.ln;
@@ -1878,32 +2112,49 @@ export function repairWordprocessingML(
               const rawId = getAttr(ch, "w:id") ?? "";
               let bmName = (getAttr(ch, "w:name") ?? "").trim();
               if (!bmName) {
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `<w:bookmarkStart w:id="${rawId}"/> has empty w:name.`, "Removed nameless bookmarkStart.");
-                continue;
+                const apply = canApply("crossref", "error");
+                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `<w:bookmarkStart w:id="${rawId}"/> has empty w:name.`, "Removed nameless bookmarkStart.", undefined, undefined, apply);
+                if (apply) {
+                  changed = true;
+                  continue;
+                }
               }
               const cleanName = bmName.replace(/[^\w.-]/g, "_").slice(0, 40);
-              if (cleanName !== bmName) {
-                globalRenamedBmNames.set(bmName, cleanName);
-                pushDiag("warning", "crossref", "ECMA-376 §17.13.6.2", part, `Bookmark name '${bmName}' contained invalid characters or exceeded 40 chars.`, `Normalized bookmark name to '${cleanName}'.`);
-                bmName = cleanName;
+              if (bmName && cleanName !== bmName) {
+                const apply = canApply("crossref", "warning");
+                const origName = bmName;
+                if (apply) {
+                  globalRenamedBmNames.set(bmName, cleanName);
+                  bmName = cleanName;
+                  ch.attrs.set("w:name", bmName);
+                }
+                pushDiag("warning", "crossref", "ECMA-376 §17.13.6.2", part, `Bookmark name '${origName}' contained invalid characters or exceeded 40 chars.`, `Normalized bookmark name to '${cleanName}'.`, undefined, undefined, apply);
               }
               const lowerName = bmName.toLowerCase();
-              if (usedBmNamesLocal.has(lowerName) && bmName !== "_GoBack") {
+              if (bmName && usedBmNamesLocal.has(lowerName) && bmName !== "_GoBack") {
+                const apply = canApply("crossref", "error");
+                const origName = bmName;
                 const count = usedBmNamesLocal.get(lowerName)! + 1;
                 usedBmNamesLocal.set(lowerName, count);
                 const dedupName = `${bmName.slice(0, 36)}_${count}`;
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate bookmark name '${bmName}'.`, `Renamed duplicate bookmark to '${dedupName}'.`);
-                bmName = dedupName;
-              } else {
+                if (apply) {
+                  bmName = dedupName;
+                  ch.attrs.set("w:name", bmName);
+                }
+                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate bookmark name '${origName}'.`, `Renamed duplicate bookmark to '${dedupName}'.`, undefined, undefined, apply);
+              } else if (bmName) {
                 usedBmNamesLocal.set(lowerName, 1);
               }
-              ch.attrs.set("w:name", bmName);
 
               let newId = rawId;
               if (!/^\d+$/.test(rawId) || globalUsedBmIds.has(rawId)) {
-                newId = allocGlobalBmId();
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate or invalid bookmark w:id="${rawId}" on '${bmName}'.`, `Reassigned unique bookmark w:id="${newId}".`);
-                ch.attrs.set("w:id", newId);
+                const apply = canApply("crossref", "error");
+                const candId = allocGlobalBmId();
+                if (apply) {
+                  newId = candId;
+                  ch.attrs.set("w:id", newId);
+                }
+                pushDiag("error", "crossref", "ECMA-376 §17.13.6.2", part, `Duplicate or invalid bookmark w:id="${rawId}" on '${bmName}'.`, `Reassigned unique bookmark w:id="${candId}".`, undefined, undefined, apply);
               } else {
                 globalUsedBmIds.add(newId);
               }
@@ -1914,11 +2165,16 @@ export function repairWordprocessingML(
               const rawId = getAttr(ch, "w:id") ?? "";
               const match = openBookmarks.get(rawId);
               if (!match) {
-                pushDiag("error", "crossref", "ECMA-376 §17.13.6.1", part, `Orphaned <w:bookmarkEnd w:id="${rawId}"/> has no matching <w:bookmarkStart>.`, "Removed orphaned bookmarkEnd.");
-                continue;
+                const apply = canApply("crossref", "error");
+                pushDiag("error", "crossref", "ECMA-376 §17.13.6.1", part, `Orphaned <w:bookmarkEnd w:id="${rawId}"/> has no matching <w:bookmarkStart>.`, "Removed orphaned bookmarkEnd.", undefined, undefined, apply);
+                if (apply) {
+                  changed = true;
+                  continue;
+                }
+              } else {
+                if (match.newId !== rawId) ch.attrs.set("w:id", match.newId);
+                openBookmarks.delete(rawId);
               }
-              ch.attrs.set("w:id", match.newId);
-              openBookmarks.delete(rawId);
               next.push(ch);
             } else {
               if (ch.children.length > 0) repairBookmarksWalk(ch);
@@ -1928,12 +2184,13 @@ export function repairWordprocessingML(
             next.push(ch);
           }
         }
-        node.children = next;
+        if (changed) node.children = next;
       };
       repairBookmarksWalk(targetContainer);
 
       for (const [, info] of openBookmarks.entries()) {
-        info.parent.children.push(makeElement("w:bookmarkEnd", { "w:id": info.newId }));
+        const apply = canApply("crossref", "error");
+        if (apply) info.parent.children.push(makeElement("w:bookmarkEnd", { "w:id": info.newId }));
         pushDiag(
           "error",
           "crossref",
@@ -1941,6 +2198,9 @@ export function repairWordprocessingML(
           part,
           `Unclosed <w:bookmarkStart w:id="${info.newId}" w:name="${info.name}"/> missing matching <w:bookmarkEnd>.`,
           `Inserted closing <w:bookmarkEnd w:id="${info.newId}"/>.`,
+          undefined,
+          undefined,
+          apply,
         );
       }
     }
@@ -1948,7 +2208,7 @@ export function repairWordprocessingML(
     // Evaluate SEQ fields FIRST (Full Repair mode only)
     if (!criticalOnly && hasSeqOrFields) {
       for (let i = 0; i < fieldParagraphs.length; i++) {
-        evaluateSeqFieldsInParagraph(fieldParagraphs[i], seqCounters, part, pushDiag, markDirty);
+        evaluateSeqFieldsInParagraph(fieldParagraphs[i], seqCounters, part, pushDiag, markDirty, canApply);
       }
     }
 
@@ -2103,6 +2363,7 @@ export function repairWordprocessingML(
   const resolveReferenceTarget = (
     rawTarget: string,
     hintText = "",
+    allowCreate = true,
   ): { info: BookmarkInfo | null; repairedName?: string; createdOnTarget?: string } => {
     const t = globalRenamedBmNames.get(rawTarget) ?? rawTarget;
     const exact = globalBmByName.get(t);
@@ -2135,6 +2396,13 @@ export function repairWordprocessingML(
             return { info: globalBmByName.get(hit.bmName)!, repairedName: hit.bmName };
           }
           const bmName = t.startsWith("_Ref") ? t : `${kind}_${num.replace(/\./g, "_")}`;
+          if (!allowCreate) {
+            return {
+              info: { id: "0", name: bmName, part: hit.part, paragraphIndex: globalParagraphOrder.get(hit.p) ?? -1, text: hit.fullText, isHeading: false },
+              repairedName: bmName,
+              createdOnTarget: `caption '${hit.fullText.slice(0, 50)}'`,
+            };
+          }
           const created = attachBookmarkToParagraph(hit.p, hit.part, bmName, hit.fullText, false);
           hit.bmName = created.name;
           return { info: created, repairedName: created.name, createdOnTarget: `caption '${hit.fullText.slice(0, 50)}'` };
@@ -2153,6 +2421,13 @@ export function repairWordprocessingML(
           return { info: globalBmByName.get(hObj.bmName)!, repairedName: hObj.bmName };
         }
         const bmName = t || `h_${hObj.level}_${hNorm.slice(0, 24)}`;
+        if (!allowCreate) {
+          return {
+            info: { id: "0", name: bmName, part: hObj.part, paragraphIndex: globalParagraphOrder.get(hObj.p) ?? -1, text: hObj.text, isHeading: true, headingLevel: hObj.level },
+            repairedName: bmName,
+            createdOnTarget: `heading '${hObj.text}'`,
+          };
+        }
         const created = attachBookmarkToParagraph(hObj.p, hObj.part, bmName, hObj.text, true, hObj.level);
         hObj.bmName = created.name;
         return { info: created, repairedName: created.name, createdOnTarget: `heading '${hObj.text}'` };
@@ -2167,7 +2442,15 @@ export function repairWordprocessingML(
           if (cap.bmName && globalBmByName.has(cap.bmName)) {
             return { info: globalBmByName.get(cap.bmName)!, repairedName: cap.bmName };
           }
-          const created = attachBookmarkToParagraph(cap.p, cap.part, t || cap.labelKey, cap.fullText, false);
+          const bmName = t || cap.labelKey;
+          if (!allowCreate) {
+            return {
+              info: { id: "0", name: bmName, part: cap.part, paragraphIndex: globalParagraphOrder.get(cap.p) ?? -1, text: cap.fullText, isHeading: false },
+              repairedName: bmName,
+              createdOnTarget: `caption '${cap.fullText.slice(0, 50)}'`,
+            };
+          }
+          const created = attachBookmarkToParagraph(cap.p, cap.part, bmName, cap.fullText, false);
           cap.bmName = created.name;
           return { info: created, repairedName: created.name, createdOnTarget: `caption '${cap.fullText.slice(0, 50)}'` };
         }
@@ -2303,14 +2586,22 @@ export function repairWordprocessingML(
             const rel = relById.get(rid);
             if (rel) {
               if (!criticalOnly && rel.type !== REL_TYPES.hyperlink && !/\/hyperlink$/i.test(rel.type)) {
-                rel.type = REL_TYPES.hyperlink;
-                markDirty(relsPathForPart(part));
-                pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Relationship '${rid}' referenced by <w:hyperlink> had wrong Type '${rel.type}'.`, "Corrected relationship Type to OOXML hyperlink URI.", undefined, undefined, true, hlCtx);
+                const apply = canApply("crossref", "error");
+                const origType = rel.type;
+                if (apply) {
+                  rel.type = REL_TYPES.hyperlink;
+                  markDirty(relsPathForPart(part));
+                }
+                pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `Relationship '${rid}' referenced by <w:hyperlink> had wrong Type '${origType}'.`, "Corrected relationship Type to OOXML hyperlink URI.", undefined, undefined, apply, hlCtx);
               }
               if (!criticalOnly && !displayText && findAll(ch, "drawing").length === 0) {
-                displayText = rel.target;
-                ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
-                pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> had empty visible text.`, `Populated display text from Target '${displayText}'.`, undefined, undefined, true, hlCtx);
+                const apply = canApply("crossref", "warning");
+                const targetText = rel.target;
+                if (apply) {
+                  displayText = targetText;
+                  ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
+                }
+                pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink r:id="${rid}"> had empty visible text.`, `Populated display text from Target '${targetText}'.`, undefined, undefined, apply, hlCtx);
               }
               hyperlinks.push({
                 part,
@@ -2326,13 +2617,16 @@ export function repairWordprocessingML(
             }
 
             if (anchor) {
-              ch.attrs.delete("r:id");
-              markDirty(part);
-              const res = criticalOnly ? { info: globalBmByName.get(anchor) ?? null } : resolveReferenceTarget(anchor, displayText);
+              const apply = canApply("crossref", "critical");
+              const res = criticalOnly ? { info: globalBmByName.get(anchor) ?? null } : resolveReferenceTarget(anchor, displayText, apply);
               if (res.info) {
-                if (!criticalOnly && res.repairedName) ch.attrs.set("w:anchor", res.repairedName);
-                pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had dangling r:id="${rid}", kept valid internal w:anchor="${res.info.name}".`, "Removed dangling r:id and preserved internal anchor.", undefined, undefined, true, hlCtx);
-                hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "repaired", note: "Removed dangling r:id" });
+                if (apply) {
+                  ch.attrs.delete("r:id");
+                  markDirty(part);
+                  if (!criticalOnly && res.repairedName) ch.attrs.set("w:anchor", res.repairedName);
+                }
+                pushDiag("critical", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had dangling r:id="${rid}", kept valid internal w:anchor="${res.info.name}".`, "Removed dangling r:id and preserved internal anchor.", undefined, undefined, apply, hlCtx);
+                hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: apply ? "repaired" : "unwrapped", note: apply ? "Removed dangling r:id" : "Skipped (unchecked)" });
                 keepIfMutated(ch);
                 continue;
               }
@@ -2396,15 +2690,16 @@ export function repairWordprocessingML(
               keepIfMutated(ch);
               continue;
             }
-            const res = resolveReferenceTarget(anchor, displayText);
+            const applyResolve = canApply("crossref", "error");
+            const res = resolveReferenceTarget(anchor, displayText, applyResolve);
             if (res.info) {
-              if (!displayText && findAll(ch, "drawing").length === 0) {
+              if (!displayText && findAll(ch, "drawing").length === 0 && !filter.enabledIds) {
                 displayText = res.info.text || res.info.name;
                 ch.children.push(makeElement("w:r", {}, [makeElement("w:t", { "xml:space": "preserve" }, [makeText(displayText)])]));
                 markDirty(part);
               }
               if (res.repairedName && res.repairedName !== anchor) {
-                ch.attrs.set("w:anchor", res.repairedName);
+                if (applyResolve) ch.attrs.set("w:anchor", res.repairedName);
                 pushDiag(
                   "error",
                   "crossref",
@@ -2416,10 +2711,10 @@ export function repairWordprocessingML(
                     : `Rebound w:anchor from '${anchor}' to matching bookmark '${res.repairedName}'.`,
                   undefined,
                   undefined,
-                  true,
+                  applyResolve,
                   hlCtx,
                 );
-                hyperlinks.push({ part, kind: "internal", anchor: res.repairedName, target: `#${res.repairedName}`, displayText, status: "repaired", note: `Matched '${anchor}' -> '${res.repairedName}'` });
+                hyperlinks.push({ part, kind: "internal", anchor: applyResolve ? res.repairedName : anchor, target: `#${applyResolve ? res.repairedName : anchor}`, displayText, status: applyResolve ? "repaired" : "unwrapped", note: applyResolve ? `Matched '${anchor}' -> '${res.repairedName}'` : "Skipped (unchecked)" });
               } else if (res.createdOnTarget) {
                 pushDiag(
                   "error",
@@ -2430,16 +2725,17 @@ export function repairWordprocessingML(
                   `Inserted bookmark '${res.info.name}' on target so cross-reference resolves live.`,
                   undefined,
                   undefined,
-                  true,
+                  applyResolve,
                   hlCtx,
                 );
-                hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "repaired", note: `Created bookmark on ${res.createdOnTarget}` });
+                hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: applyResolve ? "repaired" : "unwrapped", note: applyResolve ? `Created bookmark on ${res.createdOnTarget}` : "Skipped (unchecked)" });
               } else {
                 hyperlinks.push({ part, kind: "internal", anchor: res.info.name, target: `#${res.info.name}`, displayText, status: "valid" });
               }
               keepIfMutated(ch);
               continue;
             } else {
+              const applyUnwrap = canApply("crossref", "warning");
               pushDiag(
                 "warning",
                 "crossref",
@@ -2449,31 +2745,43 @@ export function repairWordprocessingML(
                 "Unwrapped broken internal anchor while preserving formatted text.",
                 undefined,
                 undefined,
-                true,
+                applyUnwrap,
                 hlCtx,
               );
-              hyperlinks.push({ part, kind: "internal", anchor, target: `#${anchor}`, displayText, status: "unwrapped", note: "Target bookmark not found" });
-              const arr = ensureNext(i);
-              for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+              hyperlinks.push({ part, kind: "internal", anchor, target: `#${anchor}`, displayText, status: "unwrapped", note: applyUnwrap ? "Target bookmark not found" : "Skipped (unchecked)" });
+              if (applyUnwrap) {
+                const arr = ensureNext(i);
+                for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+              } else {
+                keepIfMutated(ch);
+              }
               continue;
             }
           }
 
           if (!criticalOnly && isLikelyExternalUri(displayText)) {
+            const apply = canApply("crossref", "error");
             const sanitized = sanitizeExternalUri(displayText);
             const newId = nextRelId(partRels);
-            const newRel: Relationship = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
-            partRels.push(newRel);
-            relById.set(newId, newRel);
-            markDirty(relsPathForPart(part));
-            ch.attrs.set("r:id", newId);
-            pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had neither r:id nor w:anchor, recovered URL '${sanitized.uri}' from text.`, `Created External rel ${newId}.`, undefined, undefined, true, hlCtx);
-            hyperlinks.push({ part, kind: "external", rId: newId, target: sanitized.uri, displayText, status: "repaired" });
+            if (apply) {
+              const newRel: Relationship = { id: newId, type: REL_TYPES.hyperlink, target: sanitized.uri, targetMode: "External" };
+              partRels.push(newRel);
+              relById.set(newId, newRel);
+              markDirty(relsPathForPart(part));
+              ch.attrs.set("r:id", newId);
+            }
+            pushDiag("error", "crossref", "ECMA-376 §17.16.22", part, `<w:hyperlink> had neither r:id nor w:anchor, recovered URL '${sanitized.uri}' from text.`, `Created External rel ${newId}.`, undefined, undefined, apply, hlCtx);
+            hyperlinks.push({ part, kind: "external", rId: apply ? newId : undefined, target: sanitized.uri, displayText, status: apply ? "repaired" : "unwrapped" });
             keepIfMutated(ch);
           } else if (!criticalOnly) {
-            pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, "<w:hyperlink> had neither r:id nor w:anchor.", "Unwrapped empty hyperlink wrapper.", undefined, undefined, true, hlCtx);
-            const arr = ensureNext(i);
-            for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+            const apply = canApply("crossref", "warning");
+            pushDiag("warning", "crossref", "ECMA-376 §17.16.22", part, "<w:hyperlink> had neither r:id nor w:anchor.", "Unwrapped empty hyperlink wrapper.", undefined, undefined, apply, hlCtx);
+            if (apply) {
+              const arr = ensureNext(i);
+              for (let k = 0; k < ch.children.length; k++) arr.push(ch.children[k]);
+            } else {
+              keepIfMutated(ch);
+            }
           } else {
             keepIfMutated(ch);
           }
@@ -2597,9 +2905,12 @@ export function repairWordprocessingML(
                       } else if (ftype === "separate") {
                         if (storyFieldStack.length === 0) {
                           if (!criticalOnly) {
-                            containerMutated = true;
-                            pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="separate"/> without opening begin.', "Removed orphaned separate field marker.", undefined, undefined, true, paraMetaByPart.get(p));
-                            continue;
+                            const apply = canApply("crossref", "error");
+                            pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="separate"/> without opening begin.', "Removed orphaned separate field marker.", undefined, undefined, apply, paraMetaByPart.get(p));
+                            if (apply) {
+                              containerMutated = true;
+                              continue;
+                            }
                           }
                           cleanedChildren.push(c);
                           continue;
@@ -2610,9 +2921,12 @@ export function repairWordprocessingML(
                       } else if (ftype === "end") {
                         if (storyFieldStack.length === 0) {
                           if (!criticalOnly) {
-                            containerMutated = true;
-                            pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="end"/> without opening begin.', "Removed orphaned end field marker.", undefined, undefined, true, paraMetaByPart.get(p));
-                            continue;
+                            const apply = canApply("crossref", "error");
+                            pushDiag("error", "crossref", "ECMA-376 §17.16.18", part, 'Stray <w:fldChar w:fldCharType="end"/> without opening begin.', "Removed orphaned end field marker.", undefined, undefined, apply, paraMetaByPart.get(p));
+                            if (apply) {
+                              containerMutated = true;
+                              continue;
+                            }
                           }
                           cleanedChildren.push(c);
                           continue;
@@ -2632,6 +2946,8 @@ export function repairWordprocessingML(
                               crossRefs,
                               pushDiag,
                               markDirty,
+                              canApply,
+                              Boolean(filter.enabledIds),
                             )
                           ) {
                             containerMutated = true;
@@ -2661,24 +2977,31 @@ export function repairWordprocessingML(
                   const parsed = parseFieldInstruction(instr);
                   const origDisplay = getParagraphVisibleText(fs).trim();
                   if (parsed && (parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF")) {
-                    const res = resolveReferenceTarget(parsed.target, origDisplay);
+                    const applyTarget = canApply("crossref", "error");
+                    const res = resolveReferenceTarget(parsed.target, origDisplay, applyTarget);
                     if (res.info) {
                       let status: CrossRefAudit["status"] = "valid";
                       let resolvedText = origDisplay;
                       if (res.repairedName && res.repairedName !== parsed.target) {
-                        const newInstr = instr.replace(parsed.target, res.repairedName);
-                        fs.attrs.set("w:instr", newInstr);
-                        status = "repaired";
-                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted missing bookmark '${parsed.target}'.`, `Rebound field to bookmark '${res.repairedName}'.`);
+                        if (applyTarget) {
+                          const newInstr = instr.replace(parsed.target, res.repairedName);
+                          fs.attrs.set("w:instr", newInstr);
+                          status = "repaired";
+                        }
+                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted missing bookmark '${parsed.target}'.`, `Rebound field to bookmark '${res.repairedName}'.`, undefined, undefined, applyTarget);
                       } else if (res.createdOnTarget) {
-                        status = "repaired";
-                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted deleted bookmark '${parsed.target}'.`, `Auto-inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`);
+                        if (applyTarget) status = "repaired";
+                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple field '${instr}' targeted deleted bookmark '${parsed.target}'.`, `Auto-inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`, undefined, undefined, applyTarget);
                       }
                       if (parsed.kind === "REF" && (!origDisplay || /Error!/i.test(origDisplay))) {
-                        resolvedText = computeRefDisplayText(parsed, res.info, pOrder);
-                        replaceSimpleFieldText(fs, resolvedText);
-                        status = "repaired";
-                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple REF field '${instr}' had broken/stale cached text '${origDisplay}'.`, `Updated cached cross-reference text to '${resolvedText}'.`);
+                        const applyText = canApply("crossref", "error");
+                        const nextText = computeRefDisplayText(parsed, res.info, pOrder);
+                        if (applyText) {
+                          resolvedText = nextText;
+                          replaceSimpleFieldText(fs, resolvedText);
+                          status = "repaired";
+                        }
+                        pushDiag("error", "crossref", "ECMA-376 §17.16.20", part, `Simple REF field '${instr}' had broken/stale cached text '${origDisplay}'.`, `Updated cached cross-reference text to '${nextText}'.`, undefined, undefined, applyText);
                       }
                       crossRefs.push({
                         part,
@@ -2783,6 +3106,8 @@ export function repairWordprocessingML(
             crossRefs,
             pushDiag,
             markDirty,
+            canApply,
+            Boolean(filter.enabledIds),
           );
         }
       }
@@ -2875,8 +3200,12 @@ function evaluateSeqFieldsInParagraph(
     part: string,
     message: string,
     fixApplied: string,
+    beforeSnippet?: string,
+    afterSnippet?: string,
+    repaired?: boolean,
   ) => void,
   markDirty: (part: string) => void,
+  canApply: (layer: "wml" | "crossref" | "media", severity: Severity) => boolean,
 ) {
   // Handle <w:fldSimple w:instr="SEQ Figure \* ARABIC">
   for (const fs of childElements(p, "fldSimple")) {
@@ -2888,10 +3217,13 @@ function evaluateSeqFieldsInParagraph(
       seqCounters.set(key, nextVal);
       const curText = getParagraphVisibleText(fs).trim();
       if (!curText || /Error!/i.test(curText) || curText !== String(nextVal)) {
-        replaceSimpleFieldText(fs, String(nextVal));
-        markDirty(part);
+        const apply = canApply("crossref", "warning");
+        if (apply) {
+          replaceSimpleFieldText(fs, String(nextVal));
+          markDirty(part);
+        }
         if (curText && curText !== String(nextVal)) {
-          pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
+          pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`, undefined, undefined, apply);
         }
       }
     }
@@ -2923,13 +3255,16 @@ function evaluateSeqFieldsInParagraph(
           seqCounters.set(key, nextVal);
           const curText = resultRuns.map((r) => getParagraphVisibleText(r)).join("").trim();
           if (resultRuns.length > 0 && (!curText || /Error!/i.test(curText) || curText !== String(nextVal))) {
-            const tEl = findAll(resultRuns[0], "t")[0];
-            if (tEl) {
-              tEl.children = [makeText(String(nextVal))];
-              markDirty(part);
+            const apply = canApply("crossref", "warning");
+            if (apply) {
+              const tEl = findAll(resultRuns[0], "t")[0];
+              if (tEl) {
+                tEl.children = [makeText(String(nextVal))];
+                markDirty(part);
+              }
             }
             if (curText && curText !== String(nextVal)) {
-              pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`);
+              pushDiag("warning", "crossref", "ECMA-376 §17.16.5.56 (SEQ)", part, `SEQ ${parsed.target} counter was out of sync ('${curText}' vs ${nextVal}).`, `Updated SEQ ${parsed.target} to '${nextVal}'.`, undefined, undefined, apply);
             }
           }
         }
@@ -3020,7 +3355,7 @@ function evaluateAndRepairField(
   part: string,
   callerParaOrder: number,
   coreMeta: { title: string; author: string; subject: string },
-  resolveReferenceTarget: (t: string, hintText?: string) => { info: BookmarkInfo | null; repairedName?: string; createdOnTarget?: string },
+  resolveReferenceTarget: (t: string, hintText?: string, allowCreate?: boolean) => { info: BookmarkInfo | null; repairedName?: string; createdOnTarget?: string },
   hyperlinks: HyperlinkAudit[],
   crossRefs: CrossRefAudit[],
   pushDiag: (
@@ -3035,6 +3370,8 @@ function evaluateAndRepairField(
     repaired?: boolean,
   ) => void,
   markDirty: (part: string) => void,
+  canApply: (layer: "wml" | "crossref" | "media", severity: Severity) => boolean,
+  hasExplicitFilter: boolean,
 ): boolean {
   let childrenReplaced = false;
   let instrRaw = "";
@@ -3068,14 +3405,17 @@ function evaluateAndRepairField(
   };
 
   if (parsed.kind === "REF" || parsed.kind === "PAGEREF" || parsed.kind === "NOTEREF") {
-    const res = resolveReferenceTarget(parsed.target, origDisplay);
+    const applyTarget = canApply("crossref", "error");
+    const res = resolveReferenceTarget(parsed.target, origDisplay, applyTarget);
     if (res.info) {
       let status: CrossRefAudit["status"] = "valid";
       let updatedDisplay = origDisplay;
       if (res.repairedName && res.repairedName !== parsed.target) {
-        const newInstr = instrRaw.replace(parsed.target, res.repairedName);
-        rewriteInstrRuns(field.instrRuns, newInstr);
-        status = "repaired";
+        if (applyTarget) {
+          const newInstr = instrRaw.replace(parsed.target, res.repairedName);
+          rewriteInstrRuns(field.instrRuns, newInstr);
+          status = "repaired";
+        }
         pushDiag(
           "error",
           "crossref",
@@ -3085,9 +3425,12 @@ function evaluateAndRepairField(
           res.createdOnTarget
             ? `Created bookmark '${res.repairedName}' on matching ${res.createdOnTarget} and updated field.`
             : `Rebound field target from '${parsed.target}' to bookmark '${res.repairedName}'.`,
+          undefined,
+          undefined,
+          applyTarget,
         );
       } else if (res.createdOnTarget) {
-        status = "repaired";
+        if (applyTarget) status = "repaired";
         pushDiag(
           "error",
           "crossref",
@@ -3095,6 +3438,9 @@ function evaluateAndRepairField(
           part,
           `Complex field '${parsed.raw}' targeted deleted bookmark '${parsed.target}'.`,
           `Auto-inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget} so cross-reference resolves live.`,
+          undefined,
+          undefined,
+          applyTarget,
         );
       }
 
@@ -3105,26 +3451,34 @@ function evaluateAndRepairField(
         // Also refresh out-of-sync stale REF text when bookmark text changed!
         const isStale = !isNumberOnlySwitch && !parsed.flags.includes("\\p") && origDisplay && expected && origDisplay !== expected && !expected.startsWith(origDisplay);
         if (isBroken || isStale) {
-          updatedDisplay = expected;
-          status = "repaired";
-          replaceResultRuns(updatedDisplay);
+          const sev: Severity = isBroken ? "error" : "warning";
+          const applyRefText = canApply("crossref", sev);
+          if (applyRefText) {
+            updatedDisplay = expected;
+            status = "repaired";
+            replaceResultRuns(updatedDisplay);
+          }
           pushDiag(
-            isBroken ? "error" : "warning",
+            sev,
             "crossref",
             "ECMA-376 §17.16.5.51 (REF)",
             part,
             isBroken
               ? `Cross-reference field '${parsed.raw}' had broken/error display text '${origDisplay || "<empty>"}'.`
               : `Cross-reference field '${parsed.raw}' had stale out-of-sync cached text '${origDisplay}' (target is now '${expected}').`,
-            `Updated cached cross-reference display text to '${updatedDisplay}'.`,
+            `Updated cached cross-reference display text to '${expected}'.`,
             origDisplay || "<empty>",
-            updatedDisplay,
+            expected,
+            applyRefText,
           );
         }
       } else if (parsed.kind === "PAGEREF" && (!origDisplay || /Error!/i.test(origDisplay))) {
-        updatedDisplay = "1";
-        status = "repaired";
-        replaceResultRuns("1");
+        const applyPage = canApply("crossref", "error");
+        if (applyPage) {
+          updatedDisplay = "1";
+          status = "repaired";
+          replaceResultRuns("1");
+        }
         pushDiag(
           "error",
           "crossref",
@@ -3132,6 +3486,9 @@ function evaluateAndRepairField(
           part,
           `PAGEREF field '${parsed.raw}' had error/empty text '${origDisplay || "<empty>"}'.`,
           `Resolved target bookmark '${res.info.name}' and cleared stale error text (live page number computed during two-pass layout).`,
+          undefined,
+          undefined,
+          applyPage,
         );
       }
 
@@ -3170,16 +3527,19 @@ function evaluateAndRepairField(
     const isInternalOnly = parsed.flags.includes("\\l") && (!parsed.target || parsed.target === parsed.anchor);
     if (isInternalOnly) {
       const bmTarget = parsed.anchor ?? parsed.target;
-      const res = resolveReferenceTarget(bmTarget, origDisplay);
+      const applyHl = canApply("crossref", "error");
+      const res = resolveReferenceTarget(bmTarget, origDisplay, applyHl);
       if (res.info) {
         let status: HyperlinkAudit["status"] = "valid";
         if (res.repairedName && res.repairedName !== bmTarget) {
-          rewriteInstrRuns(field.instrRuns, instrRaw.replace(bmTarget, res.repairedName));
-          status = "repaired";
-          pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted missing bookmark '${bmTarget}'.`, `Rebound field to bookmark '${res.repairedName}'.`);
+          if (applyHl) {
+            rewriteInstrRuns(field.instrRuns, instrRaw.replace(bmTarget, res.repairedName));
+            status = "repaired";
+          }
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted missing bookmark '${bmTarget}'.`, `Rebound field to bookmark '${res.repairedName}'.`, undefined, undefined, applyHl);
         } else if (res.createdOnTarget) {
-          status = "repaired";
-          pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted deleted bookmark '${bmTarget}'.`, `Inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`);
+          if (applyHl) status = "repaired";
+          pushDiag("error", "crossref", "ECMA-376 §17.16.5.25 (HYPERLINK \\l)", part, `HYPERLINK \\l field targeted deleted bookmark '${bmTarget}'.`, `Inserted bookmark '${res.info.name}' on matching ${res.createdOnTarget}.`, undefined, undefined, applyHl);
         }
         hyperlinks.push({
           part,
@@ -3203,8 +3563,12 @@ function evaluateAndRepairField(
     } else if (parsed.target) {
       const sanitized = sanitizeExternalUri(parsed.target);
       const finalUrl = sanitized.uri + (parsed.anchor && parsed.anchor !== parsed.target ? `#${parsed.anchor}` : "");
+      let applyUrl = false;
       if (sanitized.changed) {
-        rewriteInstrRuns(field.instrRuns, instrRaw.replace(parsed.target, sanitized.uri));
+        applyUrl = canApply("crossref", "error");
+        if (applyUrl) {
+          rewriteInstrRuns(field.instrRuns, instrRaw.replace(parsed.target, sanitized.uri));
+        }
         pushDiag(
           "error",
           "crossref",
@@ -3214,6 +3578,7 @@ function evaluateAndRepairField(
           `Repaired URL in field instruction to '${sanitized.uri}'.`,
           parsed.target,
           sanitized.uri,
+          applyUrl,
         );
       }
       hyperlinks.push({
@@ -3221,16 +3586,16 @@ function evaluateAndRepairField(
         kind: "field-external",
         target: finalUrl,
         displayText: origDisplay || finalUrl,
-        status: sanitized.changed ? "repaired" : "valid",
+        status: sanitized.changed ? (applyUrl ? "repaired" : "unwrapped") : "valid",
       });
     }
-  } else if (parsed.kind === "TITLE" && coreMeta.title && (!origDisplay || /Error!/i.test(origDisplay))) {
+  } else if (!hasExplicitFilter && parsed.kind === "TITLE" && coreMeta.title && (!origDisplay || /Error!/i.test(origDisplay))) {
     replaceResultRuns(coreMeta.title);
     markDirty(part);
-  } else if (parsed.kind === "AUTHOR" && coreMeta.author && (!origDisplay || /Error!/i.test(origDisplay))) {
+  } else if (!hasExplicitFilter && parsed.kind === "AUTHOR" && coreMeta.author && (!origDisplay || /Error!/i.test(origDisplay))) {
     replaceResultRuns(coreMeta.author);
     markDirty(part);
-  } else if (parsed.kind === "SUBJECT" && coreMeta.subject && (!origDisplay || /Error!/i.test(origDisplay))) {
+  } else if (!hasExplicitFilter && parsed.kind === "SUBJECT" && coreMeta.subject && (!origDisplay || /Error!/i.test(origDisplay))) {
     replaceResultRuns(coreMeta.subject);
     markDirty(part);
   }

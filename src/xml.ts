@@ -95,7 +95,7 @@ const NAMED_ENTITY_RE = /&([a-zA-Z]+);/g;
 const BARE_AMP_RE = /&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)/g;
 const XML_ENTITY_UNESC_RE = /&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z_][\w.-]*);/g;
 const ESC_TEXT_TEST = /[&<>]/;
-const ESC_ATTR_TEST = /[&<>"]/;
+const ESC_ATTR_TEST = /[&<>"\r\n\t]/;
 
 export interface XmlTextNode {
   kind: "text";
@@ -279,7 +279,14 @@ export function escapeXmlText(s: string): string {
 
 export function escapeXmlAttr(s: string): string {
   if (!ESC_ATTR_TEST.test(s)) return s;
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/\r/g, "&#xD;")
+    .replace(/\n/g, "&#xA;")
+    .replace(/\t/g, "&#x9;");
 }
 
 export function serializeXml(root: XmlElement, includeDecl = true): string {

@@ -28,8 +28,11 @@ async function runCoreStages(inputBytes: Uint8Array, filter: RepairFilter) {
   for (const d of diagnostics) {
     if (d.layer === "zip") {
       d.selectable = d.repaired && d.severity !== "info";
-      if (filter.enabledIds && d.selectable) {
-        d.repaired = filter.enabledIds.has(d.id);
+      if (filter.enabledIds) {
+        d.repaired = d.selectable ? filter.enabledIds.has(d.id) : false;
+        if (!d.repaired && d.selectable && !d.fixApplied.startsWith("Skipped")) {
+          d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
+        }
       }
     }
   }
@@ -132,56 +135,56 @@ export async function diagnoseAndRepairDocx(
     }
   }
 
-  // Stage 6: Serialize ONLY repaired/mutated XML parts; preserve untouched valid XML/.rels parts BYTE-FOR-BYTE!
+  // Stage 6: Lossless assembly — start from EVERY original entry verbatim, and ONLY overwrite parts actually mutated!
+  // If user selected 0 .docx repairs (None (0)), UNCONDITIONALLY guarantee 0 modifications and exact original inputBytes!
+  const zeroDocxRepairs = docxIds !== undefined && docxIds.size === 0;
   const repairedXml = new Map<string, string>();
-  const finalEntries = new Map<string, Uint8Array>();
+  const finalEntries = new Map<string, Uint8Array>(entries);
 
-  for (const [name, data] of entries.entries()) {
-    if (!name.toLowerCase().endsWith(".xml") && !name.toLowerCase().endsWith(".rels")) {
-      finalEntries.set(name, data);
+  if (zeroDocxRepairs) {
+    // Preserve every original XML/.rels text verbatim for the XML inspector
+    for (const [name, origText] of opc.originalXml.entries()) {
+      repairedXml.set(name, origText);
     }
-  }
-
-  for (const [name, root] of opc.xmlDocs.entries()) {
-    if (name === "[Content_Types].xml" || name.toLowerCase().endsWith(".rels")) continue;
-    const origBytes = entries.get(name);
-    if (!opc.dirtyParts.has(name) && origBytes) {
-      finalEntries.set(name, origBytes);
-      repairedXml.set(name, opc.originalXml.get(name) ?? "");
-    } else {
-      const xmlStr = serializeXml(root, true);
-      repairedXml.set(name, xmlStr);
-      finalEntries.set(name, encodeUtf8(xmlStr));
-    }
-  }
-
-  for (const [rPath, list] of opc.rels.entries()) {
-    const origBytes = entries.get(rPath);
-    if (!opc.dirtyParts.has(rPath) && origBytes) {
-      finalEntries.set(rPath, origBytes);
-      repairedXml.set(rPath, opc.originalXml.get(rPath) ?? "");
-    } else if (list.length > 0 || rPath === "_rels/.rels") {
-      const xmlStr = serializeRels(list);
-      repairedXml.set(rPath, xmlStr);
-      finalEntries.set(rPath, encodeUtf8(xmlStr));
-    }
-  }
-
-  const origCtBytes = entries.get("[Content_Types].xml");
-  if (!opc.dirtyParts.has("[Content_Types].xml") && origCtBytes) {
-    finalEntries.set("[Content_Types].xml", origCtBytes);
-    repairedXml.set("[Content_Types].xml", opc.originalXml.get("[Content_Types].xml") ?? "");
   } else {
-    const ctXml = serializeContentTypes(opc.contentTypes);
-    repairedXml.set("[Content_Types].xml", ctXml);
-    finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+    for (const [name, origText] of opc.originalXml.entries()) {
+      repairedXml.set(name, origText);
+    }
+
+    for (const [name, root] of opc.xmlDocs.entries()) {
+      if (name === "[Content_Types].xml" || name.toLowerCase().endsWith(".rels")) continue;
+      if (opc.dirtyParts.has(name) || !finalEntries.has(name)) {
+        if (opc.dirtyParts.has(name)) {
+          const xmlStr = serializeXml(root, true);
+          repairedXml.set(name, xmlStr);
+          finalEntries.set(name, encodeUtf8(xmlStr));
+        }
+      }
+    }
+
+    for (const [rPath, list] of opc.rels.entries()) {
+      if (opc.dirtyParts.has(rPath)) {
+        if (list.length > 0 || rPath === "_rels/.rels" || entries.has(rPath)) {
+          const xmlStr = serializeRels(list);
+          repairedXml.set(rPath, xmlStr);
+          finalEntries.set(rPath, encodeUtf8(xmlStr));
+        }
+      }
+    }
+
+    if (opc.dirtyParts.has("[Content_Types].xml")) {
+      const ctXml = serializeContentTypes(opc.contentTypes);
+      repairedXml.set("[Content_Types].xml", ctXml);
+      finalEntries.set("[Content_Types].xml", encodeUtf8(ctXml));
+    }
   }
 
-  const modifiedDocxParts = Array.from(opc.dirtyParts).sort();
-  const anyZipApplied = diagnostics.some((d) => d.layer === "zip" && d.repaired);
-  // If user unchecked EVERY repair for .docx (0 modified parts & 0 ZIP fixes), return original bytes verbatim!
+  const modifiedDocxParts = zeroDocxRepairs ? [] : Array.from(opc.dirtyParts).sort();
+  const anyZipApplied = zeroDocxRepairs ? false : diagnostics.some((d) => d.layer === "zip" && d.repaired);
+  // Zero-modification guarantee: if 0 parts were modified & 0 ZIP fixes applied (or None(0) selected),
+  // NEVER re-serialize or repack — return the EXACT original uploaded bytes verbatim!
   const fixedDocxBytes =
-    docxIds !== undefined && docxIds.size === 0 && modifiedDocxParts.length === 0 && !anyZipApplied
+    zeroDocxRepairs || (modifiedDocxParts.length === 0 && !anyZipApplied)
       ? new Uint8Array(inputBytes)
       : await buildCanonicalZip(finalEntries);
 
@@ -192,9 +195,17 @@ export async function diagnoseAndRepairDocx(
   const appliedPdfIds: string[] = [];
   for (const d of diagnostics) {
     const dPdf = pdfDiagById.get(d.id);
-    d.appliedToDocx = d.repaired;
-    d.appliedToPdf = dPdf ? dPdf.repaired : d.repaired;
     if (d.selectable === undefined) d.selectable = d.severity !== "info";
+    if (zeroDocxRepairs) {
+      d.repaired = false;
+      d.appliedToDocx = false;
+      if (d.selectable && !d.fixApplied.startsWith("Skipped") && !d.fixApplied.startsWith("Audit")) {
+        d.fixApplied = `Skipped (unchecked) — would apply: ${d.fixApplied}`;
+      }
+    } else {
+      d.appliedToDocx = d.repaired && d.severity !== "info";
+    }
+    d.appliedToPdf = (dPdf ? dPdf.repaired : d.repaired) && d.severity !== "info";
     if (d.appliedToDocx) appliedDocxIds.push(d.id);
     if (d.appliedToPdf) appliedPdfIds.push(d.id);
   }

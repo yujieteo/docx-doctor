@@ -929,4 +929,131 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(res.packageEntries.get("word/document.xml")).toEqual(encodeUtf8(docXml));
     expect(res.packageEntries.get("word/media/vector.pdf")).toEqual(fakePdfMedia);
   });
+
+  test("None (0) guarantees 100% byte-for-byte original .docx even with every previously ungated fault, and picking 1 fix touches ONLY that part", async () => {
+    const emptyRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/Paper [Draft 1].pdf" TargetMode="External"/>
+</Relationships>`;
+    // Override intentionally missing leading '/' on word/document.xml
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+</Types>`;
+    const numXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="99"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+  <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="999"/></w:num>
+</w:numbering>`;
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <w:body>
+    <w:p><w:r><w:t>Before mid-body sectPr</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdMissing"/><w:pgSz w:w="500" w:h="500"/></w:sectPr>
+    <w:tbl/>
+    <w:p><w:r><wps:txbx><w:txbxContent><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:txbxContent></wps:txbx></w:r></w:p>
+    <w:p><w:hyperlink r:id="rId2"><w:r><w:t>Draft Paper</w:t></w:r></w:hyperlink></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+    const baseZip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/_rels/header1.xml.rels", encodeUtf8(emptyRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/numbering.xml", encodeUtf8(numXml)],
+      ]),
+    );
+    // Append trailing bytes after EOCD so even ZIP-layer diagnostic fires!
+    const withTrailing = new Uint8Array(baseZip.length + 12);
+    withTrailing.set(baseZip, 0);
+    withTrailing.set(encodeUtf8("TRAILINGJUNK"), baseZip.length);
+
+    // 1. None (0) in BOTH Critical-Only and Full Repair modes MUST return exact original bytes!
+    for (const mode of ["critical", "full"] as const) {
+      const noneRes = await diagnoseAndRepairDocx(withTrailing, `none-${mode}.docx`, {
+        mode,
+        docxRepairIds: [],
+        pdfRepairIds: [],
+      });
+      expect(noneRes.modifiedDocxParts).toEqual([]);
+      expect(noneRes.appliedDocxIds).toEqual([]);
+      expect(noneRes.diagnostics.every((d) => !d.appliedToDocx)).toBe(true);
+      expect(noneRes.fixedDocxBytes).toEqual(withTrailing);
+      expect(noneRes.fixedDocxBytes.length).toBe(withTrailing.length);
+    }
+
+    // 2. Picking ONLY the external URI repair in Full Repair mode MUST touch ONLY word/_rels/document.xml.rels!
+    const probe = await diagnoseAndRepairDocx(baseZip, "probe.docx", { mode: "full", docxRepairIds: [] });
+    const uriDiag = probe.diagnostics.find((d) => d.part === "word/_rels/document.xml.rels" && d.message.includes("URI"))!;
+    expect(uriDiag).toBeDefined();
+
+    const oneFix = await diagnoseAndRepairDocx(baseZip, "one-fix.docx", {
+      mode: "full",
+      docxRepairIds: [uriDiag.id],
+      pdfRepairIds: [uriDiag.id],
+    });
+    expect(oneFix.modifiedDocxParts).toEqual(["word/_rels/document.xml.rels"]);
+    expect(oneFix.appliedDocxIds).toEqual([uriDiag.id]);
+    // Untouched XML and empty .rels MUST be preserved byte-for-byte (never dropped or mutated)!
+    expect(oneFix.packageEntries.get("word/document.xml")).toEqual(encodeUtf8(docXml));
+    expect(oneFix.packageEntries.get("word/numbering.xml")).toEqual(encodeUtf8(numXml));
+    expect(oneFix.packageEntries.get("[Content_Types].xml")).toEqual(encodeUtf8(ctXml));
+    expect(oneFix.packageEntries.get("word/_rels/header1.xml.rels")).toEqual(encodeUtf8(emptyRels));
+    expect(decodeUtf8(oneFix.packageEntries.get("word/_rels/document.xml.rels")!)).toContain("Paper%20%5BDraft%201%5D.pdf");
+  });
+
+  test("handles multi-MB payload + empty .rels + multiline XML attributes cleanly on both verbatim and repacked export", async () => {
+    const bigBlob = new Uint8Array(2 * 1024 * 1024); // 2 MB binary media payload
+    for (let i = 0; i < bigBlob.length; i += 4096) bigBlob[i] = (i >> 12) & 0xff;
+    // Give it a valid PDF header so media forensics treats it as valid vector media
+    bigBlob.set(encodeUtf8("%PDF-1.7\n"), 0);
+
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/Big Doc.pdf" TargetMode="External"/></Relationships>`;
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="pdf" ContentType="application/pdf"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`;
+    // Multiline XML attribute value + unescaped bare ampersand to test XML attribute escaping on serialize
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p w:rsidR="00112233"><w:hyperlink r:id="rId1" w:tooltip="Line 1&#xA;Line 2"><w:r><w:t>Big & File</w:t></w:r></w:hyperlink></w:p>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/media/huge.pdf", bigBlob],
+      ]),
+    );
+
+    // None(0) -> exact verbatim bytes
+    const resNone = await diagnoseAndRepairDocx(zip, "huge.docx", { mode: "critical", docxRepairIds: [] });
+    expect(resNone.fixedDocxBytes).toEqual(zip);
+
+    // Critical repair -> repacks 2 MB archive losslessly, escapes &#xA; in attribute, and passes round-trip!
+    const resFix = await diagnoseAndRepairDocx(zip, "huge.docx", { mode: "critical" });
+    expect(resFix.repairedXml.get("word/document.xml")).toContain('w:tooltip="Line 1&#xA;Line 2"');
+    const round2 = await diagnoseAndRepairDocx(resFix.fixedDocxBytes, "huge-fixed.docx", { mode: "critical" });
+    expect(round2.diagnostics.filter((d) => d.severity === "critical").length).toBe(0);
+    expect(round2.packageEntries.get("word/media/huge.pdf")).toEqual(bigBlob);
+  });
 });

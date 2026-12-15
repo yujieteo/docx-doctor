@@ -78,10 +78,11 @@ function downloadBlob(bytes: Uint8Array | string, filename: string, mime: string
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function formatXmlPretty(xml: string): string {
@@ -130,13 +131,19 @@ async function applyCustomSelection(nextDocxIds: Set<string>, nextPdfIds: Set<st
   state.selectedDocxIds = new Set(nextDocxIds);
   state.selectedPdfIds = new Set(nextPdfIds);
   state.usingCustomSelection = true;
-  const res = await processBytes(state.lastBytes, state.lastFilename, {
-    mode: state.repairMode,
-    docxRepairIds: state.selectedDocxIds,
-    pdfRepairIds: state.selectedPdfIds,
-  });
-  if (toast) showToast(toast);
-  return res;
+  try {
+    const res = await processBytes(state.lastBytes, state.lastFilename, {
+      mode: state.repairMode,
+      docxRepairIds: state.selectedDocxIds,
+      pdfRepairIds: state.selectedPdfIds,
+    });
+    if (toast) showToast(toast);
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Error applying selection: ${msg}`);
+    return null;
+  }
 }
 
 async function openFile(file: File): Promise<RepairResult> {
@@ -177,10 +184,16 @@ function renderTopbar(): string {
       ${
         r
           ? `
-        <button id="btnDlDocx" class="primary">Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})</button>
-        <button id="btnDlPdf" class="accent">Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
-        <button id="btnDlHtml">Export .html</button>
-        <button id="btnDlReport">Report .json</button>
+        <button id="btnDlDocx" class="primary" ${state.busy ? "disabled" : ""}>${
+          state.busy
+            ? "Rebuilding .docx…"
+            : r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0
+              ? `Export Original .docx (unmodified · ${fmtBytes(r.stats.repairedDocxBytes)})`
+              : `Export Fixed .docx (${fmtBytes(r.stats.repairedDocxBytes)})`
+        }</button>
+        <button id="btnDlPdf" class="accent" ${state.busy ? "disabled" : ""}>Export Fixed .pdf (${fmtBytes(r.stats.repairedPdfBytes)})</button>
+        <button id="btnDlHtml" ${state.busy ? "disabled" : ""}>Export .html</button>
+        <button id="btnDlReport" ${state.busy ? "disabled" : ""}>Report .json</button>
       `
           : ""
       }
@@ -249,6 +262,7 @@ function renderSummaryBar(r: RepairResult): string {
       ${s.diagnosticsBySeverity.critical > 0 ? `<span class="pill pill-crit">${s.diagnosticsBySeverity.critical} critical</span>` : ""}
       ${s.diagnosticsBySeverity.error > 0 ? `<span class="pill pill-err">${s.diagnosticsBySeverity.error} error</span>` : ""}
       ${s.diagnosticsBySeverity.warning > 0 ? `<span class="pill pill-warn">${s.diagnosticsBySeverity.warning} warn</span>` : ""}
+      ${state.error ? `<span class="pill pill-crit">Error: ${esc(state.error)}</span>` : ""}
       <button type="button" class="btn-mini" id="btnPickRepairs">Pick &amp; Choose Repairs</button>
     </div>
     <span class="elapsed-meta">${s.pageCount} pg · ${s.paragraphCount} ¶ · ${s.elapsedMs} ms</span>
@@ -727,13 +741,18 @@ function bindEvents() {
   if (!r) return;
 
   document.getElementById("btnDlDocx")?.addEventListener("click", () => {
+    const isUnmodified = r.appliedDocxIds.length === 0 && r.modifiedDocxParts.length === 0;
     const outName = `${baseNameNoExt(r.filename)}-fixed.docx`;
     downloadBlob(
       r.fixedDocxBytes,
       outName,
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
-    showToast(`Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)})`);
+    showToast(
+      isUnmodified
+        ? `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · 100% original bytes, 0 modifications)`
+        : `Exported ${outName} (${fmtBytes(r.fixedDocxBytes.length)} · ${r.modifiedDocxParts.length} part(s) modified)`,
+    );
   });
 
   document.getElementById("btnDlPdf")?.addEventListener("click", () => {
