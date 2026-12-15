@@ -2155,19 +2155,21 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         tbl.isBorderless || tbl.hasExplicitBorders ? undefined : undefined;
 
       const rowHeights: number[] = tbl.rows.map((row) => {
-        if (row.heightRule === "exact" && row.heightPt && row.heightPt > 0) return row.heightPt;
-        let maxH = Math.max(16, row.heightPt ?? 16);
+        let maxH = Math.max(14, row.heightPt ?? 16);
         let cIdx = 0;
         for (const cell of row.cells) {
           let cw = 0;
           for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx + k] ?? 60;
           if (!cell.skipped && cell.rowSpan === 1) {
-            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            const effPadL = Math.min(cell.padLeftPt, cw * 0.25);
+            const effPadR = Math.min(cell.padRightPt, cw * 0.25);
+            const innerW = Math.max(8, cw - effPadL - effPadR);
             const ch = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
             if (ch > maxH) maxH = ch;
           }
           cIdx += cell.colSpan;
         }
+        // Only honor exact row height if it's at least as tall as content (prevents text from ever getting clipped!)
         return maxH;
       });
 
@@ -2178,7 +2180,9 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           let cw = 0;
           for (let k = 0; k < cell.colSpan; k++) cw += colWidths[cIdx2 + k] ?? 60;
           if (!cell.skipped && cell.rowSpan > 1) {
-            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
+            const effPadL = Math.min(cell.padLeftPt, cw * 0.25);
+            const effPadR = Math.min(cell.padRightPt, cw * 0.25);
+            const innerW = Math.max(8, cw - effPadL - effPadR);
             const neededH = measureCellHeight(cell.blocks, innerW) + cell.padTopPt + cell.padBottomPt;
             const endRow = Math.min(tbl.rows.length - 1, rIdx2 + cell.rowSpan - 1);
             let spanSum = 0;
@@ -2215,6 +2219,15 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         const isFirstRow = rIdx === 0;
         const isLastRow = rIdx === tbl.rows.length - 1;
 
+        // Two-pass row paint: Pass 1 draws ALL cell backgrounds & borders; Pass 2 draws ALL cell text/content
+        // so an adjacent cell's opaque bgColor NEVER hides text behind a neighboring cell!
+        interface PendingCellDraw {
+          cell: TableBlock["rows"][number]["cells"][number];
+          x1: number;
+          cw: number;
+          spanH: number;
+        }
+        const pendingDraws: PendingCellDraw[] = [];
         let cIdx = 0;
         for (const cell of row.cells) {
           const x1 = colXs[cIdx] ?? tableLeft;
@@ -2248,38 +2261,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
               }
               drawCellBordersBatched(opsTarget, x1, pdfTop, x2, pdfBot, topB, botB, leftB, rightB);
             }
-
-            const innerW = Math.max(14, cw - cell.padLeftPt - cell.padRightPt);
-            let cellY = rowTopY + cell.padTopPt;
-            if (cell.vAlign === "center" || cell.vAlign === "bottom") {
-              const contentH = measureCellHeight(cell.blocks, innerW);
-              const extraV = Math.max(0, spanH - cell.padTopPt - cell.padBottomPt - contentH);
-              if (cell.vAlign === "center") cellY += extraV * 0.5;
-              else cellY += extraV;
-            }
-            // Clip cell contents strictly inside the cell rectangle (matches Microsoft Word cell clipping — ZERO text bleed out of cells!)
-            opsTarget.push(`q ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re W n`);
-            for (let bi = 0; bi < cell.blocks.length; bi++) {
-              const blk = cell.blocks[bi];
-              if (blk.kind === "paragraph") {
-                // Trim first paragraph's spaceBefore and last paragraph's spaceAfter inside cells (Word behavior!)
-                const adjPara: ParagraphBlock =
-                  bi === 0 || bi === cell.blocks.length - 1
-                    ? {
-                        ...blk,
-                        style: {
-                          ...blk.style,
-                          spaceBeforePt: bi === 0 ? 0 : blk.style.spaceBeforePt,
-                          spaceAfterPt: bi === cell.blocks.length - 1 ? 0 : blk.style.spaceAfterPt,
-                        },
-                      }
-                    : blk;
-                cellY = layoutParagraphInBox(adjPara, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
-              } else {
-                cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
-              }
-            }
-            opsTarget.push(`Q`);
+            pendingDraws.push({ cell, x1, cw, spanH });
           } else {
             const pdfTop = curPage.heightPt - rowTopY;
             const pdfBot = pdfTop - rh;
@@ -2290,6 +2272,39 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
             }
           }
           cIdx += cell.colSpan;
+        }
+
+        // Pass 2: draw ALL cell contents cleanly above backgrounds (no aggressive clip that hides text!)
+        for (const { cell, x1, cw, spanH } of pendingDraws) {
+          const effPadL = Math.min(cell.padLeftPt, cw * 0.25);
+          const effPadR = Math.min(cell.padRightPt, cw * 0.25);
+          const innerW = Math.max(8, cw - effPadL - effPadR);
+          let cellY = rowTopY + cell.padTopPt;
+          if (cell.vAlign === "center" || cell.vAlign === "bottom") {
+            const contentH = measureCellHeight(cell.blocks, innerW);
+            const extraV = Math.max(0, spanH - cell.padTopPt - cell.padBottomPt - contentH);
+            if (cell.vAlign === "center") cellY += extraV * 0.5;
+            else cellY += extraV;
+          }
+          for (let bi = 0; bi < cell.blocks.length; bi++) {
+            const blk = cell.blocks[bi];
+            if (blk.kind === "paragraph") {
+              const adjPara: ParagraphBlock =
+                bi === 0 || bi === cell.blocks.length - 1
+                  ? {
+                      ...blk,
+                      style: {
+                        ...blk.style,
+                        spaceBeforePt: bi === 0 ? 0 : blk.style.spaceBeforePt,
+                        spaceAfterPt: bi === cell.blocks.length - 1 ? 0 : blk.style.spaceAfterPt,
+                      },
+                    }
+                  : blk;
+              cellY = layoutParagraphInBox(adjPara, sec, x1 + effPadL, innerW, false, cellY, opsTarget);
+            } else {
+              cellY = layoutTable(blk, sec, x1 + effPadL, innerW, false, cellY, opsTarget);
+            }
+          }
         }
         localY = rowTopY + rh;
         if (allowPageBreak) cursorY = localY;
@@ -2378,13 +2393,11 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
 
             let cy = sliceTopY + ce.cell.padTopPt;
             const take = counts[idx];
-            curPage.ops.push(`q ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re W n`);
             for (let k = 0; k < take; k++) {
               const item = ce.lines[ce.cursor + k];
               emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true, undefined, ce.x1 + ce.cell.padLeftPt);
               cy += item.line.heightPt;
             }
-            curPage.ops.push(`Q`);
             ce.cursor += take;
           });
 

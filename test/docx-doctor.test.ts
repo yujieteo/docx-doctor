@@ -1410,8 +1410,7 @@ describe("docx-doctor forensic repair & export suite", () => {
     expect(pageStreams[0]).not.toContain("/F6 20 Tf");
     // 2. BOTH run-level mc:AlternateContent (picking PNG fallback over unrenderable PDF!) AND w:object OLE figure rendered!
     expect((pageStreams[0].match(/\/Im1 Do/g) ?? []).length).toBe(2);
-    // 3. Long unbroken URL after "See " was split across multiple lines AND wrapped in cell clip `re W n`!
-    expect(pageStreams[0]).toContain("re W n");
+    // 3. Long unbroken URL after "See " was split across multiple lines (never hidden by cell clip or adjacent cell bg!)
     expect(pageStreams[0]).not.toContain("(https://super-long-unbroken-url-identifier.example.org/deep/nested/resource/path/v220)");
     // 4. Section 2 inherited LINKED_SECTION_HEADER automatically via link-to-previous!
     expect(pageStreams[1]).toContain("LINKED_SECTION_HEADER");
