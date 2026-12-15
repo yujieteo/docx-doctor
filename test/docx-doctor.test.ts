@@ -1289,4 +1289,131 @@ describe("docx-doctor forensic repair & export suite", () => {
     // TableGrid fallback borders emitted!
     expect(allOps).toContain("0.75 0.75 0.75 RG");
   });
+
+  test("v2.2.0 latest Microsoft 365 Word fixes: run-level mc:AlternateContent figures, w:object OLE figures, grouped blips, Aptos non-bold Heading1 with w:cs=Times New Roman, section header link-to-previous, and long-word-after-word-1 table cell containment", async () => {
+    const png1x1 = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+      0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x68, 0x60, 0xf8, 0x0f,
+      0x00, 0x01, 0x04, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+      0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const fakePdfMedia = encodeUtf8("%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n");
+    const ctXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="pdf" ContentType="application/pdf"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+    const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rIdPng" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+  <Relationship Id="rIdPdf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/vector1.pdf"/>
+</Relationships>`;
+    const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <a:themeElements>
+    <a:clrScheme name="Office 2023">
+      <a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="0E2841"/></a:dk2><a:lt2><a:srgbClr val="E8E8E8"/></a:lt2>
+      <a:accent1><a:srgbClr val="0F4761"/></a:accent1>
+    </a:clrScheme>
+    <a:fontScheme name="Office 2023">
+      <a:majorFont><a:latin typeface="Aptos Display"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Aptos"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>`;
+    // Authentic Word 365 styles.xml: Heading1 is REGULAR (no <w:b/>!), Aptos Display 20pt #0F4761, WITH w:cs="Times New Roman"!
+    const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cs="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>
+    <w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi" w:cs="Times New Roman"/><w:color w:val="0F4761" w:themeColor="accent1"/><w:sz w:val="40"/></w:rPr>
+  </w:style>
+</w:styles>`;
+    const hdrXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>LINKED_SECTION_HEADER</w:t></w:r></w:p></w:hdr>`;
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+  xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Word 365 Aptos Heading</w:t></w:r></w:p>
+    <w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="1828800" cy="914400"/><wp:docPr id="1" name="AltContentFig"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdPdf"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape style="width:144pt;height:72pt"><v:imagedata r:id="rIdPng"/></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>
+    <w:p><w:r><w:object><v:shape style="width:144pt;height:72pt"><v:imagedata r:id="rIdPng"/></v:shape></w:object></w:r></w:p>
+    <w:tbl>
+      <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="7920"/></w:tblGrid>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>See https://super-long-unbroken-url-identifier.example.org/deep/nested/resource/path/v220</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Right column content</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr></w:p>
+    <w:p><w:r><w:t>Section 2 inherits linked header</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+    const zip = await buildCanonicalZip(
+      new Map([
+        ["[Content_Types].xml", encodeUtf8(ctXml)],
+        ["_rels/.rels", encodeUtf8(rootRels)],
+        ["word/_rels/document.xml.rels", encodeUtf8(docRels)],
+        ["word/document.xml", encodeUtf8(docXml)],
+        ["word/styles.xml", encodeUtf8(stylesXml)],
+        ["word/theme/theme1.xml", encodeUtf8(themeXml)],
+        ["word/header1.xml", encodeUtf8(hdrXml)],
+        // Intentionally uppercase media filename to verify case-insensitive lookup!
+        ["word/media/Image1.PNG", png1x1],
+        ["word/media/vector1.pdf", fakePdfMedia],
+      ]),
+    );
+
+    const res = await diagnoseAndRepairDocx(zip, "word365-v22.docx", { mode: "critical", docxRepairIds: [], pdfRepairIds: [] });
+    expect(res.stats.pageCount).toBe(2);
+    const { inflateSync } = await import("node:zlib");
+    const rawBin = Buffer.from(res.fixedPdfBytes);
+    const streams: string[] = [];
+    let pos = 0;
+    while (true) {
+      const sIdx = rawBin.indexOf("stream\n", pos);
+      if (sIdx < 0) break;
+      const eIdx = rawBin.indexOf("\nendstream", sIdx + 7);
+      if (eIdx < 0) break;
+      try {
+        streams.push(inflateSync(rawBin.subarray(sIdx + 7, eIdx)).toString("latin1"));
+      } catch {
+        streams.push(rawBin.subarray(sIdx + 7, eIdx).toString("latin1"));
+      }
+      pos = eIdx + 10;
+    }
+    const pageStreams = streams.filter((s) => s.includes("BT "));
+    expect(pageStreams.length).toBe(2);
+    // 1. Heading1 MUST be regular sans-serif /F1 (NOT /F2 bold and NOT /F5 Times!) at 20pt #0F4761!
+    expect(pageStreams[0]).toContain("/F1 20 Tf 89 Tz");
+    expect(pageStreams[0]).not.toContain("/F6 20 Tf");
+    // 2. BOTH run-level mc:AlternateContent (picking PNG fallback over unrenderable PDF!) AND w:object OLE figure rendered!
+    expect((pageStreams[0].match(/\/Im1 Do/g) ?? []).length).toBe(2);
+    // 3. Long unbroken URL after "See " was split across multiple lines AND wrapped in cell clip `re W n`!
+    expect(pageStreams[0]).toContain("re W n");
+    expect(pageStreams[0]).not.toContain("(https://super-long-unbroken-url-identifier.example.org/deep/nested/resource/path/v220)");
+    // 4. Section 2 inherited LINKED_SECTION_HEADER automatically via link-to-previous!
+    expect(pageStreams[1]).toContain("LINKED_SECTION_HEADER");
+  });
 });

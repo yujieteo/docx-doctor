@@ -4,7 +4,7 @@ import { buildTortureCorruptDocx, buildTruncatedZipDocx } from "./samples";
 import type { Diagnostic, RepairMode, RepairOptions, RepairResult } from "./types";
 import { crc32 } from "./zip";
 
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "2.2.0";
 
 type TabId = "preview" | "diagnostics" | "links" | "package";
 

@@ -7251,13 +7251,23 @@ button.accent {
     const out = { ...base };
     const rFonts = firstChild(rPr, "rFonts");
     if (rFonts) {
-      let f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+      const themeSlot = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? "").toLowerCase();
+      let f;
+      if (themeSlot.startsWith("major"))
+        f = theme.majorFont;
+      else if (themeSlot.startsWith("minor"))
+        f = theme.minorFont;
       if (!f) {
-        const tf = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
-        if (tf.startsWith("major"))
+        f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi");
+      }
+      if (!f) {
+        const csTheme = (getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
+        if (csTheme.startsWith("major"))
           f = theme.majorFont;
-        else if (tf.startsWith("minor"))
+        else if (csTheme.startsWith("minor"))
           f = theme.minorFont;
+        else
+          f = getAttr(rFonts, "w:cs");
       }
       if (f)
         out.fontFamily = f;
@@ -7863,12 +7873,14 @@ button.accent {
       if (hm) {
         const lvl = parseInt(hm[1], 10);
         resolved.headingLevel = lvl;
-        const sizes = [20, 16, 13.5, 12, 11.5, 11];
-        resolved.runDefaults.fontSizePt = sizes[lvl - 1] ?? 11;
-        resolved.runDefaults.bold = true;
-        resolved.runDefaults.color = lvl <= 2 ? "#1E3A5F" : "#1F2937";
-        resolved.spaceBeforePt = lvl === 1 ? 14 : 10;
-        resolved.spaceAfterPt = 4;
+        if (!rawStyles.has(id)) {
+          const sizes = [20, 16, 13.5, 12, 11.5, 11];
+          resolved.runDefaults.fontSizePt = sizes[lvl - 1] ?? 11;
+          resolved.runDefaults.bold = true;
+          resolved.runDefaults.color = lvl <= 2 ? "#1E3A5F" : "#1F2937";
+          resolved.spaceBeforePt = lvl === 1 ? 14 : 10;
+          resolved.spaceAfterPt = 4;
+        }
       }
       for (const st of chain) {
         const nameEl = firstChild(st, "name");
@@ -8123,6 +8135,9 @@ button.accent {
     let tableCount = 0;
     const footnoteOrder = new Map;
     const endnoteOrder = new Map;
+    const entriesLower = new Map;
+    for (const k of entries.keys())
+      entriesLower.set(k.toLowerCase(), k);
     const relMapCache = new Map;
     const getRelInfoForPart = (partPath) => {
       let entry = relMapCache.get(partPath);
@@ -8184,19 +8199,26 @@ button.accent {
         }
         return;
       };
-      const pushImageFromRel = (rid, widthPtIn, heightPtIn, alt, link, crop, anchor, rotationDeg) => {
+      const resolveMediaFromRel = (rid) => {
         const rel = relById.get(rid);
         if (!rel || rel.targetMode)
-          return;
+          return null;
         const rawTargetPath = resolveOpcTarget(partRelsPath, rel.target);
         const decodedTargetPath = safeDecodeOpcPath(rawTargetPath);
-        const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedTargetPath) ? decodedTargetPath : rawTargetPath;
+        const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedTargetPath) ? decodedTargetPath : entriesLower.get(decodedTargetPath.toLowerCase()) ?? rawTargetPath;
         const bytes = entries.get(targetPath);
         if (!bytes)
-          return;
+          return null;
         const insp = mediaInfo.get(targetPath);
         if (insp && !insp.valid)
-          return;
+          return null;
+        return { targetPath, bytes, insp };
+      };
+      const pushImageFromRel = (rid, widthPtIn, heightPtIn, alt, link, crop, anchor, rotationDeg) => {
+        const resolved = resolveMediaFromRel(rid);
+        if (!resolved)
+          return false;
+        const { targetPath, bytes, insp } = resolved;
         let widthPt = widthPtIn;
         let heightPt = heightPtIn;
         if (widthPt <= 0 || heightPt <= 0) {
@@ -8220,6 +8242,7 @@ button.accent {
           anchor,
           rotationDeg
         });
+        return true;
       };
       const processRun = (r, inheritedLink) => {
         const rPr = firstChild(r, "rPr");
@@ -8232,10 +8255,39 @@ button.accent {
         if (effectiveLink && runStyle.color === style.runDefaults.color) {
           runStyle = { ...runStyle, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: runStyle.underline ?? "single" };
         }
-        for (const ch of r.children) {
-          if (ch.kind !== "element")
-            continue;
+        const hasRenderableMediaInNode = (node) => {
+          for (const b of findAll(node, "blip")) {
+            const rid = getAttr(b, "r:embed") ?? getAttr(b, "r:link");
+            const m = rid ? resolveMediaFromRel(rid) : null;
+            if (m && (m.insp ? m.insp.browserRenderable : true))
+              return true;
+          }
+          for (const im of findAll(node, "imagedata")) {
+            const rid = getAttr(im, "r:id") ?? getAttr(im, "o:relid");
+            const m = rid ? resolveMediaFromRel(rid) : null;
+            if (m && (m.insp ? m.insp.browserRenderable : true))
+              return true;
+          }
+          if (findAll(node, "chart").length > 0 || findAll(node, "txbxContent").length > 0)
+            return true;
+          return false;
+        };
+        const processRunChild = (ch) => {
           const ln = localName(ch.name);
+          if (ln === "AlternateContent") {
+            const choice = firstChild(ch, "Choice");
+            const fallback = firstChild(ch, "Fallback");
+            const choiceRenderable = choice ? hasRenderableMediaInNode(choice) : false;
+            const fallbackRenderable = fallback ? hasRenderableMediaInNode(fallback) : false;
+            const branch = choice && (choiceRenderable || !fallbackRenderable) ? choice : fallback ?? choice;
+            if (branch) {
+              for (const bc of branch.children) {
+                if (bc.kind === "element")
+                  processRunChild(bc);
+              }
+            }
+            return;
+          }
           if (ln === "fldChar") {
             const ft = getAttr(ch, "w:fldCharType");
             if (ft === "begin") {
@@ -8261,18 +8313,18 @@ button.accent {
             } else if (ft === "end" && fieldStack.length > 0) {
               fieldStack.pop();
             }
-            continue;
+            return;
           }
           if (ln === "instrText") {
             const top = currentField();
             if (top && top.phase === "instr") {
               top.instr += getTextContent(ch);
             }
-            continue;
+            return;
           }
           const topField = currentField();
           if (topField && topField.phase === "instr") {
-            continue;
+            return;
           }
           const runLink = inheritedLink ?? activeFieldLink();
           if (ln === "t") {
@@ -8323,10 +8375,12 @@ button.accent {
             const cid = getAttr(ch, "w:id") ?? "";
             if (cid)
               inlines.push({ kind: "commentRef", id: cid });
-          } else if (ln === "pict") {
-            const imgData = findAll(ch, "imagedata")[0];
-            const rid = imgData ? getAttr(imgData, "r:id") : undefined;
-            if (rid) {
+          } else if (ln === "pict" || ln === "object") {
+            const imgDatas = findAll(ch, "imagedata");
+            for (const imgData of imgDatas) {
+              const rid = getAttr(imgData, "r:id") ?? getAttr(imgData, "o:relid");
+              if (!rid)
+                continue;
               const shape = findAll(ch, "shape")[0];
               const cssStyle = shape ? getAttr(shape, "style") ?? "" : "";
               const wm = /width\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
@@ -8338,8 +8392,16 @@ button.accent {
                 const u = m[2].toLowerCase();
                 return u === "in" ? v * 72 : u === "px" ? v * 0.75 : u === "cm" ? v * 28.346 : v;
               };
-              const alt = (imgData ? getAttr(imgData, "o:title") : undefined) ?? "VML Figure";
+              const alt = getAttr(imgData, "o:title") ?? (ln === "object" ? "Embedded Figure" : "VML Figure");
               pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
+            }
+            if (imgDatas.length === 0) {
+              const txbx = findAll(ch, "txbxContent")[0];
+              if (txbx && extraBlocksOut) {
+                const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+                if (boxBlocks.length > 0)
+                  extraBlocksOut.push(...boxBlocks);
+              }
             }
           } else if (ln === "drawing") {
             const ext = findAll(ch, "extent")[0];
@@ -8348,18 +8410,37 @@ button.accent {
             const wPt = cx > 0 ? cx / 12700 : 0;
             const hPt = cy > 0 ? cy / 12700 : 0;
             const anchorSpec = parseAnchorFromDrawing(ch);
-            const blip = findAll(ch, "blip")[0];
-            const embed = blip ? getAttr(blip, "r:embed") : undefined;
-            const chartRef = !embed ? findAll(ch, "chart")[0] : undefined;
+            const allBlips = findAll(ch, "blip");
+            const chartRef = allBlips.length === 0 ? findAll(ch, "chart")[0] : undefined;
             const chartRid = chartRef ? getAttr(chartRef, "r:id") : undefined;
-            if (embed) {
+            if (allBlips.length > 0) {
               const docPr = findAll(ch, "docPr")[0];
               const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
               const crop = parseCropFromDrawing(ch);
               const xfrm = findAll(ch, "xfrm")[0];
               const rotRaw = xfrm ? parseInt(getAttr(xfrm, "rot") ?? "0", 10) : 0;
               const rotDeg = Number.isFinite(rotRaw) && rotRaw !== 0 ? rotRaw / 60000 : undefined;
-              pushImageFromRel(embed, wPt, hPt, alt, runLink, crop, anchorSpec, rotDeg);
+              const emittedRids = new Set;
+              for (const blip of allBlips) {
+                let rid = getAttr(blip, "r:embed") ?? getAttr(blip, "r:link");
+                const svgBlip = findAll(blip, "svgBlip")[0];
+                const svgRid = svgBlip ? getAttr(svgBlip, "r:embed") : undefined;
+                if (rid && svgRid) {
+                  const primary = resolveMediaFromRel(rid);
+                  const svgRes = resolveMediaFromRel(svgRid);
+                  if (primary && primary.insp && !primary.insp.browserRenderable && svgRes) {
+                    rid = svgRid;
+                  }
+                } else if (!rid && svgRid) {
+                  rid = svgRid;
+                }
+                if (rid && !emittedRids.has(rid)) {
+                  emittedRids.add(rid);
+                  const perW = allBlips.length > 1 ? Math.max(96, wPt / Math.min(allBlips.length, 2)) : wPt;
+                  const perH = allBlips.length > 1 ? Math.max(72, hPt / Math.ceil(allBlips.length / 2)) : hPt;
+                  pushImageFromRel(rid, perW, perH, alt, runLink, allBlips.length === 1 ? crop : undefined, allBlips.length === 1 ? anchorSpec : undefined, rotDeg);
+                }
+              }
             } else if (chartRid) {
               const rel = relById.get(chartRid);
               if (rel && !rel.targetMode) {
@@ -8373,9 +8454,63 @@ button.accent {
                 }
               }
             } else {
-              const txbx = findAll(ch, "txbxContent")[0];
-              if (txbx) {
-                const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+              const dgmRelIds = findAll(ch, "relIds")[0];
+              if (dgmRelIds) {
+                const dmRid = getAttr(dgmRelIds, "r:dm");
+                const dmRel = dmRid ? relById.get(dmRid) : undefined;
+                if (dmRel && !dmRel.targetMode) {
+                  const dmPath = safeDecodeOpcPath(resolveOpcTarget(partRelsPath, dmRel.target));
+                  const dmDoc = opc.xmlDocs.get(dmPath);
+                  if (dmDoc) {
+                    const labels = findAll(dmDoc, "t").map((t) => getTextContent(t).trim()).filter(Boolean);
+                    if (labels.length > 0 && extraBlocksOut) {
+                      const boxW = wPt > 36 ? Math.min(540, wPt) : 440;
+                      const boxBorder = { style: "single", widthPt: 0.75, color: "#CBD5E1" };
+                      extraBlocksOut.push({
+                        kind: "table",
+                        colWidthsPt: [boxW],
+                        totalWidthPt: boxW,
+                        tableWidthPt: boxW,
+                        indentLeftPt: 0,
+                        align: "center",
+                        borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                        hasExplicitBorders: true,
+                        isBorderless: false,
+                        isTextBox: true,
+                        roundedPt: 6,
+                        rows: [{
+                          isHeader: false,
+                          cantSplit: false,
+                          cells: [{
+                            colSpan: 1,
+                            rowSpan: 1,
+                            skipped: false,
+                            widthPt: boxW,
+                            bgColor: "#F8FAFC",
+                            borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                            vAlign: "top",
+                            padTopPt: 8,
+                            padBottomPt: 8,
+                            padLeftPt: 10,
+                            padRightPt: 10,
+                            blocks: [{
+                              kind: "paragraph",
+                              style: { ...style, spaceBeforePt: 0, spaceAfterPt: 0, align: "center" },
+                              inlines: [{ kind: "text", text: labels.join("  →  "), style: runStyle }]
+                            }]
+                          }]
+                        }]
+                      });
+                    }
+                  }
+                }
+              }
+              const txbxList = findAll(ch, "txbxContent");
+              if (txbxList.length > 0) {
+                const boxBlocks = [];
+                for (const txbx of txbxList) {
+                  boxBlocks.push(...parseBlocksFromContainer(txbx, partPath, false, []));
+                }
                 if (boxBlocks.length > 0 && extraBlocksOut) {
                   const spPr = findAll(ch, "spPr")[0];
                   const noFill = spPr ? firstChild(spPr, "noFill") : undefined;
@@ -8440,7 +8575,7 @@ button.accent {
                     ]
                   });
                 } else {
-                  const boxText = getTextContent(txbx).trim();
+                  const boxText = txbxList.map((tx) => getTextContent(tx).trim()).filter(Boolean).join(" ");
                   if (boxText) {
                     inlines.push({
                       kind: "text",
@@ -8453,6 +8588,10 @@ button.accent {
               }
             }
           }
+        };
+        for (const ch of r.children) {
+          if (ch.kind === "element")
+            processRunChild(ch);
         }
       };
       const walkParaChildren = (node, inheritedLink) => {
@@ -8862,12 +9001,21 @@ button.accent {
         }
         rows.push({ isHeader, cantSplit, heightPt, heightRule, cells: rowCells });
       }
-      if (colWidthsPt.length === 0 && rows.length > 0) {
-        for (const c of rows[0].cells) {
-          const perCol = c.widthPt / Math.max(1, c.colSpan);
-          for (let k = 0;k < c.colSpan; k++)
-            colWidthsPt.push(Math.max(24, perCol));
+      const maxColsAcrossRows = rows.reduce((mx, row) => Math.max(mx, row.cells.reduce((s, c) => s + c.colSpan, 0)), 0);
+      if (colWidthsPt.length < maxColsAcrossRows && rows.length > 0) {
+        for (const row of rows) {
+          let ci = 0;
+          for (const c of row.cells) {
+            const perCol = Math.max(24, c.widthPt / Math.max(1, c.colSpan));
+            for (let k = 0;k < c.colSpan; k++) {
+              if (colWidthsPt[ci + k] === undefined)
+                colWidthsPt[ci + k] = perCol;
+            }
+            ci += c.colSpan;
+          }
         }
+        while (colWidthsPt.length < maxColsAcrossRows)
+          colWidthsPt.push(60);
       }
       const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
       return {
@@ -9072,6 +9220,22 @@ button.accent {
       }
       if (curBlocks.length > 0 || sections.length === 0) {
         sections.push(buildSectionFromSectPr(finalSectPr, curBlocks));
+      }
+      for (let si = 1;si < sections.length; si++) {
+        const prev = sections[si - 1];
+        const cur = sections[si];
+        if (cur.headerBlocks.length === 0 && prev.headerBlocks.length > 0)
+          cur.headerBlocks = prev.headerBlocks;
+        if (cur.footerBlocks.length === 0 && prev.footerBlocks.length > 0)
+          cur.footerBlocks = prev.footerBlocks;
+        if (cur.firstHeaderBlocks.length === 0 && prev.firstHeaderBlocks.length > 0)
+          cur.firstHeaderBlocks = prev.firstHeaderBlocks;
+        if (cur.firstFooterBlocks.length === 0 && prev.firstFooterBlocks.length > 0)
+          cur.firstFooterBlocks = prev.firstFooterBlocks;
+        if (cur.evenHeaderBlocks.length === 0 && prev.evenHeaderBlocks.length > 0)
+          cur.evenHeaderBlocks = prev.evenHeaderBlocks;
+        if (cur.evenFooterBlocks.length === 0 && prev.evenFooterBlocks.length > 0)
+          cur.evenFooterBlocks = prev.evenFooterBlocks;
       }
     }
     const footnotes = [];
@@ -10270,7 +10434,8 @@ button.accent {
     if (!insp.valid)
       return null;
     const effectiveBytes = insp.repairedBytes ?? bytes;
-    if (!insp.browserRenderable) {
+    const tryBrowserCanvas = insp.browserRenderable || insp.format === "tiff" || insp.format === "pdf";
+    if (!tryBrowserCanvas) {
       return null;
     }
     const maxPxW = Math.max(180, Math.min(2400, Math.ceil(maxDisplayWPt * 200 / 72)));
@@ -10289,7 +10454,17 @@ button.accent {
     }
     if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
       try {
-        const blob = new Blob([effectiveBytes], { type: insp.mime || mime });
+        let decodeBytes = effectiveBytes;
+        if (insp.format === "svg") {
+          const svgText = new TextDecoder("utf-8", { fatal: false }).decode(effectiveBytes);
+          if (!/\bwidth\s*=/i.test(svgText.slice(0, 600)) || !/\bheight\s*=/i.test(svgText.slice(0, 600))) {
+            const sw = Math.max(300, Math.round(maxDisplayWPt * 2.5));
+            const sh = Math.max(200, Math.round(maxDisplayHPt * 2.5));
+            const patched = svgText.replace(/<svg\b/i, `<svg width="${sw}" height="${sh}"`);
+            decodeBytes = encodeUtf8(patched);
+          }
+        }
+        const blob = new Blob([decodeBytes], { type: insp.mime || mime });
         const url = URL.createObjectURL(blob);
         try {
           const img = await new Promise((resolve, reject) => {
@@ -10298,8 +10473,8 @@ button.accent {
             el.onerror = () => reject(new Error("Image decode failed"));
             el.src = url;
           });
-          const natW = img.naturalWidth || img.width;
-          const natH = img.naturalHeight || img.height;
+          const natW = img.naturalWidth || img.width || (insp.format === "svg" ? insp.width : 0);
+          const natH = img.naturalHeight || img.height || (insp.format === "svg" ? insp.height : 0);
           if (natW > 0 && natH > 0) {
             const maxPxW = Math.max(180, Math.min(2400, Math.ceil(maxDisplayWPt * 200 / 72)));
             const maxPxH = Math.max(180, Math.min(2400, Math.ceil(maxDisplayHPt * 200 / 72)));
@@ -10368,6 +10543,9 @@ button.accent {
         data: effectiveBytes,
         compressed: false
       };
+    }
+    if (!insp.browserRenderable) {
+      return null;
     }
     if (insp.width > 0 && insp.height > 0) {
       const w = Math.min(insp.width, 64);
@@ -10806,7 +10984,7 @@ button.accent {
     const getCurLineBox = () => {
       if (lineBoxForY)
         return lineBoxForY(relY, isFirst);
-      return { leftOffsetPt: 0, availW: Math.max(24, isFirst ? firstLineMaxW : contLineMaxW) };
+      return { leftOffsetPt: 0, availW: Math.max(8, isFirst ? firstLineMaxW : contLineMaxW) };
     };
     const computeLineH = () => {
       const visualH = maxImgH > 0 ? maxImgH + 6 : 0;
@@ -10866,7 +11044,7 @@ button.accent {
         cur.push(atom);
         continue;
       }
-      const availW = Math.max(24, getCurLineBox().availW);
+      const availW = Math.max(8, getCurLineBox().availW);
       if (atom.kind === "tab") {
         const { advancePt } = resolveTabAdvance(curW, availW, atoms, ai, tabStops, defaultTabStopPt, indentLeftPt);
         const tabAtom = { ...atom, widthPt: advancePt };
@@ -10876,7 +11054,7 @@ button.accent {
         continue;
       }
       if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH) {
-        const safeMaxH = Math.max(72, maxVisualHPt);
+        const safeMaxH = Math.max(48, maxVisualHPt);
         if (atom.imgW > availW || atom.imgH > safeMaxH) {
           const scale = Math.min(availW / atom.imgW, safeMaxH / atom.imgH);
           atom.imgW = atom.imgW * scale;
@@ -10885,14 +11063,30 @@ button.accent {
           atom.heightPt = atom.imgH;
         }
       }
-      if (atom.kind === "word" && atom.text && atom.widthPt > availW && cur.length === 0 && atom.profile && atom.fontSizePt) {
+      if (cur.length > 0 && curW + atom.widthPt > availW + 0.5 && atom.kind !== "space") {
+        flush(false);
+      }
+      if (cur.length === 0 && atom.kind === "space")
+        continue;
+      const curAvailW = Math.max(8, getCurLineBox().availW);
+      if (atom.kind === "word" && atom.text && atom.widthPt > curAvailW + 0.5 && atom.profile && atom.fontSizePt) {
         let rem = atom.text;
         const lSp = atom.style?.letterSpacingPt ?? 0;
         const cSc = atom.style?.charScalePct ?? 100;
         while (rem.length > 0) {
+          const lineW = Math.max(8, getCurLineBox().availW);
           let cut = rem.length;
-          while (cut > 1 && measureWordTextPt(rem.slice(0, cut), atom.profile, atom.fontSizePt, lSp, cSc) > availW) {
+          while (cut > 1 && measureWordTextPt(rem.slice(0, cut), atom.profile, atom.fontSizePt, lSp, cSc) > lineW) {
             cut--;
+          }
+          if (cut < rem.length && cut > 3) {
+            for (let b = cut;b >= Math.ceil(cut * 0.45); b--) {
+              const ch = rem[b - 1];
+              if (ch === "-" || ch === "/" || ch === "_" || ch === ".") {
+                cut = b;
+                break;
+              }
+            }
           }
           const part = rem.slice(0, cut);
           const pw = measureWordTextPt(part, atom.profile, atom.fontSizePt, lSp, cSc);
@@ -10905,11 +11099,6 @@ button.accent {
         }
         continue;
       }
-      if (cur.length > 0 && curW + atom.widthPt > availW + 0.5 && atom.kind !== "space") {
-        flush(false);
-      }
-      if (cur.length === 0 && atom.kind === "space")
-        continue;
       cur.push(atom);
       curW += atom.widthPt;
       if (atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") {
@@ -11575,9 +11764,12 @@ button.accent {
             placeFloatingAtom(fa, sec, boxLeft, boxWidth, localY);
           }
         }
-        const baseAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
-        const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
-        const firstLineMaxW = p.listMarker ? areaWidth : Math.max(36, areaWidth - st.firstLinePt);
+        const effIndentL = allowPageBreak ? st.indentLeftPt : Math.min(st.indentLeftPt, Math.max(0, boxWidth * 0.4));
+        const effIndentR = allowPageBreak ? st.indentRightPt : Math.min(st.indentRightPt, Math.max(0, boxWidth * 0.2));
+        const minWFloor = allowPageBreak ? 36 : 8;
+        const areaWidth = Math.max(minWFloor, boxWidth - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
+        const effFirstLinePt = allowPageBreak ? st.firstLinePt : Math.max(-effIndentL, Math.min(st.firstLinePt, areaWidth * 0.35));
+        const firstLineMaxW = p.listMarker ? areaWidth : Math.max(minWFloor, areaWidth - effFirstLinePt);
         const hasExclusions = allowPageBreak && curPage.exclusions.length > 0;
         const lineBoxForY = hasExclusions ? (relY, isFirst) => {
           const lineY = localY + relY;
@@ -11601,14 +11793,14 @@ button.accent {
             }
           }
           const leftOff = effLeft - boxLeft;
-          const aw = Math.max(36, effW - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
+          const aw = Math.max(36, effW - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
           return {
             leftOffsetPt: leftOff,
-            availW: isFirst && !p.listMarker ? Math.max(36, aw - st.firstLinePt) : aw
+            availW: isFirst && !p.listMarker ? Math.max(36, aw - effFirstLinePt) : aw
           };
         } : undefined;
         const maxPrintableH = Math.max(96, sec.heightPt - curPage.marginTopPt - curPage.marginBottomPt - 20);
-        const lines = wrapAtoms(inlineAtoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, st.indentLeftPt, lineBoxForY, maxPrintableH);
+        const lines = wrapAtoms(inlineAtoms, firstLineMaxW, areaWidth, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, effIndentL, lineBoxForY, maxPrintableH);
         const totalParaH = lines.reduce((sum, l) => sum + l.heightPt, 0);
         const availColH = pageEffectiveBottomY(curPage) - sec.marginTopPt;
         if (allowPageBreak && localY > sec.marginTopPt + 2) {
@@ -11633,9 +11825,9 @@ button.accent {
             boxWidth = curColBounds[curColIdx].width;
           }
         }
-        const finalAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
-        const bdrLeftX = boxLeft + st.indentLeftPt;
-        const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
+        const finalAreaLeft = boxLeft + effIndentL + leftPadExtra;
+        const bdrLeftX = boxLeft + effIndentL;
+        const bdrRightX = boxLeft + boxWidth - effIndentR;
         const topPadBg = st.shading && !mergedWithPrev ? 3 : 0;
         const botPadBg = st.shading && !mergedWithNext ? 3 : 0;
         const opsTarget = targetOpsOverride ?? curPage.ops;
@@ -11694,7 +11886,7 @@ button.accent {
           }
           tryRecordParaAnchor(localY);
           const usingLineAvail = onOrigPage && line.availWidthPt !== undefined;
-          emitWrappedLine(curPage, lineTargetOps, line, curLineAreaLeft, lineEffAreaW, localY, effParaAlign, st.firstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle, allowPageBreak ? undefined : boxLeft, usingLineAvail);
+          emitWrappedLine(curPage, lineTargetOps, line, curLineAreaLeft, lineEffAreaW, localY, effParaAlign, effFirstLinePt, p.listMarker, st, allowPageBreak, p.listMarkerStyle, allowPageBreak ? undefined : boxLeft, usingLineAvail);
           if (!singlePageContiguous && (hasLeftBdr || hasRightBdr)) {
             const lyTop = curPage.heightPt - localY;
             const lyBot = lyTop - line.heightPt;
@@ -11767,16 +11959,27 @@ button.accent {
       };
       const measureCellHeight = (blocks, cellInnerW) => {
         let h = 0;
+        const maxCellImgH = Math.max(96, (curPage?.heightPt ?? 792) - (curPage?.marginTopPt ?? 72) - (curPage?.marginBottomPt ?? 72) - 20);
         for (let bi = 0;bi < blocks.length; bi++) {
           const blk = blocks[bi];
           if (blk.kind === "paragraph") {
             const st = blk.style;
-            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
-            const aw = Math.max(16, cellInnerW - st.indentLeftPt - st.indentRightPt);
-            const lines = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
+            const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText, false, cellInnerW);
+            const hasLeftBdr = !!(st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0);
+            const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
+            const leftPadExtra = hasLeftBdr ? 8 : st.shading ? 4 : 0;
+            const rightPadExtra = hasRightBdr ? 6 : st.shading ? 4 : 0;
+            const effIndentL = Math.min(st.indentLeftPt, Math.max(0, cellInnerW * 0.4));
+            const effIndentR = Math.min(st.indentRightPt, Math.max(0, cellInnerW * 0.2));
+            const aw = Math.max(8, cellInnerW - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
+            const effFirstLinePt = Math.max(-effIndentL, Math.min(st.firstLinePt, aw * 0.35));
+            const firstW = blk.listMarker ? aw : Math.max(8, aw - effFirstLinePt);
+            const lines = wrapAtoms(inlineAtoms, firstW, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, effIndentL, undefined, maxCellImgH);
+            const topPadBg = st.shading ? 3 : 0;
+            const botPadBg = st.shading ? 3 : 0;
             const spBefore = bi === 0 ? 0 : st.spaceBeforePt;
             const spAfter = bi === blocks.length - 1 ? 0 : st.spaceAfterPt;
-            h += spBefore + lines.reduce((s, l) => s + l.heightPt, 0) + spAfter;
+            h += spBefore + topPadBg + lines.reduce((s, l) => s + l.heightPt, 0) + botPadBg + spAfter;
           } else {
             h += measureTableHeight(blk, cellInnerW);
           }
@@ -11925,6 +12128,7 @@ button.accent {
                 else
                   cellY += extraV;
               }
+              opsTarget.push(`q ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re W n`);
               for (let bi = 0;bi < cell.blocks.length; bi++) {
                 const blk = cell.blocks[bi];
                 if (blk.kind === "paragraph") {
@@ -11941,6 +12145,7 @@ button.accent {
                   cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
                 }
               }
+              opsTarget.push(`Q`);
             } else {
               const pdfTop = curPage.heightPt - rowTopY;
               const pdfBot = pdfTop - rh;
@@ -11971,11 +12176,13 @@ button.accent {
               for (const blk of cell.blocks) {
                 if (blk.kind === "paragraph") {
                   const st = blk.style;
-                  const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
-                  const aw = Math.max(14, innerW - st.indentLeftPt - st.indentRightPt);
-                  const wrapped = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
+                  const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText, false, innerW);
+                  const effIndentL = Math.min(st.indentLeftPt, Math.max(0, innerW * 0.4));
+                  const effIndentR = Math.min(st.indentRightPt, Math.max(0, innerW * 0.2));
+                  const aw = Math.max(8, innerW - effIndentL - effIndentR);
+                  const wrapped = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, effIndentL);
                   for (const wl of wrapped)
-                    entriesList.push({ line: wl, para: blk, indentLeft: st.indentLeftPt, areaW: aw });
+                    entriesList.push({ line: wl, para: blk, indentLeft: effIndentL, areaW: aw });
                 }
               }
             }
@@ -12021,11 +12228,13 @@ button.accent {
               drawCellBordersBatched(curPage.ops, ce.x1, pdfTop, ce.x1 + ce.cw, pdfBot, topB, botB, leftB, rightB);
               let cy = sliceTopY + ce.cell.padTopPt;
               const take = counts[idx];
+              curPage.ops.push(`q ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re W n`);
               for (let k = 0;k < take; k++) {
                 const item = ce.lines[ce.cursor + k];
-                emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true);
+                emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true, undefined, ce.x1 + ce.cell.padLeftPt);
                 cy += item.line.heightPt;
               }
+              curPage.ops.push(`Q`);
               ce.cursor += take;
             });
             localY = sliceTopY + sliceMaxH;
@@ -12218,7 +12427,7 @@ button.accent {
           for (const blk of blocks) {
             if (blk.kind === "paragraph") {
               const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
-              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, blk.style.runDefaults.fontSizePt, blk.style.lineHeight || 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
               for (const line of lines) {
                 emitWrappedLine(pg, pg.fgOps, line, areaLeft, areaWidth, y, blk.style.align, 0, undefined, blk.style, false);
                 y += line.heightPt;
@@ -12249,7 +12458,7 @@ button.accent {
           for (const blk of blocks) {
             if (blk.kind === "paragraph") {
               const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
-              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+              const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, blk.style.runDefaults.fontSizePt, blk.style.lineHeight || 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
               total += lines.reduce((s, l) => s + l.heightPt, 0);
             } else {
               total += measureTableHeight(blk, areaWidth);
@@ -13751,7 +13960,7 @@ ${xrefOffset}
   }
 
   // src/main.ts
-  var APP_VERSION = "2.1.0";
+  var APP_VERSION = "2.2.0";
   var activeRunSeq = 0;
   function sameSet(a, b) {
     if (a.size !== b.size)

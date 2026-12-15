@@ -155,7 +155,9 @@ async function preparePdfImage(
   if (!insp.valid) return null;
   const effectiveBytes = insp.repairedBytes ?? bytes;
 
-  if (!insp.browserRenderable) {
+  // Allow Safari/WebKit native decode attempts for TIFF & macOS Word embedded PDF figures too!
+  const tryBrowserCanvas = insp.browserRenderable || insp.format === "tiff" || insp.format === "pdf";
+  if (!tryBrowserCanvas) {
     return null;
   }
 
@@ -185,10 +187,21 @@ async function preparePdfImage(
     };
   }
 
-  // Browser Canvas decode (PNG, GIF, BMP, WebP, SVG, plus EXIF-rotated / CMYK / Progressive / Oversized JPEGs)!
+  // Browser Canvas decode (PNG, GIF, BMP, WebP, SVG, plus EXIF-rotated / CMYK / Progressive / Oversized JPEGs, plus Safari TIFF/PDF)!
   if (typeof document !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
     try {
-      const blob = new Blob([effectiveBytes as unknown as BlobPart], { type: insp.mime || mime });
+      let decodeBytes = effectiveBytes;
+      // Ensure SVGs without explicit width/height attributes decode with exact pixel dimensions in Chrome!
+      if (insp.format === "svg") {
+        const svgText = new TextDecoder("utf-8", { fatal: false }).decode(effectiveBytes);
+        if (!/\bwidth\s*=/i.test(svgText.slice(0, 600)) || !/\bheight\s*=/i.test(svgText.slice(0, 600))) {
+          const sw = Math.max(300, Math.round(maxDisplayWPt * 2.5));
+          const sh = Math.max(200, Math.round(maxDisplayHPt * 2.5));
+          const patched = svgText.replace(/<svg\b/i, `<svg width="${sw}" height="${sh}"`);
+          decodeBytes = encodeUtf8(patched);
+        }
+      }
+      const blob = new Blob([decodeBytes as unknown as BlobPart], { type: insp.mime || mime });
       const url = URL.createObjectURL(blob);
       try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -197,8 +210,8 @@ async function preparePdfImage(
           el.onerror = () => reject(new Error("Image decode failed"));
           el.src = url;
         });
-        const natW = img.naturalWidth || img.width;
-        const natH = img.naturalHeight || img.height;
+        const natW = img.naturalWidth || img.width || (insp.format === "svg" ? insp.width : 0);
+        const natH = img.naturalHeight || img.height || (insp.format === "svg" ? insp.height : 0);
         if (natW > 0 && natH > 0) {
           const maxPxW = Math.max(180, Math.min(2400, Math.ceil((maxDisplayWPt * 200) / 72)));
           const maxPxH = Math.max(180, Math.min(2400, Math.ceil((maxDisplayHPt * 200) / 72)));
@@ -275,6 +288,11 @@ async function preparePdfImage(
       data: effectiveBytes,
       compressed: false,
     };
+  }
+
+  // Non-browser formats (TIFF/PDF) that failed Canvas decode in Chrome -> return null for clean placeholder
+  if (!insp.browserRenderable) {
+    return null;
   }
 
   // 3. Headless fallback swatch (Bun unit tests without Canvas)
@@ -892,7 +910,7 @@ function wrapAtoms(
 
   const getCurLineBox = (): { leftOffsetPt: number; availW: number } => {
     if (lineBoxForY) return lineBoxForY(relY, isFirst);
-    return { leftOffsetPt: 0, availW: Math.max(24, isFirst ? firstLineMaxW : contLineMaxW) };
+    return { leftOffsetPt: 0, availW: Math.max(8, isFirst ? firstLineMaxW : contLineMaxW) };
   };
 
   const computeLineH = (): number => {
@@ -956,7 +974,7 @@ function wrapAtoms(
       continue;
     }
 
-    const availW = Math.max(24, getCurLineBox().availW);
+    const availW = Math.max(8, getCurLineBox().availW);
 
     // Real tab-stop advance evaluated DURING line wrapping!
     if (atom.kind === "tab") {
@@ -970,7 +988,7 @@ function wrapAtoms(
 
     // Clamp oversized image / chart / placeholder proportionally to BOTH available column width AND printable page height!
     if ((atom.kind === "image" || atom.kind === "chart" || atom.kind === "placeholder") && atom.imgW && atom.imgH) {
-      const safeMaxH = Math.max(72, maxVisualHPt);
+      const safeMaxH = Math.max(48, maxVisualHPt);
       if (atom.imgW > availW || atom.imgH > safeMaxH) {
         const scale = Math.min(availW / atom.imgW, safeMaxH / atom.imgH);
         atom.imgW = atom.imgW * scale;
@@ -980,15 +998,34 @@ function wrapAtoms(
       }
     }
 
-    // Break very long single word if wider than line
-    if (atom.kind === "word" && atom.text && atom.widthPt > availW && cur.length === 0 && atom.profile && atom.fontSizePt) {
+    // Flush current line FIRST if atom won't fit on current line (so subsequent oversized words STILL get split cleanly!)
+    if (cur.length > 0 && curW + atom.widthPt > availW + 0.5 && atom.kind !== "space") {
+      flush(false);
+    }
+
+    if (cur.length === 0 && atom.kind === "space") continue;
+
+    // Break ANY word/URL/token wider than the current line box (preferring natural breakpoints -, /, _, . before character split!)
+    const curAvailW = Math.max(8, getCurLineBox().availW);
+    if (atom.kind === "word" && atom.text && atom.widthPt > curAvailW + 0.5 && atom.profile && atom.fontSizePt) {
       let rem = atom.text;
       const lSp = atom.style?.letterSpacingPt ?? 0;
       const cSc = atom.style?.charScalePct ?? 100;
       while (rem.length > 0) {
+        const lineW = Math.max(8, getCurLineBox().availW);
         let cut = rem.length;
-        while (cut > 1 && measureWordTextPt(rem.slice(0, cut), atom.profile, atom.fontSizePt, lSp, cSc) > availW) {
+        while (cut > 1 && measureWordTextPt(rem.slice(0, cut), atom.profile, atom.fontSizePt, lSp, cSc) > lineW) {
           cut--;
+        }
+        // Prefer natural punctuation break (- / _ .) within the back half of the fit slice
+        if (cut < rem.length && cut > 3) {
+          for (let b = cut; b >= Math.ceil(cut * 0.45); b--) {
+            const ch = rem[b - 1];
+            if (ch === "-" || ch === "/" || ch === "_" || ch === ".") {
+              cut = b;
+              break;
+            }
+          }
         }
         const part = rem.slice(0, cut);
         const pw = measureWordTextPt(part, atom.profile, atom.fontSizePt, lSp, cSc);
@@ -1000,12 +1037,6 @@ function wrapAtoms(
       }
       continue;
     }
-
-    if (cur.length > 0 && curW + atom.widthPt > availW + 0.5 && atom.kind !== "space") {
-      flush(false);
-    }
-
-    if (cur.length === 0 && atom.kind === "space") continue;
 
     cur.push(atom);
     curW += atom.widthPt;
@@ -1789,10 +1820,13 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
       }
 
-      // Compute per-line geometry against any active square/tight floating exclusions on curPage!
-      const baseAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
-      const areaWidth = Math.max(36, boxWidth - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
-      const firstLineMaxW = p.listMarker ? areaWidth : Math.max(36, areaWidth - st.firstLinePt);
+      // Inside narrow table cells (!allowPageBreak), clamp paragraph indents so text NEVER overflows the right wall of the cell!
+      const effIndentL = allowPageBreak ? st.indentLeftPt : Math.min(st.indentLeftPt, Math.max(0, boxWidth * 0.4));
+      const effIndentR = allowPageBreak ? st.indentRightPt : Math.min(st.indentRightPt, Math.max(0, boxWidth * 0.2));
+      const minWFloor = allowPageBreak ? 36 : 8;
+      const areaWidth = Math.max(minWFloor, boxWidth - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
+      const effFirstLinePt = allowPageBreak ? st.firstLinePt : Math.max(-effIndentL, Math.min(st.firstLinePt, areaWidth * 0.35));
+      const firstLineMaxW = p.listMarker ? areaWidth : Math.max(minWFloor, areaWidth - effFirstLinePt);
       const hasExclusions = allowPageBreak && curPage.exclusions.length > 0;
       const lineBoxForY = hasExclusions
         ? (relY: number, isFirst: boolean): { leftOffsetPt: number; availW: number } => {
@@ -1817,10 +1851,10 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
               }
             }
             const leftOff = effLeft - boxLeft;
-            const aw = Math.max(36, effW - st.indentLeftPt - st.indentRightPt - leftPadExtra - rightPadExtra);
+            const aw = Math.max(36, effW - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
             return {
               leftOffsetPt: leftOff,
-              availW: isFirst && !p.listMarker ? Math.max(36, aw - st.firstLinePt) : aw,
+              availW: isFirst && !p.listMarker ? Math.max(36, aw - effFirstLinePt) : aw,
             };
           }
         : undefined;
@@ -1835,7 +1869,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         st.lineValPt,
         st.tabStops,
         model.defaultTabStopPt,
-        st.indentLeftPt,
+        effIndentL,
         lineBoxForY,
         maxPrintableH,
       );
@@ -1868,9 +1902,9 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         }
       }
 
-      const finalAreaLeft = boxLeft + st.indentLeftPt + leftPadExtra;
-      const bdrLeftX = boxLeft + st.indentLeftPt;
-      const bdrRightX = boxLeft + boxWidth - st.indentRightPt;
+      const finalAreaLeft = boxLeft + effIndentL + leftPadExtra;
+      const bdrLeftX = boxLeft + effIndentL;
+      const bdrRightX = boxLeft + boxWidth - effIndentR;
       const topPadBg = st.shading && !mergedWithPrev ? 3 : 0;
       const botPadBg = st.shading && !mergedWithNext ? 3 : 0;
       const opsTarget = targetOpsOverride ?? curPage.ops;
@@ -1950,7 +1984,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
           lineEffAreaW,
           localY,
           effParaAlign,
-          st.firstLinePt,
+          effFirstLinePt,
           p.listMarker,
           st,
           allowPageBreak,
@@ -2030,16 +2064,40 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
 
     const measureCellHeight = (blocks: DocBlock[], cellInnerW: number): number => {
       let h = 0;
+      const maxCellImgH = Math.max(96, (curPage?.heightPt ?? 792) - (curPage?.marginTopPt ?? 72) - (curPage?.marginBottomPt ?? 72) - 20);
       for (let bi = 0; bi < blocks.length; bi++) {
         const blk = blocks[bi];
         if (blk.kind === "paragraph") {
           const st = blk.style;
-          const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
-          const aw = Math.max(16, cellInnerW - st.indentLeftPt - st.indentRightPt);
-          const lines = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
+          const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText, false, cellInnerW);
+          const hasLeftBdr = !!(st.borders.left && st.borders.left.style !== "none" && st.borders.left.widthPt > 0);
+          const hasRightBdr = !!(st.borders.right && st.borders.right.style !== "none" && st.borders.right.widthPt > 0);
+          const leftPadExtra = hasLeftBdr ? 8 : st.shading ? 4 : 0;
+          const rightPadExtra = hasRightBdr ? 6 : st.shading ? 4 : 0;
+          const effIndentL = Math.min(st.indentLeftPt, Math.max(0, cellInnerW * 0.4));
+          const effIndentR = Math.min(st.indentRightPt, Math.max(0, cellInnerW * 0.2));
+          const aw = Math.max(8, cellInnerW - effIndentL - effIndentR - leftPadExtra - rightPadExtra);
+          const effFirstLinePt = Math.max(-effIndentL, Math.min(st.firstLinePt, aw * 0.35));
+          const firstW = blk.listMarker ? aw : Math.max(8, aw - effFirstLinePt);
+          const lines = wrapAtoms(
+            inlineAtoms,
+            firstW,
+            aw,
+            st.runDefaults.fontSizePt,
+            st.lineHeight,
+            st.lineRule,
+            st.lineValPt,
+            st.tabStops,
+            model.defaultTabStopPt,
+            effIndentL,
+            undefined,
+            maxCellImgH,
+          );
+          const topPadBg = st.shading ? 3 : 0;
+          const botPadBg = st.shading ? 3 : 0;
           const spBefore = bi === 0 ? 0 : st.spaceBeforePt;
           const spAfter = bi === blocks.length - 1 ? 0 : st.spaceAfterPt;
-          h += spBefore + lines.reduce((s, l) => s + l.heightPt, 0) + spAfter;
+          h += spBefore + topPadBg + lines.reduce((s, l) => s + l.heightPt, 0) + botPadBg + spAfter;
         } else {
           h += measureTableHeight(blk, cellInnerW);
         }
@@ -2199,6 +2257,8 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
               if (cell.vAlign === "center") cellY += extraV * 0.5;
               else cellY += extraV;
             }
+            // Clip cell contents strictly inside the cell rectangle (matches Microsoft Word cell clipping — ZERO text bleed out of cells!)
+            opsTarget.push(`q ${fmt(x1)} ${fmt(pdfBot)} ${fmt(cw)} ${fmt(spanH)} re W n`);
             for (let bi = 0; bi < cell.blocks.length; bi++) {
               const blk = cell.blocks[bi];
               if (blk.kind === "paragraph") {
@@ -2219,6 +2279,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
                 cellY = layoutTable(blk, sec, x1 + cell.padLeftPt, innerW, false, cellY, opsTarget);
               }
             }
+            opsTarget.push(`Q`);
           } else {
             const pdfTop = curPage.heightPt - rowTopY;
             const pdfBot = pdfTop - rh;
@@ -2264,10 +2325,12 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
             for (const blk of cell.blocks) {
               if (blk.kind === "paragraph") {
                 const st = blk.style;
-                const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText);
-                const aw = Math.max(14, innerW - st.indentLeftPt - st.indentRightPt);
-                const wrapped = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt);
-                for (const wl of wrapped) entriesList.push({ line: wl, para: blk, indentLeft: st.indentLeftPt, areaW: aw });
+                const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveDynamicText, false, innerW);
+                const effIndentL = Math.min(st.indentLeftPt, Math.max(0, innerW * 0.4));
+                const effIndentR = Math.min(st.indentRightPt, Math.max(0, innerW * 0.2));
+                const aw = Math.max(8, innerW - effIndentL - effIndentR);
+                const wrapped = wrapAtoms(inlineAtoms, aw, aw, st.runDefaults.fontSizePt, st.lineHeight, st.lineRule, st.lineValPt, st.tabStops, model.defaultTabStopPt, effIndentL);
+                for (const wl of wrapped) entriesList.push({ line: wl, para: blk, indentLeft: effIndentL, areaW: aw });
               }
             }
           }
@@ -2315,11 +2378,13 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
 
             let cy = sliceTopY + ce.cell.padTopPt;
             const take = counts[idx];
+            curPage.ops.push(`q ${fmt(ce.x1)} ${fmt(pdfBot)} ${fmt(ce.cw)} ${fmt(sliceMaxH)} re W n`);
             for (let k = 0; k < take; k++) {
               const item = ce.lines[ce.cursor + k];
-              emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true);
+              emitWrappedLine(curPage, curPage.ops, item.line, ce.x1 + ce.cell.padLeftPt + item.indentLeft, item.areaW, cy, item.para.style.align, 0, undefined, item.para.style, true, undefined, ce.x1 + ce.cell.padLeftPt);
               cy += item.line.heightPt;
             }
+            curPage.ops.push(`Q`);
             ce.cursor += take;
           });
 
@@ -2545,7 +2610,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         for (const blk of blocks) {
           if (blk.kind === "paragraph") {
             const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
-            const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+            const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, blk.style.runDefaults.fontSizePt, blk.style.lineHeight || 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
             for (const line of lines) {
               emitWrappedLine(pg, pg.fgOps, line, areaLeft, areaWidth, y, blk.style.align, 0, undefined, blk.style, false);
               y += line.heightPt;
@@ -2586,7 +2651,7 @@ export async function generateNativePdf(model: DocModel): Promise<PdfBuildResult
         for (const blk of blocks) {
           if (blk.kind === "paragraph") {
             const { inlineAtoms } = tokenizeParagraphAtoms(blk, imageMap, resolveHF);
-            const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, Math.min(10.5, blk.style.runDefaults.fontSizePt), 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
+            const lines = wrapAtoms(inlineAtoms, areaWidth, areaWidth, blk.style.runDefaults.fontSizePt, blk.style.lineHeight || 1.15, blk.style.lineRule, blk.style.lineValPt, blk.style.tabStops, model.defaultTabStopPt);
             total += lines.reduce((s, l) => s + l.heightPt, 0);
           } else {
             total += measureTableHeight(blk, areaWidth);

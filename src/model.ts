@@ -577,11 +577,20 @@ function applyRunProps(base: ResolvedRunStyle, rPr: XmlElement | undefined, them
 
   const rFonts = firstChild(rPr, "rFonts");
   if (rFonts) {
-    let f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi") ?? getAttr(rFonts, "w:cs");
+    // ECMA-376 §17.3.2.26 exact Latin priority: asciiTheme/hAnsiTheme BEFORE cs fallback!
+    // Prevents Word 365 <w:rFonts w:asciiTheme="majorHAnsi" w:cs="Times New Roman"/> from hijacking Aptos/Calibri headings!
+    const themeSlot = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? "").toLowerCase();
+    let f: string | undefined;
+    if (themeSlot.startsWith("major")) f = theme.majorFont;
+    else if (themeSlot.startsWith("minor")) f = theme.minorFont;
     if (!f) {
-      const tf = (getAttr(rFonts, "w:asciiTheme") ?? getAttr(rFonts, "w:hAnsiTheme") ?? getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
-      if (tf.startsWith("major")) f = theme.majorFont;
-      else if (tf.startsWith("minor")) f = theme.minorFont;
+      f = getAttr(rFonts, "w:ascii") ?? getAttr(rFonts, "w:hAnsi");
+    }
+    if (!f) {
+      const csTheme = (getAttr(rFonts, "w:cstheme") ?? "").toLowerCase();
+      if (csTheme.startsWith("major")) f = theme.majorFont;
+      else if (csTheme.startsWith("minor")) f = theme.minorFont;
+      else f = getAttr(rFonts, "w:cs");
     }
     if (f) out.fontFamily = f;
   }
@@ -1168,17 +1177,20 @@ export function buildDocModel(
       styleId: id,
     };
 
-    // Built-in heading defaults if styles.xml doesn't define explicit sizes
+    // Built-in heading defaults ONLY when styles.xml does NOT define this style!
+    // In latest Microsoft 365 Word (Aptos / Calibri Light themes), Heading1..2 are regular weight (NOT bold) with exact theme colors in styles.xml!
     const hm = /^heading\s*([1-6])$/i.exec(id);
     if (hm) {
       const lvl = parseInt(hm[1], 10);
       resolved.headingLevel = lvl;
-      const sizes = [20, 16, 13.5, 12, 11.5, 11];
-      resolved.runDefaults.fontSizePt = sizes[lvl - 1] ?? 11;
-      resolved.runDefaults.bold = true;
-      resolved.runDefaults.color = lvl <= 2 ? "#1E3A5F" : "#1F2937";
-      resolved.spaceBeforePt = lvl === 1 ? 14 : 10;
-      resolved.spaceAfterPt = 4;
+      if (!rawStyles.has(id)) {
+        const sizes = [20, 16, 13.5, 12, 11.5, 11];
+        resolved.runDefaults.fontSizePt = sizes[lvl - 1] ?? 11;
+        resolved.runDefaults.bold = true;
+        resolved.runDefaults.color = lvl <= 2 ? "#1E3A5F" : "#1F2937";
+        resolved.spaceBeforePt = lvl === 1 ? 14 : 10;
+        resolved.spaceAfterPt = 4;
+      }
     }
 
     for (const st of chain) {
@@ -1448,6 +1460,10 @@ export function buildDocModel(
   const footnoteOrder = new Map<string, number>();
   const endnoteOrder = new Map<string, number>();
 
+  // Case-insensitive ZIP entry lookup map so media/Image1.PNG always resolves cleanly
+  const entriesLower = new Map<string, string>();
+  for (const k of entries.keys()) entriesLower.set(k.toLowerCase(), k);
+
   // Pre-build per-part relationship lookup maps ONCE (eliminates O(P * R) map rebuilds!)
   const relMapCache = new Map<string, { relsPath: string; byId: Map<string, Relationship> }>();
   const getRelInfoForPart = (partPath: string) => {
@@ -1534,6 +1550,23 @@ export function buildDocModel(
       return undefined;
     };
 
+    const resolveMediaFromRel = (rid: string): { targetPath: string; bytes: Uint8Array; insp?: MediaInspection } | null => {
+      const rel = relById.get(rid);
+      if (!rel || rel.targetMode) return null;
+      const rawTargetPath = resolveOpcTarget(partRelsPath, rel.target);
+      const decodedTargetPath = safeDecodeOpcPath(rawTargetPath);
+      const targetPath = entries.has(rawTargetPath)
+        ? rawTargetPath
+        : entries.has(decodedTargetPath)
+          ? decodedTargetPath
+          : entriesLower.get(decodedTargetPath.toLowerCase()) ?? rawTargetPath;
+      const bytes = entries.get(targetPath);
+      if (!bytes) return null;
+      const insp = mediaInfo.get(targetPath);
+      if (insp && !insp.valid) return null;
+      return { targetPath, bytes, insp };
+    };
+
     const pushImageFromRel = (
       rid: string,
       widthPtIn: number,
@@ -1543,16 +1576,10 @@ export function buildDocModel(
       crop?: ImageCropSpec,
       anchor?: AnchorSpec,
       rotationDeg?: number,
-    ) => {
-      const rel = relById.get(rid);
-      if (!rel || rel.targetMode) return;
-      const rawTargetPath = resolveOpcTarget(partRelsPath, rel.target);
-      const decodedTargetPath = safeDecodeOpcPath(rawTargetPath);
-      const targetPath = entries.has(rawTargetPath) ? rawTargetPath : entries.has(decodedTargetPath) ? decodedTargetPath : rawTargetPath;
-      const bytes = entries.get(targetPath);
-      if (!bytes) return;
-      const insp = mediaInfo.get(targetPath);
-      if (insp && !insp.valid) return;
+    ): boolean => {
+      const resolved = resolveMediaFromRel(rid);
+      if (!resolved) return false;
+      const { targetPath, bytes, insp } = resolved;
       let widthPt = widthPtIn;
       let heightPt = heightPtIn;
       if (widthPt <= 0 || heightPt <= 0) {
@@ -1576,6 +1603,7 @@ export function buildDocModel(
         anchor,
         rotationDeg,
       });
+      return true;
     };
 
     const processRun = (r: XmlElement, inheritedLink?: DocLink) => {
@@ -1590,9 +1618,42 @@ export function buildDocModel(
         runStyle = { ...runStyle, color: theme.colors.get("hlink") ?? "#1D4ED8", underline: runStyle.underline ?? "single" };
       }
 
-      for (const ch of r.children) {
-        if (ch.kind !== "element") continue;
+      const hasRenderableMediaInNode = (node: XmlElement): boolean => {
+        for (const b of findAll(node, "blip")) {
+          const rid = getAttr(b, "r:embed") ?? getAttr(b, "r:link");
+          const m = rid ? resolveMediaFromRel(rid) : null;
+          if (m && (m.insp ? m.insp.browserRenderable : true)) return true;
+        }
+        for (const im of findAll(node, "imagedata")) {
+          const rid = getAttr(im, "r:id") ?? getAttr(im, "o:relid");
+          const m = rid ? resolveMediaFromRel(rid) : null;
+          if (m && (m.insp ? m.insp.browserRenderable : true)) return true;
+        }
+        if (findAll(node, "chart").length > 0 || findAll(node, "txbxContent").length > 0) return true;
+        return false;
+      };
+
+      const processRunChild = (ch: XmlElement) => {
         const ln = localName(ch.name);
+
+        if (ln === "AlternateContent") {
+          // Word 365 wraps shapes, grouped figures, SVG/PDF drawings, and charts in <w:r><mc:AlternateContent>!
+          // If mc:Choice only points to an unrenderable PDF/EMF while mc:Fallback has a raster PNG/JPEG, prefer the renderable branch!
+          const choice = firstChild(ch, "Choice");
+          const fallback = firstChild(ch, "Fallback");
+          const choiceRenderable = choice ? hasRenderableMediaInNode(choice) : false;
+          const fallbackRenderable = fallback ? hasRenderableMediaInNode(fallback) : false;
+          const branch =
+            choice && (choiceRenderable || !fallbackRenderable)
+              ? choice
+              : fallback ?? choice;
+          if (branch) {
+            for (const bc of branch.children) {
+              if (bc.kind === "element") processRunChild(bc);
+            }
+          }
+          return;
+        }
 
         if (ln === "fldChar") {
           const ft = getAttr(ch, "w:fldCharType");
@@ -1619,7 +1680,7 @@ export function buildDocModel(
           } else if (ft === "end" && fieldStack.length > 0) {
             fieldStack.pop();
           }
-          continue;
+          return;
         }
 
         if (ln === "instrText") {
@@ -1627,12 +1688,12 @@ export function buildDocModel(
           if (top && top.phase === "instr") {
             top.instr += getTextContent(ch);
           }
-          continue;
+          return;
         }
 
         const topField = currentField();
         if (topField && topField.phase === "instr") {
-          continue;
+          return;
         }
 
         const runLink = inheritedLink ?? activeFieldLink();
@@ -1678,11 +1739,12 @@ export function buildDocModel(
         } else if (ln === "commentReference") {
           const cid = getAttr(ch, "w:id") ?? "";
           if (cid) inlines.push({ kind: "commentRef", id: cid });
-        } else if (ln === "pict") {
-          // Legacy VML figure (<w:pict><v:shape style="width:...pt;height:...pt"><v:imagedata r:id="..."/>)
-          const imgData = findAll(ch, "imagedata")[0];
-          const rid = imgData ? getAttr(imgData, "r:id") : undefined;
-          if (rid) {
+        } else if (ln === "pict" || ln === "object") {
+          // Legacy VML figure AND OLE embedded figures (<w:object><v:shape><v:imagedata r:id="..."/></v:shape></w:object>)!
+          const imgDatas = findAll(ch, "imagedata");
+          for (const imgData of imgDatas) {
+            const rid = getAttr(imgData, "r:id") ?? getAttr(imgData, "o:relid");
+            if (!rid) continue;
             const shape = findAll(ch, "shape")[0];
             const cssStyle = shape ? (getAttr(shape, "style") ?? "") : "";
             const wm = /width\s*:\s*([\d.]+)\s*(pt|in|px|cm)/i.exec(cssStyle);
@@ -1693,8 +1755,16 @@ export function buildDocModel(
               const u = m[2].toLowerCase();
               return u === "in" ? v * 72 : u === "px" ? v * 0.75 : u === "cm" ? v * 28.346 : v;
             };
-            const alt = (imgData ? getAttr(imgData, "o:title") : undefined) ?? "VML Figure";
+            const alt = getAttr(imgData, "o:title") ?? (ln === "object" ? "Embedded Figure" : "VML Figure");
             pushImageFromRel(rid, toPt(wm), toPt(hm), alt, runLink);
+          }
+          // Also check VML textboxes inside <w:pict>
+          if (imgDatas.length === 0) {
+            const txbx = findAll(ch, "txbxContent")[0];
+            if (txbx && extraBlocksOut) {
+              const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+              if (boxBlocks.length > 0) extraBlocksOut.push(...boxBlocks);
+            }
           }
         } else if (ln === "drawing") {
           const ext = findAll(ch, "extent")[0];
@@ -1703,19 +1773,41 @@ export function buildDocModel(
           const wPt = cx > 0 ? cx / 12700 : 0;
           const hPt = cy > 0 ? cy / 12700 : 0;
           const anchorSpec = parseAnchorFromDrawing(ch);
-          const blip = findAll(ch, "blip")[0];
-          const embed = blip ? getAttr(blip, "r:embed") : undefined;
-          const chartRef = !embed ? findAll(ch, "chart")[0] : undefined;
+          const allBlips = findAll(ch, "blip");
+          const chartRef = allBlips.length === 0 ? findAll(ch, "chart")[0] : undefined;
           const chartRid = chartRef ? getAttr(chartRef, "r:id") : undefined;
 
-          if (embed) {
+          if (allBlips.length > 0) {
             const docPr = findAll(ch, "docPr")[0];
             const alt = (docPr ? getAttr(docPr, "descr") ?? getAttr(docPr, "name") : undefined) ?? "Figure";
             const crop = parseCropFromDrawing(ch);
             const xfrm = findAll(ch, "xfrm")[0];
             const rotRaw = xfrm ? parseInt(getAttr(xfrm, "rot") ?? "0", 10) : 0;
             const rotDeg = Number.isFinite(rotRaw) && rotRaw !== 0 ? rotRaw / 60000 : undefined;
-            pushImageFromRel(embed, wPt, hPt, alt, runLink, crop, anchorSpec, rotDeg);
+
+            // Emit ALL blips (supports grouped <wpg:wgp> & Drawing Canvas <wpc:wpc> figures!)
+            // Prefer browser-renderable svgBlip/PNG when paired with an unrenderable format
+            const emittedRids = new Set<string>();
+            for (const blip of allBlips) {
+              let rid = getAttr(blip, "r:embed") ?? getAttr(blip, "r:link");
+              const svgBlip = findAll(blip, "svgBlip")[0];
+              const svgRid = svgBlip ? getAttr(svgBlip, "r:embed") : undefined;
+              if (rid && svgRid) {
+                const primary = resolveMediaFromRel(rid);
+                const svgRes = resolveMediaFromRel(svgRid);
+                if (primary && primary.insp && !primary.insp.browserRenderable && svgRes) {
+                  rid = svgRid;
+                }
+              } else if (!rid && svgRid) {
+                rid = svgRid;
+              }
+              if (rid && !emittedRids.has(rid)) {
+                emittedRids.add(rid);
+                const perW = allBlips.length > 1 ? Math.max(96, wPt / Math.min(allBlips.length, 2)) : wPt;
+                const perH = allBlips.length > 1 ? Math.max(72, hPt / Math.ceil(allBlips.length / 2)) : hPt;
+                pushImageFromRel(rid, perW, perH, alt, runLink, allBlips.length === 1 ? crop : undefined, allBlips.length === 1 ? anchorSpec : undefined, rotDeg);
+              }
+            }
           } else if (chartRid) {
             const rel = relById.get(chartRid);
             if (rel && !rel.targetMode) {
@@ -1729,10 +1821,58 @@ export function buildDocModel(
               }
             }
           } else {
-            const txbx = findAll(ch, "txbxContent")[0];
-            if (txbx) {
-              // Parse rich styled blocks inside <w:txbxContent> honoring ACTUAL <wp:extent>, shape geometry, fill, border & insets!
-              const boxBlocks = parseBlocksFromContainer(txbx, partPath, false, []);
+            // Check SmartArt diagrams (<dgm:relIds> -> word/diagrams/drawing*.xml)
+            const dgmRelIds = findAll(ch, "relIds")[0];
+            if (dgmRelIds) {
+              const dmRid = getAttr(dgmRelIds, "r:dm");
+              const dmRel = dmRid ? relById.get(dmRid) : undefined;
+              if (dmRel && !dmRel.targetMode) {
+                const dmPath = safeDecodeOpcPath(resolveOpcTarget(partRelsPath, dmRel.target));
+                const dmDoc = opc.xmlDocs.get(dmPath);
+                if (dmDoc) {
+                  const labels = findAll(dmDoc, "t").map((t) => getTextContent(t).trim()).filter(Boolean);
+                  if (labels.length > 0 && extraBlocksOut) {
+                    const boxW = wPt > 36 ? Math.min(540, wPt) : 440;
+                    const boxBorder: BorderSpec = { style: "single", widthPt: 0.75, color: "#CBD5E1" };
+                    extraBlocksOut.push({
+                      kind: "table",
+                      colWidthsPt: [boxW],
+                      totalWidthPt: boxW,
+                      tableWidthPt: boxW,
+                      indentLeftPt: 0,
+                      align: "center",
+                      borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                      hasExplicitBorders: true,
+                      isBorderless: false,
+                      isTextBox: true,
+                      roundedPt: 6,
+                      rows: [{
+                        isHeader: false,
+                        cantSplit: false,
+                        cells: [{
+                          colSpan: 1, rowSpan: 1, skipped: false, widthPt: boxW,
+                          bgColor: "#F8FAFC",
+                          borders: { top: boxBorder, bottom: boxBorder, left: boxBorder, right: boxBorder },
+                          vAlign: "top", padTopPt: 8, padBottomPt: 8, padLeftPt: 10, padRightPt: 10,
+                          blocks: [{
+                            kind: "paragraph",
+                            style: { ...style, spaceBeforePt: 0, spaceAfterPt: 0, align: "center" },
+                            inlines: [{ kind: "text", text: labels.join("  →  "), style: runStyle }],
+                          }],
+                        }],
+                      }],
+                    });
+                  }
+                }
+              }
+            }
+            const txbxList = findAll(ch, "txbxContent");
+            if (txbxList.length > 0) {
+              // Parse ALL <w:txbxContent> (supports grouped callout diagrams!) honoring ACTUAL <wp:extent>, shape geometry, fill, border & insets!
+              const boxBlocks: DocBlock[] = [];
+              for (const txbx of txbxList) {
+                boxBlocks.push(...parseBlocksFromContainer(txbx, partPath, false, []));
+              }
               if (boxBlocks.length > 0 && extraBlocksOut) {
                 const spPr = findAll(ch, "spPr")[0];
                 const noFill = spPr ? firstChild(spPr, "noFill") : undefined;
@@ -1809,7 +1949,7 @@ export function buildDocModel(
                   ],
                 });
               } else {
-                const boxText = getTextContent(txbx).trim();
+                const boxText = txbxList.map((tx) => getTextContent(tx).trim()).filter(Boolean).join(" ");
                 if (boxText) {
                   inlines.push({
                     kind: "text",
@@ -1822,6 +1962,10 @@ export function buildDocModel(
             }
           }
         }
+      };
+
+      for (const ch of r.children) {
+        if (ch.kind === "element") processRunChild(ch);
       }
     };
 
@@ -2243,12 +2387,23 @@ export function buildDocModel(
       rows.push({ isHeader, cantSplit, heightPt, heightRule, cells: rowCells });
     }
 
-    // If tblGrid was absent, derive colWidthsPt from first row's cell widths
-    if (colWidthsPt.length === 0 && rows.length > 0) {
-      for (const c of rows[0].cells) {
-        const perCol = c.widthPt / Math.max(1, c.colSpan);
-        for (let k = 0; k < c.colSpan; k++) colWidthsPt.push(Math.max(24, perCol));
+    // Ensure colWidthsPt covers the widest row across ALL rows (prevents right-side cells from jumping back to tableLeft!)
+    const maxColsAcrossRows = rows.reduce(
+      (mx, row) => Math.max(mx, row.cells.reduce((s, c) => s + c.colSpan, 0)),
+      0,
+    );
+    if (colWidthsPt.length < maxColsAcrossRows && rows.length > 0) {
+      for (const row of rows) {
+        let ci = 0;
+        for (const c of row.cells) {
+          const perCol = Math.max(24, c.widthPt / Math.max(1, c.colSpan));
+          for (let k = 0; k < c.colSpan; k++) {
+            if (colWidthsPt[ci + k] === undefined) colWidthsPt[ci + k] = perCol;
+          }
+          ci += c.colSpan;
+        }
       }
+      while (colWidthsPt.length < maxColsAcrossRows) colWidthsPt.push(60);
     }
 
     const totalWidthPt = colWidthsPt.reduce((a, b) => a + b, 0) || 468;
@@ -2464,6 +2619,17 @@ export function buildDocModel(
 
     if (curBlocks.length > 0 || sections.length === 0) {
       sections.push(buildSectionFromSectPr(finalSectPr, curBlocks));
+    }
+    // ECMA-376 §17.10.5 Header/Footer link-to-previous inheritance across sections
+    for (let si = 1; si < sections.length; si++) {
+      const prev = sections[si - 1];
+      const cur = sections[si];
+      if (cur.headerBlocks.length === 0 && prev.headerBlocks.length > 0) cur.headerBlocks = prev.headerBlocks;
+      if (cur.footerBlocks.length === 0 && prev.footerBlocks.length > 0) cur.footerBlocks = prev.footerBlocks;
+      if (cur.firstHeaderBlocks.length === 0 && prev.firstHeaderBlocks.length > 0) cur.firstHeaderBlocks = prev.firstHeaderBlocks;
+      if (cur.firstFooterBlocks.length === 0 && prev.firstFooterBlocks.length > 0) cur.firstFooterBlocks = prev.firstFooterBlocks;
+      if (cur.evenHeaderBlocks.length === 0 && prev.evenHeaderBlocks.length > 0) cur.evenHeaderBlocks = prev.evenHeaderBlocks;
+      if (cur.evenFooterBlocks.length === 0 && prev.evenFooterBlocks.length > 0) cur.evenFooterBlocks = prev.evenFooterBlocks;
     }
   }
 
